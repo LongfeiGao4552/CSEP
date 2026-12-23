@@ -165,9 +165,6 @@ namespace CsepVirtualDesktop
 
     internal static class ChildSessionHost
     {
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
-
         // Verified non-scriptable COM interface IIDs & vtable slot indices from C:\Windows\System32\mstscax.dll TypeLib.
         private static readonly Guid IID_IMsTscNonScriptable = new Guid("c1e6743a-41c1-4a74-832a-0dd06c1c7a0e");
         private static readonly Guid IID_IMsRdpClientNonScriptable3 = new Guid("b3378d90-0728-45c7-8ed7-b6159fb92219");
@@ -385,9 +382,11 @@ namespace CsepVirtualDesktop
             StreamReader inputPipeReader = null;
             StreamWriter inputPipeWriter = null;
             object inputPipeLock = new object();
+            string pendingStreamStartLine = null;
             bool workerConnected = false;
             bool inputPipeConnected = false;
             bool readyEmitted = false;
+            int bootstrapStarted = 0;
             bool sawLogonError = false;
             bool shuttingDown = false;
             string transport = "rdp-host-fallback";
@@ -396,6 +395,7 @@ namespace CsepVirtualDesktop
             var rpcQueue = new Queue<string>();
             var rpcQueueLock = new object();
             var rpcQueueEvent = new AutoResetEvent(false);
+            var loginCompleteEvent = new ManualResetEventSlim(false);
 
             Action cleanup = () =>
             {
@@ -508,7 +508,14 @@ namespace CsepVirtualDesktop
                     if (hello != null && JsonWire.GetString(hello, "type") == "hello_in" &&
                         string.Equals(JsonWire.GetString(hello, "token"), token, StringComparison.Ordinal))
                     {
-                        inputPipeConnected = true;
+                        lock (inputPipeLock)
+                        {
+                            inputPipeConnected = true;
+                            if (!string.IsNullOrEmpty(pendingStreamStartLine) && inputPipeWriter != null)
+                            {
+                                try { inputPipeWriter.WriteLine(pendingStreamStartLine); } catch { }
+                            }
+                        }
                         inputReadyEvent.Set();
                     }
                 }
@@ -516,22 +523,82 @@ namespace CsepVirtualDesktop
             }) { IsBackground = true };
             inputAcceptThread.Start();
 
-            Action emitReadyOnce = () =>
+            var connectTimeout = new System.Windows.Forms.Timer { Interval = 32000 };
+
+            Action bootstrapWorkerAndEmitReady = () =>
             {
-                if (readyEmitted || shuttingDown) return;
-                readyEmitted = true;
+                if (shuttingDown || Interlocked.CompareExchange(ref bootstrapStarted, 1, 0) != 0) return;
 
                 uint childId = 0;
                 string workerError = null;
-                if (WtsNative.WTSGetChildSessionId(out childId) && childId != uint.MaxValue && childId > 0)
+                var deadline = Stopwatch.StartNew();
+
+                // 1. Wait until Windows finishes creating and logging the user into the child session.
+                // On cold boots, OnConnected fires 2-8s BEFORE winlogon/explorer finishes creating the user token.
+                while (!shuttingDown && deadline.ElapsedMilliseconds < 15000)
                 {
-                    workerError = TryLaunchInSessionWorker((int)childId, pipeName, token, workerReadyEvent);
-                    if (workerConnected && !inputPipeConnected)
+                    if (WtsNative.WTSGetChildSessionId(out childId) && childId != uint.MaxValue && childId > 0)
                     {
-                        inputReadyEvent.Wait(2000);
+                        if (WtsNative.IsSessionLoggedOn((int)childId))
+                        {
+                            break;
+                        }
+                    }
+                    if (loginCompleteEvent.IsSet)
+                    {
+                        Thread.Sleep(200);
+                    }
+                    else
+                    {
+                        loginCompleteEvent.Wait(250);
                     }
                 }
 
+                // 2. Give explorer.exe a short window to initialize the desktop shell so the first frame is not blank.
+                if (!shuttingDown && childId != uint.MaxValue && childId > 0)
+                {
+                    var shellWait = Stopwatch.StartNew();
+                    while (!shuttingDown && shellWait.ElapsedMilliseconds < 2500 && !WtsNative.HasSessionShellProcess((int)childId))
+                    {
+                        Thread.Sleep(200);
+                    }
+                }
+
+                // 3. Launch the in-session worker with retries until both RPC and fast-input pipes connect.
+                if (!shuttingDown && childId != uint.MaxValue && childId > 0)
+                {
+                    workerError = TryLaunchInSessionWorkerWithRetry((int)childId, pipeName, token, workerReadyEvent, () => shuttingDown);
+                    if (workerConnected && !inputPipeConnected)
+                    {
+                        inputReadyEvent.Wait(3500);
+                    }
+                }
+                else
+                {
+                    workerError = "Child session did not finish interactive logon within timeout";
+                }
+
+                if (shuttingDown) return;
+
+                try { form.BeginInvoke((Action)(() => connectTimeout.Stop())); } catch { }
+
+                // Never emit a fake ready state that falls back to a 1x1 transparent PrintWindow (black screen).
+                if (!workerConnected)
+                {
+                    readyEmitted = true;
+                    WriteStdout(new Dictionary<string, object>
+                    {
+                        { "type", "error" },
+                        { "code", "WORKER_START_FAILED" },
+                        { "sessionId", (int)childId },
+                        { "workerError", workerError ?? "unknown" },
+                        { "message", "虚拟桌面子会话已建立，但内部画面采集进程未能就绪（" + (workerError ?? "连接超时") + "）。请重新点击启动重试。" }
+                    });
+                    try { form.BeginInvoke((Action)(() => { cleanup(); form.Close(); })); } catch { }
+                    return;
+                }
+
+                readyEmitted = true;
                 WriteStdout(new Dictionary<string, object>
                 {
                     { "type", "ready" },
@@ -540,11 +607,11 @@ namespace CsepVirtualDesktop
                     { "transport", transport },
                     { "sessionId", (int)childId },
                     { "workerConnected", workerConnected },
+                    { "inputPipeConnected", inputPipeConnected },
                     { "workerError", workerError ?? "" }
                 });
             };
 
-            var connectTimeout = new System.Windows.Forms.Timer { Interval = 20000 };
             connectTimeout.Tick += (s, e) =>
             {
                 connectTimeout.Stop();
@@ -582,21 +649,21 @@ namespace CsepVirtualDesktop
                         {
                             LoginComplete = () =>
                             {
-                                connectTimeout.Stop();
-                                ThreadPool.QueueUserWorkItem(_ => emitReadyOnce());
+                                loginCompleteEvent.Set();
+                                ThreadPool.QueueUserWorkItem(_ => bootstrapWorkerAndEmitReady());
                             },
                             Connected = () =>
                             {
-                                // Fallback if OnLoginComplete is delayed in headless mode
-                                var fallbackTimer = new System.Windows.Forms.Timer { Interval = 2500 };
+                                // Fallback if OnLoginComplete is delayed or suppressed in headless mode.
+                                // bootstrapWorkerAndEmitReady still waits for WTS interactive logon before launching the worker.
+                                var fallbackTimer = new System.Windows.Forms.Timer { Interval = 3000 };
                                 fallbackTimer.Tick += (ts, te) =>
                                 {
                                     fallbackTimer.Stop();
                                     fallbackTimer.Dispose();
                                     if (!readyEmitted && !shuttingDown)
                                     {
-                                        connectTimeout.Stop();
-                                        ThreadPool.QueueUserWorkItem(_ => emitReadyOnce());
+                                        ThreadPool.QueueUserWorkItem(_ => bootstrapWorkerAndEmitReady());
                                     }
                                 };
                                 fallbackTimer.Start();
@@ -745,37 +812,13 @@ namespace CsepVirtualDesktop
                             if (string.IsNullOrEmpty(rawReply)) throw new IOException("虚拟桌面内部工作进程已断开。");
                             WriteRawStdout(rawReply);
                         }
-                        else if (cmd == "screenshot")
-                        {
-                            Dictionary<string, object> frame = null;
-                            form.Invoke((Action)(() =>
-                            {
-                                using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
-                                using (var g = Graphics.FromImage(bmp))
-                                {
-                                    IntPtr hdc = g.GetHdc();
-                                    PrintWindow(rdpHost.Handle, hdc, 2);
-                                    g.ReleaseHdc(hdc);
-                                    byte[] jpeg = InSessionWorker.EncodeJpeg(bmp, 80L);
-                                    frame = new Dictionary<string, object>
-                                    {
-                                        { "width", width },
-                                        { "height", height },
-                                        { "mimeType", "image/jpeg" },
-                                        { "data", Convert.ToBase64String(jpeg) },
-                                        { "capturedAt", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }
-                                    };
-                                }
-                            }));
-                            WriteStdout(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "data", frame } });
-                        }
                         else
                         {
                             WriteStdout(new Dictionary<string, object>
                             {
                                 { "id", id },
                                 { "ok", false },
-                                { "error", "子会话内交互工作进程未就绪，当前仅支持只读画面捕获。" }
+                                { "error", "子会话内画面与交互工作进程未就绪，请重新启动虚拟桌面。" }
                             });
                         }
                     }
@@ -808,6 +851,14 @@ namespace CsepVirtualDesktop
                             {
                                 lock (inputPipeLock)
                                 {
+                                    if (line.StartsWith("{\"cmd\":\"stream_start\"", StringComparison.Ordinal))
+                                    {
+                                        pendingStreamStartLine = line;
+                                    }
+                                    else if (line.StartsWith("{\"cmd\":\"stream_stop\"", StringComparison.Ordinal))
+                                    {
+                                        pendingStreamStartLine = null;
+                                    }
                                     if (inputPipeConnected && inputPipeWriter != null)
                                     {
                                         inputPipeWriter.WriteLine(line);
@@ -853,7 +904,33 @@ namespace CsepVirtualDesktop
             return 0;
         }
 
-        private static string TryLaunchInSessionWorker(int childSessionId, string pipeName, string token, ManualResetEventSlim workerReadyEvent)
+        private static string TryLaunchInSessionWorkerWithRetry(
+            int childSessionId,
+            string pipeName,
+            string token,
+            ManualResetEventSlim workerReadyEvent,
+            Func<bool> isShuttingDown)
+        {
+            string lastError = "In-session worker did not connect";
+            for (int attempt = 1; attempt <= 6; attempt++)
+            {
+                if (isShuttingDown() || workerReadyEvent.IsSet) return null;
+                lastError = TryLaunchInSessionWorkerOnce(childSessionId, pipeName, token, workerReadyEvent, attempt == 1 ? 3500 : 2800);
+                if (workerReadyEvent.IsSet) return null;
+                if (attempt < 6 && !isShuttingDown())
+                {
+                    Thread.Sleep(500);
+                }
+            }
+            return workerReadyEvent.IsSet ? null : lastError;
+        }
+
+        private static string TryLaunchInSessionWorkerOnce(
+            int childSessionId,
+            string pipeName,
+            string token,
+            ManualResetEventSlim workerReadyEvent,
+            int waitMs)
         {
             const int TASK_CREATE_OR_UPDATE = 6;
             const int TASK_LOGON_INTERACTIVE_TOKEN = 3;
@@ -897,15 +974,16 @@ namespace CsepVirtualDesktop
                     null);
 
                 registered.RunEx(null, TASK_RUN_USE_SESSION_ID | TASK_RUN_IGNORE_CONSTRAINTS, childSessionId, null);
-                if (!workerReadyEvent.Wait(8000))
+                if (!workerReadyEvent.Wait(waitMs))
                 {
-                    return "In-session worker did not connect within 8000ms";
+                    int lastResult = 0;
+                    try { lastResult = (int)registered.LastTaskResult; } catch { }
+                    return "worker did not connect within " + waitMs + "ms (taskResult=0x" + lastResult.ToString("X") + ")";
                 }
                 return null;
             }
             catch (Exception ex)
             {
-                // Non-fatal: host falls back cleanly if session launch is blocked.
                 return ex.Message;
             }
             finally

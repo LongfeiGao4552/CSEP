@@ -147,8 +147,62 @@ namespace CsepVirtualDesktop
             out IntPtr ppSessionInfo,
             out int pCount);
 
+        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool WTSQuerySessionInformation(
+            IntPtr hServer,
+            int sessionId,
+            int wtsInfoClass,
+            out IntPtr ppBuffer,
+            out int pBytesReturned);
+
         [DllImport("wtsapi32.dll")]
         public static extern void WTSFreeMemory(IntPtr pMemory);
+
+        public static string GetSessionUserName(int targetSessionId)
+        {
+            if (targetSessionId <= 0) return "";
+            IntPtr ptr;
+            int bytes;
+            if (!WTSQuerySessionInformation(IntPtr.Zero, targetSessionId, 5 /* WTSUserName */, out ptr, out bytes) || ptr == IntPtr.Zero)
+            {
+                return "";
+            }
+            try
+            {
+                return Marshal.PtrToStringUni(ptr) ?? "";
+            }
+            finally
+            {
+                WTSFreeMemory(ptr);
+            }
+        }
+
+        public static bool IsSessionLoggedOn(int targetSessionId)
+        {
+            return targetSessionId > 0 && GetSessionState(targetSessionId) == 0 && !string.IsNullOrEmpty(GetSessionUserName(targetSessionId));
+        }
+
+        public static bool HasSessionShellProcess(int targetSessionId)
+        {
+            if (targetSessionId <= 0) return false;
+            try
+            {
+                foreach (var proc in System.Diagnostics.Process.GetProcessesByName("explorer"))
+                {
+                    try
+                    {
+                        if (proc.SessionId == targetSessionId) return true;
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { proc.Dispose(); } catch { }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
 
         public static Dictionary<string, object> Probe()
         {

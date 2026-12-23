@@ -392,7 +392,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
 
       ws.onopen = () => {
         if (disposed) { ws.close(); return }
-        setStreamActive(true)
       }
       ws.onmessage = event => {
         if (disposed || !(event.data instanceof ArrayBuffer) || event.data.byteLength <= 8) return
@@ -400,6 +399,8 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
         const fw = view.getUint32(0, false)
         const fh = view.getUint32(4, false)
         if (fw === 0 || fh === 0) return
+        // Only suppress IPC fallback polling after real binary frames are actively flowing.
+        setStreamActive(true)
         const blob = new Blob([event.data.slice(8)], { type: 'image/jpeg' })
         paintBlob({ width: fw, height: fh, blob })
       }

@@ -188,7 +188,7 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
         settled = true
         void this.stop()
         reject(new Error('启动 Windows 本地虚拟桌面超时，请重试。'))
-      }, 25_000)
+      }, 36_000)
 
       const onAbort = () => {
         if (settled) return
@@ -207,9 +207,24 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
           settled = true
           clearTimeout(timer)
           signal?.removeEventListener('abort', onAbort)
+          if (msg.workerConnected === false) {
+            const detail = typeof msg.workerError === 'string' && msg.workerError ? `（${msg.workerError}）` : ''
+            log.warn('windows virtual desktop ready without worker', {
+              sessionId: msg.sessionId,
+              workerError: msg.workerError,
+            })
+            void this.stop()
+            reject(new Error(`虚拟桌面子会话内部画面采集进程未能启动${detail}，请重试。`))
+            return
+          }
           const width = typeof msg.width === 'number' ? msg.width : options.width
           const height = typeof msg.height === 'number' ? msg.height : options.height
           const transport = typeof msg.transport === 'string' ? msg.transport : 'in-session-pipe'
+          log.info('windows virtual desktop host ready', {
+            sessionId: msg.sessionId,
+            transport,
+            inputPipeConnected: msg.inputPipeConnected === true,
+          })
           this.dimensions = { width, height }
           resolve({ width, height, transport })
           return

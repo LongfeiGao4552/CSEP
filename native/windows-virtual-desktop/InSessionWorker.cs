@@ -200,7 +200,7 @@ namespace CsepVirtualDesktop
                 using (var rpcScratch = new CaptureScratch())
                 using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.None))
                 {
-                    client.Connect(15000);
+                    client.Connect(8000);
                     var utf8 = new UTF8Encoding(false);
                     using (var reader = new StreamReader(client, utf8, false, 65536, true))
                     using (var writer = new StreamWriter(client, utf8, 65536, true) { AutoFlush = true })
@@ -268,6 +268,10 @@ namespace CsepVirtualDesktop
                         }
                     }
                 }
+            }
+            catch (TimeoutException)
+            {
+                // Host pipe already claimed or closed.
             }
             catch (IOException)
             {
@@ -387,52 +391,67 @@ namespace CsepVirtualDesktop
         {
             int intervalMs = Math.Max(16, 1000 / Math.Max(1, fps));
             var header = new byte[8];
-            string lastHash = null;
             var sw = new Stopwatch();
 
             using (var scratch = new CaptureScratch())
             {
-                TcpClient tcp = null;
-                try
+                for (int connectAttempt = 0; connectAttempt < 4 && !_shuttingDown && generation == _streamGeneration; connectAttempt++)
                 {
-                    tcp = new TcpClient();
-                    tcp.NoDelay = true;
-                    tcp.SendBufferSize = 256 * 1024;
-                    tcp.Connect("127.0.0.1", port);
-                    lock (StreamControlLock)
+                    TcpClient tcp = null;
+                    string lastHash = null;
+                    try
                     {
-                        if (_shuttingDown || generation != _streamGeneration)
+                        tcp = new TcpClient();
+                        tcp.NoDelay = true;
+                        tcp.SendBufferSize = 256 * 1024;
+                        tcp.Connect("127.0.0.1", port);
+                        lock (StreamControlLock)
                         {
-                            tcp.Close();
-                            return;
+                            if (_shuttingDown || generation != _streamGeneration)
+                            {
+                                tcp.Close();
+                                return;
+                            }
+                            _streamTcp = tcp;
                         }
-                        _streamTcp = tcp;
-                    }
 
-                    NetworkStream net = tcp.GetStream();
-                    byte[] authBytes = Encoding.UTF8.GetBytes(streamToken + "\n");
-                    net.Write(authBytes, 0, authBytes.Length);
-                    net.Flush();
+                        NetworkStream net = tcp.GetStream();
+                        byte[] authBytes = Encoding.UTF8.GetBytes(streamToken + "\n");
+                        net.Write(authBytes, 0, authBytes.Length);
+                        net.Flush();
 
-                    while (!_shuttingDown && generation == _streamGeneration)
-                    {
-                        sw.Restart();
-                        var bounds = GetPrimaryBounds();
-                        Bitmap frame = CaptureToBitmap(scratch, bounds, targetW, targetH);
-                        string hash = ComputeFastBitmapHash(frame, scratch);
-
-                        if (!string.Equals(hash, lastHash, StringComparison.Ordinal))
+                        while (!_shuttingDown && generation == _streamGeneration)
                         {
-                            lastHash = hash;
-                            int jpegLen = EncodeJpegIntoStream(frame, quality, scratch.JpegStream);
+                            sw.Restart();
+                            int jpegLen = 0;
+                            int fw = 0;
+                            int fh = 0;
+                            try
+                            {
+                                var bounds = GetPrimaryBounds();
+                                Bitmap frame = CaptureToBitmap(scratch, bounds, targetW, targetH);
+                                string hash = ComputeFastBitmapHash(frame, scratch);
+                                if (!string.Equals(hash, lastHash, StringComparison.Ordinal))
+                                {
+                                    lastHash = hash;
+                                    jpegLen = EncodeJpegIntoStream(frame, quality, scratch.JpegStream);
+                                    fw = frame.Width;
+                                    fh = frame.Height;
+                                }
+                            }
+                            catch
+                            {
+                                // Transient GDI/desktop-switch error (e.g. Winlogon -> Default desktop or UAC): retry cleanly.
+                                Thread.Sleep(120);
+                                continue;
+                            }
+
                             if (jpegLen > 0)
                             {
                                 header[0] = (byte)((jpegLen >> 24) & 0xff);
                                 header[1] = (byte)((jpegLen >> 16) & 0xff);
                                 header[2] = (byte)((jpegLen >> 8) & 0xff);
                                 header[3] = (byte)(jpegLen & 0xff);
-                                int fw = frame.Width;
-                                int fh = frame.Height;
                                 header[4] = (byte)((fw >> 8) & 0xff);
                                 header[5] = (byte)(fw & 0xff);
                                 header[6] = (byte)((fh >> 8) & 0xff);
@@ -440,33 +459,38 @@ namespace CsepVirtualDesktop
                                 net.Write(header, 0, 8);
                                 net.Write(scratch.JpegStream.GetBuffer(), 0, jpegLen);
                             }
-                        }
 
-                        int elapsed = (int)sw.ElapsedMilliseconds;
-                        int waitMs = intervalMs - elapsed;
-                        if (waitMs > 2)
-                        {
-                            if (StreamWakeEvent.WaitOne(waitMs))
+                            int elapsed = (int)sw.ElapsedMilliseconds;
+                            int waitMs = intervalMs - elapsed;
+                            if (waitMs > 2)
                             {
-                                // Brief coalesce after input wake-up so the UI app inside the session paints the click/move.
-                                Thread.Sleep(4);
+                                if (StreamWakeEvent.WaitOne(waitMs))
+                                {
+                                    // Brief coalesce after input wake-up so the UI app inside the session paints the click/move.
+                                    Thread.Sleep(4);
+                                }
                             }
                         }
+                        return;
                     }
-                }
-                catch
-                {
-                    // Stream ended or main server closed.
-                }
-                finally
-                {
-                    lock (StreamControlLock)
+                    catch
                     {
-                        if (_streamTcp == tcp) _streamTcp = null;
+                        // Retry briefly if the loopback ingest server closed transiently; exit once stream stops.
+                        if (!_shuttingDown && generation == _streamGeneration && connectAttempt < 3)
+                        {
+                            Thread.Sleep(250);
+                        }
                     }
-                    if (tcp != null)
+                    finally
                     {
-                        try { tcp.Close(); } catch { }
+                        lock (StreamControlLock)
+                        {
+                            if (_streamTcp == tcp) _streamTcp = null;
+                        }
+                        if (tcp != null)
+                        {
+                            try { tcp.Close(); } catch { }
+                        }
                     }
                 }
             }
@@ -548,7 +572,22 @@ namespace CsepVirtualDesktop
 
         private static string CaptureScreenJson(CaptureScratch scratch, string id, Rectangle bounds, int targetW, int targetH, long quality, string knownHash)
         {
-            Bitmap output = CaptureToBitmap(scratch, bounds, targetW, targetH);
+            Bitmap output = null;
+            Exception lastEx = null;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                try
+                {
+                    output = CaptureToBitmap(scratch, bounds, targetW, targetH);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    lastEx = ex;
+                    Thread.Sleep(150);
+                }
+            }
+            if (output == null) throw lastEx ?? new InvalidOperationException("无法截取虚拟桌面画面。");
 
             string frameHash = ComputeFastBitmapHash(output, scratch);
             long capturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
