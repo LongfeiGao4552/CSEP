@@ -695,8 +695,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     }
     this.assertActionAllowed(event)
     this.trackCursor(event)
-    if (this.options.driver.sendFastInput) {
+    if (this.options.driver.sendFastInput && event.action !== 'launch_app') {
       // Bypass opChain so mouse move/down/up/scroll never block behind screenshot captures.
+      // launch_app stays on performAction so isolation / single-instance errors surface cleanly to the UI.
       await this.options.driver.sendFastInput(event)
       return
     }

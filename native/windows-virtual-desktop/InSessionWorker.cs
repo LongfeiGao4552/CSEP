@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace CsepVirtualDesktop
 {
@@ -115,6 +116,17 @@ namespace CsepVirtualDesktop
 
         [DllImport("gdi32.dll", SetLastError = true)]
         private static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        private const int SW_RESTORE = 9;
 
         private sealed class CaptureScratch : IDisposable
         {
@@ -982,47 +994,445 @@ namespace CsepVirtualDesktop
             }
         }
 
+        private static string GetIsolatedProfilesRoot()
+        {
+            string root = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "CSEP-VirtualDesktop",
+                "profiles");
+            Directory.CreateDirectory(root);
+            return root;
+        }
+
+        private static string EnsureProfileDir(string name)
+        {
+            string safe = SanitizeProfileName(name);
+            string dir = Path.Combine(GetIsolatedProfilesRoot(), safe);
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        private static string SanitizeProfileName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "app";
+            var sb = new StringBuilder(raw.Length);
+            foreach (char ch in raw.ToLowerInvariant())
+            {
+                if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') sb.Append(ch);
+                else sb.Append('_');
+            }
+            string result = sb.ToString().Trim('_');
+            return string.IsNullOrEmpty(result) ? "app" : result;
+        }
+
+        private static bool HasArgPrefix(List<string> argList, string prefix)
+        {
+            return argList.Exists(a => !string.IsNullOrEmpty(a) && a.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool HasArgExact(List<string> argList, string value)
+        {
+            return argList.Exists(a => string.Equals(a, value, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static void InjectChromiumIsolationArgs(List<string> argList, string profileName)
+        {
+            if (!HasArgPrefix(argList, "--user-data-dir"))
+            {
+                string profileDir = EnsureProfileDir(profileName);
+                argList.Insert(0, "--user-data-dir=" + profileDir);
+            }
+            if (!HasArgExact(argList, "--no-first-run")) argList.Insert(1, "--no-first-run");
+            if (!HasArgExact(argList, "--no-default-browser-check")) argList.Insert(2, "--no-default-browser-check");
+            if (!HasArgExact(argList, "--disable-background-mode")) argList.Insert(3, "--disable-background-mode");
+            if (!HasArgExact(argList, "--new-window")) argList.Insert(4, "--new-window");
+        }
+
+        private static bool IsChromiumOrElectronExe(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return false;
+            try
+            {
+                string dir = Path.GetDirectoryName(exePath);
+                if (string.IsNullOrEmpty(dir)) return false;
+                if (File.Exists(Path.Combine(dir, "chrome_elf.dll"))) return true;
+                if (File.Exists(Path.Combine(dir, "libcef.dll"))) return true;
+                if (File.Exists(Path.Combine(dir, "resources", "app.asar"))) return true;
+                if (File.Exists(Path.Combine(dir, "resources", "electron.asar"))) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static string ResolveShortcutTarget(string lnkPath, out string shortcutArgs)
+        {
+            shortcutArgs = "";
+            try
+            {
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                if (shellType == null) return lnkPath;
+                dynamic shell = Activator.CreateInstance(shellType);
+                try
+                {
+                    dynamic sc = shell.CreateShortcut(lnkPath);
+                    string targetPath = sc.TargetPath as string;
+                    shortcutArgs = sc.Arguments as string ?? "";
+                    if (!string.IsNullOrEmpty(targetPath) && File.Exists(targetPath))
+                    {
+                        return targetPath;
+                    }
+                }
+                finally
+                {
+                    try { Marshal.ReleaseComObject(shell); } catch { }
+                }
+            }
+            catch { }
+            return lnkPath;
+        }
+
+        private static string FindShortcutByName(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query) || query.IndexOfAny(new[] { '\\', '/', ':' }) >= 0) return null;
+            string needle = query.Trim();
+            if (needle.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+            {
+                needle = needle.Substring(0, needle.Length - 4);
+            }
+            if (needle.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                needle = needle.Substring(0, needle.Length - 4);
+            }
+            if (string.IsNullOrEmpty(needle)) return null;
+
+            string[] roots =
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), "Programs")
+            };
+
+            string partialMatch = null;
+            foreach (string root in roots)
+            {
+                if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
+                try
+                {
+                    foreach (string lnk in Directory.EnumerateFiles(root, "*.lnk", SearchOption.AllDirectories))
+                    {
+                        string name = Path.GetFileNameWithoutExtension(lnk);
+                        if (string.Equals(name, needle, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return lnk;
+                        }
+                        if (partialMatch == null && name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            partialMatch = lnk;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return partialMatch;
+        }
+
+        private static string LookupAppPathRegistry(string exeName)
+        {
+            string subKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + exeName;
+            RegistryKey[] roots = { Registry.CurrentUser, Registry.LocalMachine };
+            foreach (var root in roots)
+            {
+                try
+                {
+                    using (var key = root.OpenSubKey(subKey))
+                    {
+                        if (key == null) continue;
+                        string val = key.GetValue("") as string;
+                        if (string.IsNullOrWhiteSpace(val)) continue;
+                        val = val.Trim().Trim('"');
+                        if (File.Exists(val)) return val;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static string LookupOnPath(string exeName)
+        {
+            try
+            {
+                string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+                foreach (string entry in pathEnv.Split(';'))
+                {
+                    string dir = entry.Trim().Trim('"');
+                    if (string.IsNullOrEmpty(dir)) continue;
+                    string candidate = Path.Combine(dir, exeName);
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static int CountProcessesInSession(string procName, int sessionId)
+        {
+            if (string.IsNullOrEmpty(procName)) return 0;
+            int count = 0;
+            try
+            {
+                foreach (var p in Process.GetProcessesByName(procName))
+                {
+                    try
+                    {
+                        if (p.SessionId == sessionId) count++;
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+            return count;
+        }
+
+        private static bool HasProcessInOtherSession(string procName, int currentSessionId)
+        {
+            if (string.IsNullOrEmpty(procName)) return false;
+            try
+            {
+                foreach (var p in Process.GetProcessesByName(procName))
+                {
+                    try
+                    {
+                        if (p.SessionId != currentSessionId && p.SessionId > 0) return true;
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void TryFocusSessionProcessWindow(string procName, int currentSessionId, Process startedProc)
+        {
+            try
+            {
+                if (startedProc != null && !startedProc.HasExited)
+                {
+                    startedProc.Refresh();
+                    IntPtr h = startedProc.MainWindowHandle;
+                    if (h != IntPtr.Zero)
+                    {
+                        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+                        SetForegroundWindow(h);
+                        return;
+                    }
+                }
+                if (string.IsNullOrEmpty(procName)) return;
+                foreach (var p in Process.GetProcessesByName(procName))
+                {
+                    try
+                    {
+                        if (p.SessionId == currentSessionId && p.MainWindowHandle != IntPtr.Zero)
+                        {
+                            IntPtr h = p.MainWindowHandle;
+                            if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+                            SetForegroundWindow(h);
+                            return;
+                        }
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+        }
+
         private static void LaunchApp(string target, List<string> args)
         {
-            string normalized = target.Trim();
+            string normalized = (target ?? "").Trim().Trim('"');
+            if (string.IsNullOrEmpty(normalized)) throw new InvalidOperationException("请指定要打开的应用名称或网址。");
             string lower = normalized.ToLowerInvariant();
             string fileName = normalized;
-            var argList = new List<string>(args);
+            var argList = new List<string>(args ?? new List<string>());
 
-            if (lower == "chrome" || lower == "google chrome" || lower == "chrome.exe")
+            // 1. Route URLs into an isolated browser profile instead of ShellExecute (which collides with Session 5's default browser).
+            if (lower.StartsWith("http://", StringComparison.Ordinal) || lower.StartsWith("https://", StringComparison.Ordinal))
             {
-                string chrome = FindChromeExecutable();
-                if (chrome != null)
+                argList.Add(normalized);
+                string browser = FindChromeExecutable() ?? FindEdgeExecutable();
+                if (browser == null) throw new InvalidOperationException("本机未找到 Chrome 或 Edge 浏览器。");
+                fileName = browser;
+                string profileName = Path.GetFileNameWithoutExtension(browser).ToLowerInvariant();
+                InjectChromiumIsolationArgs(argList, profileName);
+            }
+            else
+            {
+                // Resolve .lnk shortcuts so we can detect the underlying executable and apply isolation flags.
+                if (lower.EndsWith(".lnk", StringComparison.Ordinal) && File.Exists(fileName))
                 {
+                    string scArgs;
+                    fileName = ResolveShortcutTarget(fileName, out scArgs);
+                    if (!string.IsNullOrEmpty(scArgs) && argList.Count == 0)
+                    {
+                        argList.Add(scArgs);
+                    }
+                    lower = fileName.ToLowerInvariant();
+                }
+
+                string baseName = Path.GetFileName(lower);
+                if (lower == "chrome" || lower == "google chrome" || lower == "browser" || lower == "浏览器" || baseName == "chrome.exe")
+                {
+                    string chrome = File.Exists(fileName) ? fileName : (FindChromeExecutable() ?? FindEdgeExecutable());
+                    if (chrome == null) throw new InvalidOperationException("本机未找到 Chrome 或 Edge 浏览器。");
                     fileName = chrome;
-                    if (!argList.Exists(a => a.StartsWith("--user-data-dir", StringComparison.OrdinalIgnoreCase)) &&
-                        !argList.Exists(a => string.Equals(a, "--guest", StringComparison.OrdinalIgnoreCase)))
+                    string profileName = Path.GetFileNameWithoutExtension(chrome).ToLowerInvariant();
+                    InjectChromiumIsolationArgs(argList, profileName);
+                }
+                else if (lower == "edge" || lower == "msedge" || lower == "microsoft edge" || baseName == "msedge.exe")
+                {
+                    string edge = File.Exists(fileName) ? fileName : FindEdgeExecutable();
+                    if (edge == null) throw new InvalidOperationException("本机未找到 Microsoft Edge 浏览器。");
+                    fileName = edge;
+                    InjectChromiumIsolationArgs(argList, "msedge");
+                }
+                else if (lower == "firefox" || lower == "mozilla firefox" || baseName == "firefox.exe")
+                {
+                    string ff = File.Exists(fileName) ? fileName : FindFirefoxExecutable();
+                    if (ff != null)
                     {
-                        argList.Insert(0, "--guest");
+                        fileName = ff;
+                        if (!HasArgExact(argList, "-no-remote")) argList.Insert(0, "-no-remote");
+                        if (!HasArgExact(argList, "-profile"))
+                        {
+                            argList.Insert(1, "-profile");
+                            argList.Insert(2, EnsureProfileDir("firefox"));
+                        }
                     }
                 }
-            }
-            else if (lower == "edge" || lower == "msedge" || lower == "msedge.exe")
-            {
-                string edge = FindEdgeExecutable();
-                if (edge != null)
+                else if (lower == "code" || lower == "vscode" || lower == "visual studio code" || baseName == "code.exe")
                 {
-                    fileName = edge;
-                    if (!argList.Exists(a => a.StartsWith("--user-data-dir", StringComparison.OrdinalIgnoreCase)) &&
-                        !argList.Exists(a => string.Equals(a, "--guest", StringComparison.OrdinalIgnoreCase)))
+                    string code = File.Exists(fileName) ? fileName : FindVsCodeExecutable();
+                    if (code != null)
                     {
-                        argList.Insert(0, "--guest");
+                        fileName = code;
+                        if (!HasArgPrefix(argList, "--user-data-dir"))
+                        {
+                            argList.Insert(0, "--user-data-dir=" + EnsureProfileDir("vscode"));
+                        }
+                        if (!HasArgExact(argList, "--new-window")) argList.Add("--new-window");
+                    }
+                }
+                else if (lower == "explorer" || lower == "文件管理器" || lower == "资源管理器" || baseName == "explorer.exe")
+                {
+                    fileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                }
+                else if (lower == "notepad" || lower == "记事本" || baseName == "notepad.exe")
+                {
+                    fileName = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+                }
+                else if (lower == "excel" || baseName == "excel.exe")
+                {
+                    string excel = File.Exists(fileName) ? fileName : LookupAppPathRegistry("excel.exe");
+                    if (excel != null)
+                    {
+                        fileName = excel;
+                        if (!HasArgExact(argList, "/x")) argList.Insert(0, "/x");
+                    }
+                }
+                else if (lower == "word" || lower == "winword" || baseName == "winword.exe")
+                {
+                    string word = File.Exists(fileName) ? fileName : LookupAppPathRegistry("winword.exe");
+                    if (word != null)
+                    {
+                        fileName = word;
+                        if (!HasArgExact(argList, "/w")) argList.Insert(0, "/w");
+                    }
+                }
+                else
+                {
+                    // Try App Paths registry, PATH, and Desktop/Start Menu shortcuts for arbitrary app names.
+                    if (!File.Exists(fileName))
+                    {
+                        string withExe = lower.EndsWith(".exe", StringComparison.Ordinal) ? normalized : (normalized + ".exe");
+                        string found = LookupAppPathRegistry(withExe) ?? LookupOnPath(withExe);
+                        if (found != null)
+                        {
+                            fileName = found;
+                        }
+                        else
+                        {
+                            string lnk = FindShortcutByName(normalized);
+                            if (lnk != null)
+                            {
+                                string scArgs;
+                                fileName = ResolveShortcutTarget(lnk, out scArgs);
+                                if (!string.IsNullOrEmpty(scArgs) && argList.Count == 0)
+                                {
+                                    argList.Add(scArgs);
+                                }
+                            }
+                        }
+                    }
+                    // Automatically isolate any Electron / CEF / Chromium desktop app so it bypasses Session 5's SingletonLock.
+                    if (File.Exists(fileName) && IsChromiumOrElectronExe(fileName) && !HasArgPrefix(argList, "--user-data-dir"))
+                    {
+                        string appProfile = Path.GetFileNameWithoutExtension(fileName);
+                        argList.Insert(0, "--user-data-dir=" + EnsureProfileDir(appProfile));
                     }
                 }
             }
 
+            int currentSessionId = Process.GetCurrentProcess().SessionId;
+            string procName = fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                ? Path.GetFileNameWithoutExtension(fileName)
+                : "";
+            bool runningInOtherSession = !string.IsNullOrEmpty(procName) && HasProcessInOtherSession(procName, currentSessionId);
+            int beforeInThisSession = !string.IsNullOrEmpty(procName) ? CountProcessesInSession(procName, currentSessionId) : 0;
+
+            bool directExe = File.Exists(fileName) && fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
             var psi = new ProcessStartInfo
             {
                 FileName = fileName,
                 Arguments = JoinArguments(argList),
-                UseShellExecute = true
+                UseShellExecute = !directExe
             };
-            Process.Start(psi);
+            if (directExe)
+            {
+                string workDir = Path.GetDirectoryName(fileName);
+                if (!string.IsNullOrEmpty(workDir) && Directory.Exists(workDir))
+                {
+                    psi.WorkingDirectory = workDir;
+                }
+                // Isolate WebView2 data folder too so Tauri / WebView2 apps do not collide with main session locks.
+                psi.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = EnsureProfileDir("webview2-" + (procName ?? "app"));
+            }
+
+            Process started = Process.Start(psi);
+            if (started != null)
+            {
+                try
+                {
+                    try { started.WaitForInputIdle(1200); } catch { }
+                    if (started.HasExited)
+                    {
+                        Thread.Sleep(250);
+                        int afterInThisSession = !string.IsNullOrEmpty(procName) ? CountProcessesInSession(procName, currentSessionId) : 0;
+                        if (runningInOtherSession && beforeInThisSession == 0 && afterInThisSession == 0)
+                        {
+                            throw new InvalidOperationException(
+                                "应用「" + (procName ?? target) + "」已在主桌面运行且限制单实例，无法在同账号虚拟桌面中重复打开。请先关闭主桌面的该应用，或在虚拟桌面隔离浏览器中使用网页版。");
+                        }
+                    }
+                    TryFocusSessionProcessWindow(procName, currentSessionId, started);
+                }
+                finally
+                {
+                    try { started.Dispose(); } catch { }
+                }
+            }
         }
 
         private static string FindChromeExecutable()
@@ -1037,7 +1447,7 @@ namespace CsepVirtualDesktop
             {
                 if (File.Exists(path)) return path;
             }
-            return null;
+            return LookupAppPathRegistry("chrome.exe") ?? LookupOnPath("chrome.exe");
         }
 
         private static string FindEdgeExecutable()
@@ -1045,13 +1455,43 @@ namespace CsepVirtualDesktop
             string[] candidates =
             {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft\Edge\Application\msedge.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe")
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\Edge\Application\msedge.exe")
             };
             foreach (string path in candidates)
             {
                 if (File.Exists(path)) return path;
             }
-            return null;
+            return LookupAppPathRegistry("msedge.exe") ?? LookupOnPath("msedge.exe");
+        }
+
+        private static string FindFirefoxExecutable()
+        {
+            string[] candidates =
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Mozilla Firefox\firefox.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Mozilla Firefox\firefox.exe")
+            };
+            foreach (string path in candidates)
+            {
+                if (File.Exists(path)) return path;
+            }
+            return LookupAppPathRegistry("firefox.exe") ?? LookupOnPath("firefox.exe");
+        }
+
+        private static string FindVsCodeExecutable()
+        {
+            string[] candidates =
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\Microsoft VS Code\Code.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft VS Code\Code.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft VS Code\Code.exe")
+            };
+            foreach (string path in candidates)
+            {
+                if (File.Exists(path)) return path;
+            }
+            return LookupAppPathRegistry("Code.exe") ?? LookupOnPath("Code.exe");
         }
 
         private static string JoinArguments(List<string> args)

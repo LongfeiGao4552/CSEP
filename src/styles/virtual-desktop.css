@@ -177,6 +177,40 @@
   font-size: 12px;
 }
 
+.ent-vd-launcher-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--ent-line);
+  background: var(--ent-panel);
+}
+
+.ent-vd-launcher-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ent-vd-launcher-input {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ent-vd-launcher-input input {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--ent-line-strong);
+  border-radius: 6px;
+  background: var(--ent-panel);
+  color: var(--ent-ink);
+  font: inherit;
+  font-size: 12px;
+}
+
 .ent-vd-handoff-bar {
   display: flex;
   align-items: center;

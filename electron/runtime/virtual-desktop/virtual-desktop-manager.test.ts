@@ -221,6 +221,10 @@ describe('VirtualDesktopManager', () => {
 
       releaseCapture()
       await pendingShot
+
+      // launch_app routes through performAction (not fire-and-forget fast input) so errors surface cleanly
+      await manager.command({ action: 'input', event: { action: 'launch_app', target: 'chrome' } })
+      assert.equal(fastInputs.length, 3)
     } finally {
       await manager.stopAll()
       assert.equal(streamStarts, 0)

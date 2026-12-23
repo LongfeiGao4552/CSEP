@@ -321,19 +321,75 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
             up?.post(tap: .cghidEventTap)
         }
     case "launch_app":
-        let target = action["target"] as? String ?? ""
-        let args = action["args"] as? [String] ?? []
-        if !target.isEmpty {
+        let rawTarget = (action["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var launchArgs = action["args"] as? [String] ?? []
+        if !rawTarget.isEmpty {
+            let lower = rawTarget.lowercased()
+            var appName = rawTarget
+            var profileName: String? = nil
+            var useNewInstance = false
+
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                launchArgs.append(rawTarget)
+                appName = FileManager.default.fileExists(atPath: "/Applications/Google Chrome.app")
+                    ? "Google Chrome"
+                    : (FileManager.default.fileExists(atPath: "/Applications/Microsoft Edge.app") ? "Microsoft Edge" : "Safari")
+                if appName == "Google Chrome" { profileName = "chrome"; useNewInstance = true }
+                else if appName == "Microsoft Edge" { profileName = "edge"; useNewInstance = true }
+            } else if lower == "chrome" || lower == "google chrome" || lower == "browser" || lower == "浏览器" {
+                appName = FileManager.default.fileExists(atPath: "/Applications/Google Chrome.app")
+                    ? "Google Chrome"
+                    : (FileManager.default.fileExists(atPath: "/Applications/Microsoft Edge.app") ? "Microsoft Edge" : "Safari")
+                if appName == "Google Chrome" { profileName = "chrome"; useNewInstance = true }
+                else if appName == "Microsoft Edge" { profileName = "edge"; useNewInstance = true }
+            } else if lower == "edge" || lower == "msedge" || lower == "microsoft edge" {
+                appName = "Microsoft Edge"
+                profileName = "edge"
+                useNewInstance = true
+            } else if lower == "code" || lower == "vscode" || lower == "visual studio code" {
+                appName = "Visual Studio Code"
+                profileName = "vscode"
+                useNewInstance = true
+            }
+
+            if let prof = profileName {
+                let hasUserDataDir = launchArgs.contains { $0.lowercased().hasPrefix("--user-data-dir") }
+                if !hasUserDataDir {
+                    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                        .appendingPathComponent("CSEP-VirtualDesktop/profiles/\(prof)", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+                    launchArgs.insert("--user-data-dir=\(base.path)", at: 0)
+                }
+                if !launchArgs.contains("--new-window") { launchArgs.append("--new-window") }
+                if prof == "chrome" || prof == "edge" {
+                    if !launchArgs.contains("--no-first-run") { launchArgs.append("--no-first-run") }
+                    if !launchArgs.contains("--no-default-browser-check") { launchArgs.append("--no-default-browser-check") }
+                }
+            }
+
+            let beforePids = Set(NSWorkspace.shared.runningApplications.map { $0.processIdentifier })
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            task.arguments = ["-a", target] + (args.isEmpty ? [] : ["--args"] + args)
+            var openArgs: [String] = useNewInstance ? ["-na", appName] : ["-a", appName]
+            if !launchArgs.isEmpty {
+                openArgs += ["--args"] + launchArgs
+            }
+            task.arguments = openArgs
             try? task.run()
             task.waitUntilExit()
-            usleep(600_000)
-            if let running = NSWorkspace.shared.runningApplications.first(where: {
-                ($0.localizedName ?? "").lowercased().contains(target.lowercased())
-            }) {
-                moveAppWindowsToDisplay(pid: running.processIdentifier, bounds: bounds)
+            usleep(700_000)
+
+            let targetLower = appName.lowercased()
+            let newlySpawned = NSWorkspace.shared.runningApplications.first {
+                !beforePids.contains($0.processIdentifier) &&
+                (($0.localizedName ?? "").lowercased().contains(targetLower) ||
+                 ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false))
+            }
+            let running = newlySpawned ?? NSWorkspace.shared.runningApplications.first {
+                ($0.localizedName ?? "").lowercased().contains(targetLower)
+            }
+            if let app = running {
+                moveAppWindowsToDisplay(pid: app.processIdentifier, bounds: bounds)
             }
         }
     case "wait":
