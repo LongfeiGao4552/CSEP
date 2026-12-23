@@ -346,6 +346,9 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
                 appName = "Microsoft Edge"
                 profileName = "edge"
                 useNewInstance = true
+            } else if lower == "firefox" || lower == "mozilla firefox" {
+                appName = "Firefox"
+                useNewInstance = true
             } else if lower == "code" || lower == "vscode" || lower == "visual studio code" {
                 appName = "Visual Studio Code"
                 profileName = "vscode"
@@ -377,19 +380,21 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
             task.arguments = openArgs
             try? task.run()
             task.waitUntilExit()
-            usleep(700_000)
-
-            let targetLower = appName.lowercased()
-            let newlySpawned = NSWorkspace.shared.runningApplications.first {
-                !beforePids.contains($0.processIdentifier) &&
-                (($0.localizedName ?? "").lowercased().contains(targetLower) ||
-                 ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false))
-            }
-            let running = newlySpawned ?? NSWorkspace.shared.runningApplications.first {
-                ($0.localizedName ?? "").lowercased().contains(targetLower)
-            }
-            if let app = running {
-                moveAppWindowsToDisplay(pid: app.processIdentifier, bounds: bounds)
+            for attempt in 0..<3 {
+                usleep(attempt == 0 ? 550_000 : 450_000)
+                let targetLower = appName.lowercased()
+                let newlySpawned = NSWorkspace.shared.runningApplications.first {
+                    !beforePids.contains($0.processIdentifier) &&
+                    (($0.localizedName ?? "").lowercased().contains(targetLower) ||
+                     ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false))
+                }
+                let running = newlySpawned ?? NSWorkspace.shared.runningApplications.first {
+                    ($0.localizedName ?? "").lowercased().contains(targetLower)
+                }
+                if let app = running {
+                    moveAppWindowsToDisplay(pid: app.processIdentifier, bounds: bounds)
+                    if attempt >= 1 { break }
+                }
             }
         }
     case "wait":

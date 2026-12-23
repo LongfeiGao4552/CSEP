@@ -23,6 +23,7 @@ describe('VirtualDesktopSettingsStore', () => {
       const store = new VirtualDesktopSettingsStore(dir, mockCipher)
       const initial = await store.read()
       assert.equal(initial.config.enabled, false)
+      assert.equal(initial.config.macosMode, 'macos-virtual-display')
       assert.equal(initial.hasSavedCredential, false)
 
       await store.writeConfig({ ...defaultVirtualDesktopConfig(), enabled: true, vncPort: 5901 })

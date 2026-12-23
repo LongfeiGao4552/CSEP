@@ -79,7 +79,7 @@ export function defaultVirtualDesktopConfig(): VirtualDesktopConfig {
     enabled: false,
     width: VIRTUAL_DESKTOP_DEFAULT_WIDTH,
     height: VIRTUAL_DESKTOP_DEFAULT_HEIGHT,
-    macosMode: 'macos-vnc',
+    macosMode: 'macos-virtual-display',
     vncPort: 5900,
     vncUsername: '',
     useSshTunnel: false,

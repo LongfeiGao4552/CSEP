@@ -392,3 +392,227 @@
   font-size: 11px;
   color: var(--ent-ink-2);
 }
+
+/* Out-of-the-box onboarding checklist, usage guide popover & first-run tip */
+.ent-vd-onboarding-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px;
+  background: var(--ent-panel-subtle);
+}
+
+.ent-vd-onboarding {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 560px;
+  margin: 0 auto;
+}
+
+.ent-vd-onboarding-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--ent-line);
+  border-radius: 10px;
+  background: var(--ent-panel);
+}
+
+.ent-vd-onboarding-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 auto;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ent-brand-solid) 12%, var(--ent-panel));
+  color: var(--ent-brand-ink);
+}
+
+.ent-vd-onboarding-hero h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ent-ink);
+}
+
+.ent-vd-onboarding-hero p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-onboarding-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--ent-brand-solid) 30%, var(--ent-line));
+  background: color-mix(in srgb, var(--ent-brand-solid) 7%, var(--ent-panel));
+  color: var(--ent-ink);
+  font-size: 12.5px;
+}
+
+.ent-vd-onboarding-status.warn {
+  border-color: color-mix(in srgb, var(--ent-warn, #a15c07) 35%, var(--ent-line));
+  background: color-mix(in srgb, var(--ent-warn, #a15c07) 8%, var(--ent-panel));
+}
+
+.ent-vd-checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ent-vd-check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--ent-line);
+  border-radius: 8px;
+  background: var(--ent-panel);
+}
+
+.ent-vd-check-item.done {
+  border-color: color-mix(in srgb, var(--ent-ok, #16794f) 32%, var(--ent-line));
+}
+
+.ent-vd-check-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-check-item.done .ent-vd-check-icon {
+  color: var(--ent-ok, #16794f);
+}
+
+.ent-vd-check-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.ent-vd-check-body strong {
+  font-size: 13px;
+  color: var(--ent-ink);
+}
+
+.ent-vd-check-body small {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-perm-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.ent-vd-tips-card {
+  padding: 12px 14px;
+  border: 1px solid var(--ent-line);
+  border-radius: 8px;
+  background: var(--ent-panel);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-tips-card strong {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  color: var(--ent-ink);
+}
+
+.ent-vd-tips-card ul {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ent-vd-tips-card li strong {
+  display: inline;
+  margin: 0;
+  font-size: inherit;
+}
+
+.ent-vd-guide-popover {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--ent-line);
+  background: color-mix(in srgb, var(--ent-brand-solid) 5%, var(--ent-panel));
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-guide-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  color: var(--ent-ink);
+}
+
+.ent-vd-guide-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ent-vd-guide-list strong {
+  color: var(--ent-ink);
+}
+
+.ent-vd-first-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--ent-line);
+  background: color-mix(in srgb, var(--ent-brand-solid) 7%, var(--ent-panel));
+  font-size: 12px;
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-advanced {
+  border: 1px solid var(--ent-line);
+  border-radius: 8px;
+  background: var(--ent-panel);
+  padding: 10px 14px;
+}
+
+.ent-vd-advanced summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ent-ink);
+  user-select: none;
+}
+
+.ent-vd-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}

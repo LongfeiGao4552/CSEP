@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { createConnection, createServer } from 'node:net'
 import { join } from 'node:path'
@@ -85,9 +85,21 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
       : join(this.options.userDataDir, 'virtual-desktop-bin', 'csep-virtual-desktop-mac')
   }
 
+  private isSwiftBinaryStale(bin: string): boolean {
+    if (!existsSync(bin)) return true
+    if (this.options.isPackaged) return false
+    try {
+      const binMtime = statSync(bin).mtimeMs
+      const srcPath = join(this.options.appPath, 'native', 'macos-virtual-desktop', 'VirtualDesktopHelper.swift')
+      return existsSync(srcPath) && statSync(srcPath).mtimeMs > binMtime
+    } catch {
+      return true
+    }
+  }
+
   private async ensureSwiftBinary(): Promise<string> {
     const bin = this.swiftBinaryPath()
-    if (existsSync(bin)) return bin
+    if (!this.isSwiftBinaryStale(bin)) return bin
     if (this.options.isPackaged) {
       throw new Error('当前 macOS 安装包未包含虚拟显示器辅助组件。')
     }

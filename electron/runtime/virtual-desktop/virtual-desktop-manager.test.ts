@@ -289,4 +289,43 @@ describe('VirtualDesktopManager', () => {
       await manager.stopAll()
     }
   })
+
+  it('defaults macOS to zero-config virtual display and forwards permission settings actions', async () => {
+    const settings = createFakeSettings()
+    const openedTargets: string[] = []
+    const driver: VirtualDesktopDriver = {
+      platform: 'darwin',
+      async probe() {
+        return {
+          ready: false,
+          transport: 'macos-virtual-display',
+          screenRecordingGranted: false,
+          accessibilityGranted: true,
+          summary: '请在 macOS 系统设置中授权屏幕录制。',
+        }
+      },
+      async openSystemSettings(target) {
+        openedTargets.push(target)
+      },
+      async start(options) {
+        return { width: options.width, height: options.height, transport: options.mode }
+      },
+      async captureFrame() {
+        return { width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.from('mac').toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction() { return },
+      async stop() { return },
+    }
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const initial = await manager.getState()
+    assert.equal(initial.backendMode, 'macos-virtual-display')
+    assert.equal(initial.config.macosMode, 'macos-virtual-display')
+
+    const probed = await manager.command({ action: 'probe' })
+    assert.equal(probed.state.diagnostics?.screenRecordingGranted, false)
+    assert.equal(probed.state.diagnostics?.accessibilityGranted, true)
+
+    await manager.command({ action: 'openSystemSettings', target: 'screen-recording' })
+    assert.deepEqual(openedTargets, ['screen-recording'])
+  })
 })

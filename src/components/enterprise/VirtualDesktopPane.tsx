@@ -1,7 +1,23 @@
-import { Eye, EyeOff, Hand, Lock, Maximize2, Minimize2, Monitor, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Square, X } from 'lucide-react'
+import { CheckCircle2, Circle, Eye, EyeOff, Hand, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Sparkles, Square, Wrench, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { VirtualDesktopAction, VirtualDesktopFrame, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
+
+const FIRST_TIP_STORAGE_KEY = 'csep.virtualDesktop.firstTipDismissed'
+
+function readFirstTipDismissed(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage?.getItem(FIRST_TIP_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeFirstTipDismissed(): void {
+  try {
+    if (typeof window !== 'undefined') window.localStorage?.setItem(FIRST_TIP_STORAGE_KEY, '1')
+  } catch { /* ignore */ }
+}
 
 export function useVirtualDesktop(taskId?: string) {
   const api = typeof window !== 'undefined' ? window.electronAPI : undefined
@@ -67,6 +83,15 @@ export function useVirtualDesktop(taskId?: string) {
   }, [api, available, command, taskId])
 
   const connected = Boolean(state && ['ready', 'running', 'takeover', 'handoff'].includes(state.status))
+  const autoProbedRef = useRef(false)
+
+  // Auto-probe environment readiness as soon as the panel opens while disconnected,
+  // so users immediately see an accurate setup checklist without visiting Settings.
+  useEffect(() => {
+    if (!available || !open || connected || !state || state.diagnostics || autoProbedRef.current) return
+    autoProbedRef.current = true
+    void command({ action: 'probe' }, true)
+  }, [available, command, connected, open, state])
 
   // Fallback IPC preview loop: runs only when the local binary WebSocket stream is not active.
   useEffect(() => {
@@ -287,6 +312,9 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const [textInput, setTextInput] = useState('')
   const [hasPaintedFrame, setHasPaintedFrame] = useState(false)
   const [streamDimensions, setStreamDimensions] = useState<{ width: number; height: number } | null>(null)
+  const [showGuide, setShowGuide] = useState(false)
+  const [firstTipDismissed, setFirstTipDismissed] = useState<boolean>(readFirstTipDismissed)
+  const pendingSettingsReturnRef = useRef(false)
 
   const width = streamDimensions?.width ?? frame?.width ?? state?.width ?? 1280
   const height = streamDimensions?.height ?? frame?.height ?? state?.height ?? 800
@@ -294,6 +322,43 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const interactive = Boolean(state && (state.status === 'takeover' || state.status === 'handoff' || state.status === 'ready'))
   const streamUrl = state?.stream?.url
   const streamToken = state?.stream?.token
+  const isWin = state?.platform === 'win32'
+  const isMac = state?.platform === 'darwin'
+  const macMode = state?.config.macosMode ?? 'macos-virtual-display'
+  const envReady = state?.diagnostics?.ready === true
+
+  // Automatically re-probe once when the user switches back from OS System Settings (e.g., macOS permissions).
+  useEffect(() => {
+    if (typeof window === 'undefined' || connected) return
+    const onFocus = () => {
+      if (!pendingSettingsReturnRef.current) return
+      pendingSettingsReturnRef.current = false
+      void command({ action: 'probe' }, true)
+    }
+    window.addEventListener('focus', onFocus)
+    return () => { window.removeEventListener('focus', onFocus) }
+  }, [command, connected])
+
+  const openMacPermissionSettings = useCallback((target: 'screen-recording' | 'accessibility' | 'screen-sharing') => {
+    pendingSettingsReturnRef.current = true
+    void command({ action: 'openSystemSettings', target }, true)
+  }, [command])
+
+  const handleQuickEnableAndStart = useCallback(async () => {
+    const enabledRes = state?.enabled
+      ? { state }
+      : await command({ action: 'configure', config: { enabled: true } })
+    if (!enabledRes?.state.enabled) return
+    const probed = enabledRes.state.diagnostics ?? (await command({ action: 'probe' }, true))?.state.diagnostics ?? null
+    if (probed?.ready) {
+      await command({ action: 'start', ...(taskId ? { taskId } : {}) })
+    }
+  }, [command, state, taskId])
+
+  const dismissFirstTip = useCallback(() => {
+    setFirstTipDismissed(true)
+    writeFirstTipDismissed()
+  }, [])
 
   useEffect(() => {
     if (!connected) {
@@ -570,7 +635,7 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   }
 
   const statusBadge = !state ? '未初始化'
-    : state.status === 'disabled' ? '未在设置中启用'
+    : state.status === 'disabled' ? '待开启'
       : state.status === 'idle' ? '待命'
         : state.status === 'starting' ? '连接中…'
           : state.status === 'auth_required' ? '等待验证本机账户'
@@ -592,6 +657,16 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
         <span className={`ent-vd-pill ${pillTone}`}>{statusBadge}</span>
         <span className="ent-vd-pane-gap" />
         <small>{width}×{height}</small>
+        <button
+          type="button"
+          className="ent-browser-icon"
+          aria-label="虚拟桌面使用指南"
+          aria-expanded={showGuide}
+          title="使用指南"
+          onClick={() => setShowGuide(v => !v)}
+        >
+          <HelpCircle size={15} aria-hidden />
+        </button>
         <button type="button" className="ent-browser-icon" aria-label={expanded ? '恢复并排视图' : '放大虚拟桌面'} onClick={desktop.expand}>
           {expanded ? <Minimize2 size={15} aria-hidden /> : <Maximize2 size={15} aria-hidden />}
         </button>
@@ -616,18 +691,34 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
       )}
 
       <div className="ent-vd-pane-toolbar">
-        <span>{state?.currentActivity || (connected ? '本机隔离会话运行中，不抢占主桌面光标' : '通过本机连接运行，无需远程服务器')}</span>
+        <span>
+          {state?.currentActivity || (connected
+            ? (isMac && macMode === 'macos-virtual-display' ? '本机虚拟副屏运行中，可随时人工接管' : '本机隔离会话运行中，不抢占主桌面光标')
+            : '纯本地隔离运行，无需远程服务器')}
+        </span>
         <div className="ent-vd-actions">
           {!connected ? (
-            <button
-              type="button"
-              className="ent-btn primary sm"
-              disabled={busy || !state?.enabled}
-              onClick={() => void command({ action: 'start', ...(taskId ? { taskId } : {}) })}
-            >
-              <Play size={13} aria-hidden />
-              启动虚拟桌面
-            </button>
+            !state?.enabled ? (
+              <button
+                type="button"
+                className="ent-btn primary sm"
+                disabled={busy || !state?.supported}
+                onClick={() => void handleQuickEnableAndStart()}
+              >
+                <Sparkles size={13} aria-hidden />
+                一键开启
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ent-btn primary sm"
+                disabled={busy || state.status === 'starting'}
+                onClick={() => void command({ action: 'start', ...(taskId ? { taskId } : {}) })}
+              >
+                <Play size={13} aria-hidden />
+                {state.status === 'starting' ? '启动中…' : '启动虚拟桌面'}
+              </button>
+            )
           ) : (
             <>
               {state?.status === 'takeover' ? (
@@ -654,6 +745,29 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
         </div>
       </div>
 
+      {showGuide && (
+        <section className="ent-vd-guide-popover" aria-label="虚拟桌面使用说明">
+          <div className="ent-vd-guide-popover-head">
+            <strong>虚拟桌面使用指南</strong>
+            <button type="button" className="ent-browser-icon" aria-label="关闭使用指南" onClick={() => setShowGuide(false)}>
+              <X size={14} aria-hidden />
+            </button>
+          </div>
+          <ol className="ent-vd-guide-list">
+            <li><strong>对话直接操控</strong>：在左侧对话框直接提出需求（例如“在虚拟桌面打开浏览器帮我查……”），AI 会自动连接并在右侧操作。</li>
+            <li><strong>随时接管与交还</strong>：遇到登录、扫码或验证码时，点击「接管操作」即可用鼠标键盘直接操作画面（输入中文可用底部输入框），完成后点「交还 AI」。</li>
+            <li><strong>多开与隔离提示</strong>：点击虚拟桌面里的 Chrome / Edge / 夸克会自动以独立配置启动，不与主桌面冲突；钉钉、微信若需主桌面保持在线，建议在虚拟桌面浏览器中使用网页版。</li>
+          </ol>
+        </section>
+      )}
+
+      {connected && hasPaintedFrame && !firstTipDismissed && !showGuide && (
+        <div className="ent-vd-first-tip" role="note">
+          <span>提示：可直接用鼠标和键盘操作下方画面，或在左侧发消息让 AI 执行；遇到扫码/登录可点上方「接管操作」。</span>
+          <button type="button" className="ent-btn sm ghost" onClick={dismissFirstTip}>知道了</button>
+        </div>
+      )}
+
       {state?.status === 'auth_required' && expanded && (
         <div className="ent-vd-pane-auth-wrap">
           <VirtualDesktopAuthCard taskId={taskId} desktop={desktop} />
@@ -664,120 +778,270 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
         <p className="ent-vd-error" role="alert">{error || state?.errorMessage}</p>
       )}
 
-      <div className="ent-vd-stage-wrap">
-        <div
-          ref={stageRef}
-          tabIndex={0}
-          role="application"
-          aria-label={interactive ? '可交互虚拟桌面画面（鼠标移动、点击、拖拽和按键会实时发送到虚拟桌面）' : '虚拟桌面预览画面'}
-          className={`ent-vd-stage${interactive ? ' interactive' : ''}`}
-          style={{ aspectRatio: `${width} / ${height}` }}
-          onPointerMove={event => {
-            if (!interactive) return
-            const pt = toDesktopPoint(event.clientX, event.clientY)
-            if (pt) scheduleMove(pt)
-          }}
-          onPointerDown={event => {
-            if (!interactive) return
-            if (event.button > 2) return
-            if (event.button === 1) event.preventDefault()
-            stageRef.current?.focus()
-            try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* ignore */ }
-            const pt = toDesktopPoint(event.clientX, event.clientY)
-            if (!pt) return
-            lastPointRef.current = pt
-            pendingMoveRef.current = null
-            lastSentMoveRef.current = pt
-            const btn = mapMouseButton(event.button)
-            pressedButtonsRef.current.add(btn)
-            sendInput({ action: 'mouse_down', x: pt.x, y: pt.y, button: btn })
-          }}
-          onPointerUp={event => {
-            if (!interactive) return
-            if (event.button > 2) return
-            try {
-              if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-                event.currentTarget.releasePointerCapture(event.pointerId)
-              }
-            } catch { /* ignore */ }
-            flushPendingMove()
-            const pt = toDesktopPoint(event.clientX, event.clientY) ?? lastPointRef.current
-            lastPointRef.current = pt
-            const btn = mapMouseButton(event.button)
-            pressedButtonsRef.current.delete(btn)
-            sendInput({ action: 'mouse_up', x: pt.x, y: pt.y, button: btn })
-          }}
-          onLostPointerCapture={() => {
-            releaseAllButtons()
-          }}
-          onContextMenu={event => {
-            if (!interactive) return
-            event.preventDefault()
-          }}
-          onKeyDown={event => {
-            if (!interactive) return
-            if (event.metaKey || event.ctrlKey || event.altKey) {
-              const mods: string[] = []
-              if (event.ctrlKey) mods.push('ctrl')
-              if (event.altKey) mods.push('alt')
-              if (event.shiftKey) mods.push('shift')
-              if (event.metaKey) mods.push('cmd')
-              if (!['Control', 'Alt', 'Shift', 'Meta'].includes(event.key)) {
-                event.preventDefault()
-                sendInput({ action: 'hotkey', keys: [...mods, event.key] })
-              }
-              return
-            }
-            if (event.key.length === 1) {
-              event.preventDefault()
-              sendInput({ action: 'type_text', text: event.key })
-            } else if (['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) {
-              event.preventDefault()
-              sendInput({ action: 'press_key', key: event.key })
-            }
-          }}
-        >
-          <canvas
-            ref={canvasRef}
-            width={width}
-            height={height}
-            aria-label="本地虚拟桌面实时画面"
-            style={{ display: hasPaintedFrame ? 'block' : 'none', width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none' }}
-          />
-          {hasPaintedFrame ? (
-            state?.lastCursor && state.status === 'running' ? (
-              <span
-                className="ent-vd-cursor"
-                aria-hidden
-                style={{
-                  left: `${(state.lastCursor.x / width) * 100}%`,
-                  top: `${(state.lastCursor.y / height) * 100}%`,
-                }}
-              />
-            ) : null
-          ) : (
-            <div className="ent-vd-placeholder">
-              <Monitor size={28} aria-hidden />
-              <strong>
-                {!state?.enabled
-                  ? '尚未开启虚拟桌面操控'
-                  : state.status === 'auth_required'
-                    ? '请在左侧对话框中输入本机账户密码'
-                    : connected
-                      ? '正在获取虚拟桌面画面…'
-                      : '本地虚拟桌面未启动'}
-              </strong>
-              <span>
-                {!state?.enabled
-                  ? '请先前往「设置 → 虚拟桌面操控」开启功能并检测本机环境。'
-                  : state.status === 'auth_required'
-                    ? '完成本机账户验证后将自动连接并继续虚拟桌面任务，无需弹出系统窗口。'
-                    : '在对话中让 AI 操作本地软件，或点击上方「启动虚拟桌面」立即连接。'}
-              </span>
+      {!connected ? (
+        <div className="ent-vd-onboarding-wrap">
+          <section className="ent-vd-onboarding" aria-label="虚拟桌面新手引导与环境准备">
+            <div className="ent-vd-onboarding-hero">
+              <span className="ent-vd-onboarding-icon" aria-hidden><Monitor size={20} /></span>
+              <div>
+                <h3>本地虚拟桌面 · 开箱即用</h3>
+                <p>
+                  {isMac
+                    ? macMode === 'macos-virtual-display'
+                      ? '自动创建本机虚拟副屏，免配置 VNC 与密码，无需远程服务器。'
+                      : '通过本机屏幕共享 VNC 连接独立桌面，无需远程服务器。'
+                    : '在本机独立子会话中运行浏览器和桌面软件，不抢占主桌面鼠标，无需远程服务器。'}
+                </p>
+              </div>
             </div>
-          )}
+
+            {state?.status === 'starting' && (
+              <div className="ent-vd-onboarding-status" role="status">
+                <LoaderCircle size={15} className="ent-spin" aria-hidden />
+                <span>{state.currentActivity || '正在建立本机隔离会话并准备桌面画面…'}</span>
+              </div>
+            )}
+
+            {state?.status === 'auth_required' && (
+              <div className="ent-vd-onboarding-status warn" role="status">
+                <Lock size={15} aria-hidden />
+                <span>请在左侧对话框上方的验证卡片中输入一次本机账户密码（加密保存后后续免输）。</span>
+              </div>
+            )}
+
+            <ol className="ent-vd-checklist" aria-label="准备步骤">
+              <li className={`ent-vd-check-item${state?.enabled ? ' done' : ''}`}>
+                <span className="ent-vd-check-icon" aria-hidden>
+                  {state?.enabled ? <CheckCircle2 size={16} /> : <Circle size={16} />}
+                </span>
+                <div className="ent-vd-check-body">
+                  <strong>1. 开启本地虚拟桌面</strong>
+                  <small>{state?.enabled ? '已开启，对话中的硅基员工可按需调用虚拟桌面。' : '无需跳转设置页，点击右侧按钮即可一键开启。'}</small>
+                </div>
+                {!state?.enabled && (
+                  <button
+                    type="button"
+                    className="ent-btn sm primary"
+                    disabled={busy || !state?.supported}
+                    onClick={() => void command({ action: 'configure', config: { enabled: true } })}
+                  >
+                    一键开启
+                  </button>
+                )}
+              </li>
+
+              <li className={`ent-vd-check-item${envReady ? ' done' : ''}`}>
+                <span className="ent-vd-check-icon" aria-hidden>
+                  {envReady ? <CheckCircle2 size={16} /> : <Circle size={16} />}
+                </span>
+                <div className="ent-vd-check-body">
+                  <strong>
+                    {isMac
+                      ? macMode === 'macos-virtual-display'
+                        ? '2. 授予 macOS 屏幕录制与辅助功能权限'
+                        : '2. 开启 macOS 本机屏幕共享'
+                      : '2. 确认 Windows 本地子会话就绪'}
+                  </strong>
+                  <small>
+                    {state?.diagnostics?.summary || '正在检测本机运行环境…'}
+                  </small>
+                  {isMac && macMode === 'macos-virtual-display' && (
+                    <div className="ent-vd-perm-row">
+                      <span className={`ent-vd-pill${state?.diagnostics?.screenRecordingGranted ? ' ok' : ' warn'}`}>
+                        屏幕录制：{state?.diagnostics?.screenRecordingGranted ? '已授权' : '未授权'}
+                      </span>
+                      {!state?.diagnostics?.screenRecordingGranted && (
+                        <button type="button" className="ent-btn sm" disabled={busy} onClick={() => openMacPermissionSettings('screen-recording')}>
+                          前往授权
+                        </button>
+                      )}
+                      <span className={`ent-vd-pill${state?.diagnostics?.accessibilityGranted ? ' ok' : ' warn'}`}>
+                        辅助功能：{state?.diagnostics?.accessibilityGranted ? '已授权' : '未授权'}
+                      </span>
+                      {!state?.diagnostics?.accessibilityGranted && (
+                        <button type="button" className="ent-btn sm" disabled={busy} onClick={() => openMacPermissionSettings('accessibility')}>
+                          前往授权
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {isMac && macMode === 'macos-vnc' && (
+                    <div className="ent-vd-perm-row">
+                      <button type="button" className="ent-btn sm" disabled={busy} onClick={() => openMacPermissionSettings('screen-sharing')}>
+                        打开屏幕共享设置
+                      </button>
+                      <button
+                        type="button"
+                        className="ent-btn sm ghost"
+                        disabled={busy}
+                        onClick={async () => {
+                          await command({ action: 'configure', config: { macosMode: 'macos-virtual-display' } })
+                          await command({ action: 'probe' }, true)
+                        }}
+                      >
+                        改用免配置虚拟副屏（推荐）
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="ent-vd-actions">
+                  {isWin && state?.diagnostics?.childSessionsEnabled === false && (
+                    <button
+                      type="button"
+                      className="ent-btn sm primary"
+                      disabled={busy}
+                      onClick={() => void command({ action: 'enableWindowsChildSessions' })}
+                    >
+                      <Wrench size={13} aria-hidden />
+                      一键启用
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ent-btn sm"
+                    disabled={busy || !state?.supported}
+                    onClick={() => void command({ action: 'probe' })}
+                  >
+                    <RefreshCw size={13} className={busy ? 'ent-spin' : undefined} aria-hidden />
+                    检测
+                  </button>
+                </div>
+              </li>
+
+              <li className="ent-vd-check-item">
+                <span className="ent-vd-check-icon" aria-hidden><Sparkles size={16} /></span>
+                <div className="ent-vd-check-body">
+                  <strong>3. 启动并开始使用</strong>
+                  <small>
+                    {isWin
+                      ? '首次启动如遇本机登录验证，会在左侧对话框内联提示填写一次密码，之后直接免密进入。'
+                      : '权限就绪后点击启动，系统会自动创建隔离虚拟副屏并实时推送画面。'}
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  className="ent-btn sm primary"
+                  disabled={busy || !state?.supported || state.status === 'starting' || (state.enabled && state.diagnostics !== null && !envReady)}
+                  onClick={() => void handleQuickEnableAndStart()}
+                >
+                  <Play size={13} aria-hidden />
+                  {!state?.enabled ? '一键开启并启动' : state.status === 'starting' ? '启动中…' : '立即启动'}
+                </button>
+              </li>
+            </ol>
+
+            <div className="ent-vd-tips-card">
+              <strong>怎么配合 AI 使用？</strong>
+              <ul>
+                <li><strong>直接发消息</strong>：在左侧对话框说“在虚拟桌面打开浏览器帮我查……”即可自动启动操作。</li>
+                <li><strong>随时人工接管</strong>：遇扫码、登录、验证码时点「接管操作」亲自操作，完成后点「交还 AI」。</li>
+                <li><strong>软件多开隔离</strong>：直接点击 Chrome / Edge / 夸克会自动独立多开；微信/钉钉若需主桌面在线，建议在虚拟桌面浏览器使用网页版。</li>
+              </ul>
+            </div>
+          </section>
         </div>
-      </div>
+      ) : (
+        <div className="ent-vd-stage-wrap">
+          <div
+            ref={stageRef}
+            tabIndex={0}
+            role="application"
+            aria-label={interactive ? '可交互虚拟桌面画面（鼠标移动、点击、拖拽和按键会实时发送到虚拟桌面）' : '虚拟桌面预览画面'}
+            className={`ent-vd-stage${interactive ? ' interactive' : ''}`}
+            style={{ aspectRatio: `${width} / ${height}` }}
+            onPointerMove={event => {
+              if (!interactive) return
+              const pt = toDesktopPoint(event.clientX, event.clientY)
+              if (pt) scheduleMove(pt)
+            }}
+            onPointerDown={event => {
+              if (!interactive) return
+              if (event.button > 2) return
+              if (event.button === 1) event.preventDefault()
+              stageRef.current?.focus()
+              try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* ignore */ }
+              const pt = toDesktopPoint(event.clientX, event.clientY)
+              if (!pt) return
+              lastPointRef.current = pt
+              pendingMoveRef.current = null
+              lastSentMoveRef.current = pt
+              const btn = mapMouseButton(event.button)
+              pressedButtonsRef.current.add(btn)
+              sendInput({ action: 'mouse_down', x: pt.x, y: pt.y, button: btn })
+            }}
+            onPointerUp={event => {
+              if (!interactive) return
+              if (event.button > 2) return
+              try {
+                if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                  event.currentTarget.releasePointerCapture(event.pointerId)
+                }
+              } catch { /* ignore */ }
+              flushPendingMove()
+              const pt = toDesktopPoint(event.clientX, event.clientY) ?? lastPointRef.current
+              lastPointRef.current = pt
+              const btn = mapMouseButton(event.button)
+              pressedButtonsRef.current.delete(btn)
+              sendInput({ action: 'mouse_up', x: pt.x, y: pt.y, button: btn })
+            }}
+            onLostPointerCapture={() => {
+              releaseAllButtons()
+            }}
+            onContextMenu={event => {
+              if (!interactive) return
+              event.preventDefault()
+            }}
+            onKeyDown={event => {
+              if (!interactive) return
+              if (event.metaKey || event.ctrlKey || event.altKey) {
+                const mods: string[] = []
+                if (event.ctrlKey) mods.push('ctrl')
+                if (event.altKey) mods.push('alt')
+                if (event.shiftKey) mods.push('shift')
+                if (event.metaKey) mods.push('cmd')
+                if (!['Control', 'Alt', 'Shift', 'Meta'].includes(event.key)) {
+                  event.preventDefault()
+                  sendInput({ action: 'hotkey', keys: [...mods, event.key] })
+                }
+                return
+              }
+              if (event.key.length === 1) {
+                event.preventDefault()
+                sendInput({ action: 'type_text', text: event.key })
+              } else if (['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) {
+                event.preventDefault()
+                sendInput({ action: 'press_key', key: event.key })
+              }
+            }}
+          >
+            <canvas
+              ref={canvasRef}
+              width={width}
+              height={height}
+              aria-label="本地虚拟桌面实时画面"
+              style={{ display: hasPaintedFrame ? 'block' : 'none', width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none' }}
+            />
+            {hasPaintedFrame ? (
+              state?.lastCursor && state.status === 'running' ? (
+                <span
+                  className="ent-vd-cursor"
+                  aria-hidden
+                  style={{
+                    left: `${(state.lastCursor.x / width) * 100}%`,
+                    top: `${(state.lastCursor.y / height) * 100}%`,
+                  }}
+                />
+              ) : null
+            ) : (
+              <div className="ent-vd-placeholder">
+                <LoaderCircle size={24} className="ent-spin" aria-hidden />
+                <strong>正在获取虚拟桌面实时画面…</strong>
+                <span>画面即将呈现，随后可直接用鼠键操作或在左侧对话中让 AI 执行。</span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {interactive && (
         <div className="ent-vd-input-bar">

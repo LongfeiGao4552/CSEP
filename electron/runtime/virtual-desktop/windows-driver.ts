@@ -7,10 +7,11 @@ import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { logger } from '../../common/logger'
 import { describeError } from '../../common/redact'
-import type {
-  VirtualDesktopAction,
-  VirtualDesktopConfig,
-  VirtualDesktopDiagnostics,
+import {
+  defaultVirtualDesktopConfig,
+  type VirtualDesktopAction,
+  type VirtualDesktopConfig,
+  type VirtualDesktopDiagnostics,
 } from '../../../src/shared/virtual-desktop'
 import {
   VirtualDesktopCredentialRequiredError,
@@ -155,8 +156,8 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
       log.warn('elevated child session enable cancelled or failed', { cause: describeError(error) })
     }
     return this.probe({
-      enabled: true, width: 1280, height: 800, macosMode: 'macos-vnc',
-      vncPort: 5900, vncUsername: '', useSshTunnel: false, blockedApps: [],
+      ...defaultVirtualDesktopConfig(),
+      enabled: true,
     })
   }
 
