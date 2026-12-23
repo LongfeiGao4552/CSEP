@@ -1,4 +1,4 @@
-import { AppWindow, Eye, EyeOff, Globe, Hand, Lock, Maximize2, Minimize2, Monitor, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Square, X } from 'lucide-react'
+import { Eye, EyeOff, Hand, Lock, Maximize2, Minimize2, Monitor, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Square, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { VirtualDesktopAction, VirtualDesktopFrame, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
@@ -285,8 +285,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
     x: 0, y: 0, deltaX: 0, deltaY: 0, raf: null,
   })
   const [textInput, setTextInput] = useState('')
-  const [launcherOpen, setLauncherOpen] = useState(false)
-  const [launchTarget, setLaunchTarget] = useState('')
   const [hasPaintedFrame, setHasPaintedFrame] = useState(false)
   const [streamDimensions, setStreamDimensions] = useState<{ width: number; height: number } | null>(null)
 
@@ -571,16 +569,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
     sendInput({ action: 'type_text', text: value })
   }
 
-  const launchInDesktop = useCallback(async (rawTarget: string) => {
-    const trimmed = rawTarget.trim()
-    if (!trimmed || !interactive) return
-    markInteractiveBurst()
-    const res = await command({ action: 'input', event: { action: 'launch_app', target: trimmed } }, false)
-    if (res) {
-      setLaunchTarget('')
-    }
-  }, [command, interactive, markInteractiveBurst])
-
   const statusBadge = !state ? '未初始化'
     : state.status === 'disabled' ? '未在设置中启用'
       : state.status === 'idle' ? '待命'
@@ -642,30 +630,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
             </button>
           ) : (
             <>
-              {interactive && (
-                <>
-                  <button
-                    type="button"
-                    className="ent-btn sm"
-                    disabled={busy}
-                    title="使用独立隔离配置启动虚拟桌面浏览器（不与主桌面冲突）"
-                    onClick={() => void launchInDesktop('chrome')}
-                  >
-                    <Globe size={13} aria-hidden />
-                    打开浏览器
-                  </button>
-                  <button
-                    type="button"
-                    className="ent-btn sm"
-                    disabled={busy}
-                    aria-expanded={launcherOpen}
-                    onClick={() => setLauncherOpen(v => !v)}
-                  >
-                    <AppWindow size={13} aria-hidden />
-                    启动应用
-                  </button>
-                </>
-              )}
               {state?.status === 'takeover' ? (
                 <button type="button" className="ent-btn primary sm" disabled={busy} onClick={() => void command({ action: 'resume' })}>
                   <RotateCcw size={13} aria-hidden />
@@ -689,37 +653,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
           )}
         </div>
       </div>
-
-      {connected && interactive && launcherOpen && (
-        <div className="ent-vd-launcher-bar" role="region" aria-label="在虚拟桌面中隔离启动应用或网址">
-          <div className="ent-vd-launcher-presets">
-            <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void launchInDesktop('chrome')}>Chrome (隔离)</button>
-            <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void launchInDesktop('edge')}>Edge (隔离)</button>
-            <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void launchInDesktop('code')}>VS Code (隔离)</button>
-            <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void launchInDesktop('explorer')}>文件管理器</button>
-            <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void launchInDesktop('notepad')}>记事本</button>
-          </div>
-          <div className="ent-vd-launcher-input">
-            <input
-              type="text"
-              aria-label="在虚拟桌面中打开网址或应用"
-              placeholder="输入网址（https://...）或应用名（如 edge、code、Apipost），自动隔离配置启动…"
-              value={launchTarget}
-              disabled={busy}
-              onChange={event => setLaunchTarget(event.target.value)}
-              onKeyDown={event => {
-                if (event.key === 'Enter') {
-                  event.preventDefault()
-                  void launchInDesktop(launchTarget)
-                }
-              }}
-            />
-            <button type="button" className="ent-btn primary sm" disabled={busy || !launchTarget.trim()} onClick={() => void launchInDesktop(launchTarget)}>
-              打开
-            </button>
-          </div>
-        </div>
-      )}
 
       {state?.status === 'auth_required' && expanded && (
         <div className="ent-vd-pane-auth-wrap">
