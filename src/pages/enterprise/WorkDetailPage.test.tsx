@@ -76,6 +76,7 @@ const dependencies: Record<string, unknown> = {
   '../../components/enterprise/WorkTalkDrawer': { WorkConversation: ({ beforeComposer }: { beforeComposer?: React.ReactNode }) => beforeComposer ?? null, WorkTalkDrawer: () => null },
   '../../components/enterprise/WorkScriptJobs': { WorkScriptJobs },
   '../../components/enterprise/BrowserWorkspace': { useBrowserWorkspace: () => ({ available: false }), BrowserWorkspacePanel: () => null },
+  '../../components/enterprise/VirtualDesktopPane': { useVirtualDesktop: () => ({ available: false }), VirtualDesktopPanel: () => null, VirtualDesktopAuthCard: () => null },
   '../../components/enterprise/WechatConversationAttachments': { WechatConversationAttachments: () => null },
   '../../components/enterprise/IconHint': { IconHint: ({ children, label }: { children: React.ReactNode; label: string }) => React.createElement('span', { 'data-hint': label }, children) },
   '../../components/enterprise/WorkIndicators': { WorkStatusIcon: ({ work }: { work: WorkItem }) => <span data-work-status={work.status} />, WorkTypeTag: () => null },

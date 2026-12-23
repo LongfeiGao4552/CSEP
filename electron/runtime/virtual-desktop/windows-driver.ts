@@ -1,0 +1,386 @@
+import { randomBytes, randomUUID } from 'node:crypto'
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { existsSync, statSync } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { promisify } from 'node:util'
+import { logger } from '../../common/logger'
+import { describeError } from '../../common/redact'
+import type {
+  VirtualDesktopAction,
+  VirtualDesktopConfig,
+  VirtualDesktopDiagnostics,
+} from '../../../src/shared/virtual-desktop'
+import {
+  VirtualDesktopCredentialRequiredError,
+  type VirtualDesktopCaptureOptions,
+  type VirtualDesktopCapturedFrame,
+  type VirtualDesktopDriver,
+  type VirtualDesktopDriverStartOptions,
+  type VirtualDesktopStreamStartOptions,
+} from '../../domain/virtual-desktop'
+
+const execFileAsync = promisify(execFile)
+const log = logger.child('virtual-desktop-windows')
+
+interface PendingRpc {
+  resolve(value: unknown): void
+  reject(error: Error): void
+  timer: ReturnType<typeof setTimeout>
+}
+
+export interface WindowsVirtualDesktopDriverOptions {
+  appPath: string
+  resourcesPath: string
+  userDataDir: string
+  isPackaged: boolean
+}
+
+export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
+  readonly platform = 'win32' as const
+  private hostProc: ChildProcessWithoutNullStreams | null = null
+  private pending = new Map<string, PendingRpc>()
+  private dimensions = { width: 1280, height: 800 }
+  private buildPromise: Promise<string> | null = null
+
+  constructor(private readonly options: WindowsVirtualDesktopDriverOptions) {}
+
+  private packagedBinaryPath(): string {
+    return join(this.options.resourcesPath, 'virtual-desktop', 'csep-virtual-desktop.exe')
+  }
+
+  private devBinaryDir(): string {
+    return join(this.options.userDataDir, 'virtual-desktop-bin')
+  }
+
+  private devBinaryPath(): string {
+    return join(this.devBinaryDir(), 'csep-virtual-desktop.exe')
+  }
+
+  private devWorkerBinaryPath(): string {
+    return join(this.devBinaryDir(), 'csep-virtual-desktop-worker.exe')
+  }
+
+  private isDevBinaryStale(): boolean {
+    const hostBin = this.devBinaryPath()
+    const workerBin = this.devWorkerBinaryPath()
+    if (!existsSync(hostBin) || !existsSync(workerBin)) return true
+    try {
+      const oldestBin = Math.min(statSync(hostBin).mtimeMs, statSync(workerBin).mtimeMs)
+      const srcDir = join(this.options.appPath, 'native', 'windows-virtual-desktop')
+      for (const file of ['Program.cs', 'InSessionWorker.cs', 'ChildSessionHost.cs']) {
+        const srcPath = join(srcDir, file)
+        if (existsSync(srcPath) && statSync(srcPath).mtimeMs > oldestBin) return true
+      }
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  private async ensureBinary(): Promise<string> {
+    if (this.options.isPackaged) {
+      const packaged = this.packagedBinaryPath()
+      if (!existsSync(packaged)) {
+        throw new Error('当前安装包未包含 Windows 虚拟桌面组件。')
+      }
+      return packaged
+    }
+    const devBin = this.devBinaryPath()
+    if (!this.isDevBinaryStale()) return devBin
+    if (!this.buildPromise) {
+      this.buildPromise = this.compileDevBinary().finally(() => {
+        this.buildPromise = null
+      })
+    }
+    return this.buildPromise
+  }
+
+  private async compileDevBinary(): Promise<string> {
+    const script = join(this.options.appPath, 'scripts', 'build-windows-virtual-desktop.ps1')
+    if (!existsSync(script)) {
+      throw new Error('找不到 Windows 虚拟桌面编译脚本。')
+    }
+    const outDir = this.devBinaryDir()
+    await mkdir(outDir, { recursive: true })
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+    const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    await execFileAsync(powershell, [
+      '-NoProfile', '-NonInteractive', '-File', script, '-OutputDirectory', outDir,
+    ], { windowsHide: true, timeout: 60_000 })
+    const bin = this.devBinaryPath()
+    if (!existsSync(bin)) {
+      throw new Error('Windows 虚拟桌面辅助程序编译完成但未找到输出文件。')
+    }
+    return bin
+  }
+
+  async probe(_config: VirtualDesktopConfig): Promise<VirtualDesktopDiagnostics> {
+    try {
+      const bin = await this.ensureBinary()
+      const { stdout } = await execFileAsync(bin, ['--probe'], { windowsHide: true, timeout: 10_000 })
+      const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>
+      return {
+        ready: parsed.ready === true,
+        summary: typeof parsed.summary === 'string' ? parsed.summary : '已完成本机 Windows 环境检测。',
+        childSessionsEnabled: parsed.childSessionsEnabled === true,
+        activeChildSessionId: typeof parsed.activeChildSessionId === 'number' ? parsed.activeChildSessionId : null,
+        rdpControlAvailable: parsed.rdpControlAvailable === true,
+        helperCompiled: true,
+        ...(typeof parsed.accountName === 'string' && parsed.accountName ? { accountName: parsed.accountName } : {}),
+        ...(typeof parsed.isMicrosoftAccount === 'boolean' ? { isMicrosoftAccount: parsed.isMicrosoftAccount } : {}),
+      }
+    } catch (error) {
+      log.warn('windows virtual desktop probe failed', { cause: describeError(error) })
+      return {
+        ready: false,
+        summary: error instanceof Error ? error.message : '无法检测 Windows 虚拟桌面环境。',
+        helperCompiled: false,
+      }
+    }
+  }
+
+  async enableWindowsChildSessions(): Promise<VirtualDesktopDiagnostics> {
+    const bin = await this.ensureBinary()
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+    const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const escaped = bin.replaceAll("'", "''")
+    try {
+      await execFileAsync(powershell, [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `Start-Process -FilePath '${escaped}' -ArgumentList '--enable-child-sessions' -Verb RunAs -Wait -WindowStyle Hidden`,
+      ], { windowsHide: true, timeout: 60_000 })
+    } catch (error) {
+      log.warn('elevated child session enable cancelled or failed', { cause: describeError(error) })
+    }
+    return this.probe({
+      enabled: true, width: 1280, height: 800, macosMode: 'macos-vnc',
+      vncPort: 5900, vncUsername: '', useSshTunnel: false, blockedApps: [],
+    })
+  }
+
+  async start(options: VirtualDesktopDriverStartOptions, signal?: AbortSignal): Promise<{ width: number; height: number; transport: string }> {
+    await this.stop()
+    const bin = await this.ensureBinary()
+    const pipeName = `csep-vdesktop-${randomBytes(8).toString('hex')}`
+    const token = randomBytes(16).toString('hex')
+    const proc = spawn(bin, [
+      '--host',
+      '--width', String(options.width),
+      '--height', String(options.height),
+      '--pipe', pipeName,
+      '--token', token,
+    ], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+
+    this.hostProc = proc
+    this.dimensions = { width: options.width, height: options.height }
+
+    const rl = createInterface({ input: proc.stdout })
+    let settled = false
+
+    const readyInfo = await new Promise<{ width: number; height: number; transport: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        void this.stop()
+        reject(new Error('启动 Windows 本地虚拟桌面超时，请重试。'))
+      }, 25_000)
+
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        void this.stop()
+        reject(new Error('已取消启动本地虚拟桌面。'))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+
+      rl.on('line', line => {
+        let msg: Record<string, unknown>
+        try { msg = JSON.parse(line) as Record<string, unknown> } catch { return }
+
+        if (!settled && msg.type === 'ready') {
+          settled = true
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
+          const width = typeof msg.width === 'number' ? msg.width : options.width
+          const height = typeof msg.height === 'number' ? msg.height : options.height
+          const transport = typeof msg.transport === 'string' ? msg.transport : 'in-session-pipe'
+          this.dimensions = { width, height }
+          resolve({ width, height, transport })
+          return
+        }
+
+        if (msg.type === 'error' || msg.type === 'disconnected') {
+          const errMsg = typeof msg.message === 'string' ? msg.message : '本地虚拟桌面连接已中断。'
+          const err = msg.code === 'CREDENTIAL_REQUIRED'
+            ? new VirtualDesktopCredentialRequiredError(errMsg, {
+                accountName: typeof msg.accountName === 'string' ? msg.accountName : '',
+                isMicrosoftAccount: msg.isMicrosoftAccount === true,
+              })
+            : new Error(errMsg)
+          if (!settled) {
+            settled = true
+            clearTimeout(timer)
+            signal?.removeEventListener('abort', onAbort)
+            reject(err)
+          } else {
+            this.rejectAll(err)
+          }
+          return
+        }
+
+        if (typeof msg.id === 'string') {
+          const waiter = this.pending.get(msg.id)
+          if (!waiter) return
+          this.pending.delete(msg.id)
+          clearTimeout(waiter.timer)
+          if (msg.ok === true) waiter.resolve(msg.data)
+          else waiter.reject(new Error(typeof msg.error === 'string' ? msg.error : '虚拟桌面操作失败。'))
+        }
+      })
+
+      proc.once('exit', code => {
+        rl.close()
+        const err = new Error(`本地虚拟桌面进程已退出（${code ?? 'signal'}）。`)
+        if (!settled) {
+          settled = true
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
+          reject(err)
+        }
+        this.rejectAll(err)
+        if (this.hostProc === proc) this.hostProc = null
+      })
+
+      // Pass optional local credential strictly over stdin JSON, never in argv/env.
+      // Leave username empty when unconfigured so ChildSessionHost auto-detects MicrosoftAccount / local SAM identity.
+      proc.stdin.write(`${JSON.stringify({
+        cmd: 'init',
+        username: options.vncUsername || '',
+        password: options.credential ?? '',
+      })}\n`)
+    })
+
+    return readyInfo
+  }
+
+  private rpc(payload: Record<string, unknown>, timeoutMs = 15_000, signal?: AbortSignal): Promise<unknown> {
+    const proc = this.hostProc
+    if (!proc || proc.killed || !proc.stdin.writable) {
+      return Promise.reject(new Error('本地虚拟桌面尚未启动。'))
+    }
+    const id = randomUUID()
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error('虚拟桌面命令执行超时。'))
+      }, timeoutMs)
+
+      const onAbort = () => {
+        const entry = this.pending.get(id)
+        if (!entry) return
+        this.pending.delete(id)
+        clearTimeout(entry.timer)
+        reject(new Error('虚拟桌面命令已取消。'))
+      }
+      if (signal) {
+        if (signal.aborted) { clearTimeout(timer); reject(new Error('虚拟桌面命令已取消。')); return }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      this.pending.set(id, {
+        resolve: val => { signal?.removeEventListener('abort', onAbort); resolve(val) },
+        reject: err => { signal?.removeEventListener('abort', onAbort); reject(err) },
+        timer,
+      })
+      proc.stdin.write(`${JSON.stringify({ ...payload, id })}\n`)
+    })
+  }
+
+  async captureFrame(signal?: AbortSignal, options?: VirtualDesktopCaptureOptions): Promise<VirtualDesktopCapturedFrame> {
+    const raw = await this.rpc({
+      cmd: 'screenshot',
+      width: this.dimensions.width,
+      height: this.dimensions.height,
+      ...(typeof options?.quality === 'number' ? { quality: options.quality } : {}),
+      ...(options?.knownHash ? { knownHash: options.knownHash } : {}),
+    }, 10_000, signal) as Record<string, unknown>
+    if (raw?.unchanged === true) {
+      return {
+        unchanged: true,
+        ...(typeof raw.hash === 'string' ? { hash: raw.hash } : {}),
+      }
+    }
+    return {
+      width: typeof raw?.width === 'number' ? raw.width : this.dimensions.width,
+      height: typeof raw?.height === 'number' ? raw.height : this.dimensions.height,
+      mimeType: raw?.mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
+      data: typeof raw?.data === 'string' ? raw.data : '',
+      capturedAt: typeof raw?.capturedAt === 'number' ? raw.capturedAt : Date.now(),
+      ...(typeof raw?.hash === 'string' ? { hash: raw.hash } : {}),
+    }
+  }
+
+  async performAction(action: VirtualDesktopAction, signal?: AbortSignal): Promise<void> {
+    await this.rpc({ cmd: 'action', action }, 15_000, signal)
+  }
+
+  sendFastInput(action: VirtualDesktopAction): void {
+    const proc = this.hostProc
+    if (!proc || proc.killed || !proc.stdin.writable) return
+    proc.stdin.write(`${JSON.stringify({ cmd: 'fast_input', action })}\n`)
+  }
+
+  startFrameStream(options: VirtualDesktopStreamStartOptions): void {
+    const proc = this.hostProc
+    if (!proc || proc.killed || !proc.stdin.writable) return
+    if (!options.ingestPort || !options.ingestToken) return
+    proc.stdin.write(`${JSON.stringify({
+      cmd: 'stream_start',
+      port: options.ingestPort,
+      token: options.ingestToken,
+      fps: options.fps,
+      quality: options.quality,
+      width: this.dimensions.width,
+      height: this.dimensions.height,
+    })}\n`)
+  }
+
+  stopFrameStream(): void {
+    const proc = this.hostProc
+    if (!proc || proc.killed || !proc.stdin.writable) return
+    proc.stdin.write(`${JSON.stringify({ cmd: 'stream_stop' })}\n`)
+  }
+
+  async stop(): Promise<void> {
+    const proc = this.hostProc
+    this.hostProc = null
+    this.rejectAll(new Error('本地虚拟桌面已断开。'))
+    if (!proc) return
+    try {
+      if (proc.stdin.writable) {
+        proc.stdin.write(`${JSON.stringify({ id: 'shutdown', cmd: 'shutdown' })}\n`)
+      }
+    } catch { /* ignore */ }
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(() => {
+        try { proc.kill() } catch { /* ignore */ }
+        resolve()
+      }, 1000)
+      proc.once('exit', () => { clearTimeout(timer); resolve() })
+    })
+  }
+
+  private rejectAll(error: Error): void {
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id)
+      clearTimeout(entry.timer)
+      entry.reject(error)
+    }
+  }
+}

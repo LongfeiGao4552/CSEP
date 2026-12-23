@@ -16,6 +16,7 @@ export class SharedPiSession {
   private managedFileTools = false
   private connectorRevision: string | undefined
   private localMediaBinding?: { host: NonNullable<PiAgentSessionConfig['localMedia']>; pathImport: true | undefined }
+  private virtualDesktopBinding?: { agent: NonNullable<PiAgentSessionConfig['virtualDesktop']> }
   private scheduleBinding?: { submit: NonNullable<PiAgentSessionConfig['conversationSchedule']> }
   private scheduleManagementBinding?: { manage: NonNullable<PiAgentSessionConfig['conversationScheduleManagement']> }
   private approvalBinding?: { authorize: PiAgentSessionConfig['authorizeTool'] }
@@ -45,9 +46,11 @@ export class SharedPiSession {
       // The registered media schema is fixed for the lifetime of the AgentSession.
       const sameLocalMedia = !!this.localMediaBinding === !!config.localMedia &&
         this.localMediaBinding?.pathImport === config.localMedia?.pathImport
+      const sameVirtualDesktop = !!this.virtualDesktopBinding === !!config.virtualDesktop
       // Tools close over the current run's file grants and created-file identities.
-      if (this.session && !this.managedFileTools && !config.toolPolicy?.fileAccess && !config.nativeExecutionFixture && !config.executePython && !config.executePowerShell && !config.assertToolCurrent && !config.sendWechat && !config.sendWechatFile && !config.scheduledConnectorCatalog && !config.resolveConnectorBindingFor && this.modelId === config.modelId && this.vision === (config.vision ?? null) && this.connectorRevision === config.connectorBinding?.revision && sameLocalMedia && !!this.scheduleBinding === !!config.conversationSchedule && !!this.scheduleManagementBinding === !!config.conversationScheduleManagement && this.browserArtifactTaskId === config.browserArtifactTaskId && this.browserProfileScopeDir === config.browserProfileScopeDir) {
+      if (this.session && !this.managedFileTools && !config.toolPolicy?.fileAccess && !config.nativeExecutionFixture && !config.executePython && !config.executePowerShell && !config.assertToolCurrent && !config.sendWechat && !config.sendWechatFile && !config.scheduledConnectorCatalog && !config.resolveConnectorBindingFor && this.modelId === config.modelId && this.vision === (config.vision ?? null) && this.connectorRevision === config.connectorBinding?.revision && sameLocalMedia && sameVirtualDesktop && !!this.scheduleBinding === !!config.conversationSchedule && !!this.scheduleManagementBinding === !!config.conversationScheduleManagement && this.browserArtifactTaskId === config.browserArtifactTaskId && this.browserProfileScopeDir === config.browserProfileScopeDir) {
         if (this.localMediaBinding && config.localMedia) this.localMediaBinding.host = config.localMedia
+        if (this.virtualDesktopBinding && config.virtualDesktop) this.virtualDesktopBinding.agent = config.virtualDesktop
         if (this.scheduleBinding && config.conversationSchedule) this.scheduleBinding.submit = config.conversationSchedule
         if (this.scheduleManagementBinding && config.conversationScheduleManagement) this.scheduleManagementBinding.manage = config.conversationScheduleManagement
         if (this.approvalBinding) this.approvalBinding.authorize = config.authorizeTool
@@ -128,8 +131,8 @@ export class SharedPiSession {
     this.browserProfileScopeDir = config.browserProfileScopeDir
     const binding = { authorize: config.authorizeTool }
     this.approvalBinding = binding
-    return this.bindLocalMedia(this.bindConversationSchedule(this.bindScheduleManagement({ ...config, authorizeTool: (request, detection) =>
-      this.approvalBinding === binding ? binding.authorize(request, detection) : Promise.resolve(false) })))
+    return this.bindVirtualDesktop(this.bindLocalMedia(this.bindConversationSchedule(this.bindScheduleManagement({ ...config, authorizeTool: (request, detection) =>
+      this.approvalBinding === binding ? binding.authorize(request, detection) : Promise.resolve(false) }))))
   }
 
   private browserPolicy(config: PiAgentSessionConfig): string | undefined {
@@ -172,10 +175,39 @@ export class SharedPiSession {
     } }
   }
 
+  private bindVirtualDesktop(config: PiAgentSessionConfig): PiAgentSessionConfig {
+    if (!config.virtualDesktop) {
+      this.virtualDesktopBinding = undefined
+      return config
+    }
+    const binding = { agent: config.virtualDesktop }
+    this.virtualDesktopBinding = binding
+    return {
+      ...config,
+      virtualDesktop: {
+        get width() { return binding.agent.width },
+        get height() { return binding.agent.height },
+        screenshot: async signal => {
+          if (this.virtualDesktopBinding !== binding) throw new Error('本轮无法使用本地虚拟桌面操控。')
+          return binding.agent.screenshot(signal)
+        },
+        act: async (action, signal) => {
+          if (this.virtualDesktopBinding !== binding) throw new Error('本轮无法使用本地虚拟桌面操控。')
+          return binding.agent.act(action, signal)
+        },
+        requestHandoff: async (reason, signal) => {
+          if (this.virtualDesktopBinding !== binding) throw new Error('本轮无法使用本地虚拟桌面操控。')
+          return binding.agent.requestHandoff(reason, signal)
+        },
+      },
+    }
+  }
+
   private async disposeCurrent(): Promise<void> {
     const session = this.session
     this.session = null
     this.localMediaBinding = undefined
+    this.virtualDesktopBinding = undefined
     this.scheduleBinding = undefined
     this.scheduleManagementBinding = undefined
     this.approvalBinding = undefined

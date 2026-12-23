@@ -1,6 +1,8 @@
 import { NotificationService } from '../service/notification-service'
 import type { BrowserWorkspace } from './browser-workspace'
 import { BrowserWorkspaceService } from '../service/browser-workspace-service'
+import type { VirtualDesktopRuntimePort } from '../domain/virtual-desktop'
+import { VirtualDesktopService } from '../service/virtual-desktop-service'
 import { NotificationSocket } from '../common/platform/notification-socket'
 import { SkillSubmissionStore } from '../data/skill-submission-store'
 import { SkillLibraryService } from '../service/skill-library-service'
@@ -150,6 +152,7 @@ export const AUTH_CLEANUP_BUDGET_MS = 5_000
 
 export interface BackendOptions {
   browserWorkspace?: BrowserWorkspace
+  virtualDesktop?: VirtualDesktopRuntimePort
   skillImport?: SkillImportService
   /** Electron 的 userData 目录。所有持久化路径都从它派生。 */
   userDataDir: string
@@ -168,6 +171,7 @@ export interface BackendOptions {
  */
 class BackendRuntime {
   readonly browserWorkspace?: BrowserWorkspaceService
+  readonly virtualDesktop?: VirtualDesktopService
   private readonly browserWorkspaceHost?: BrowserWorkspace
   private arrangementDiscussionLifetime = new AbortController()
   readonly connectors: ConnectorService
@@ -230,7 +234,7 @@ class BackendRuntime {
   private authenticationCleanup: Promise<void> | null = null
   private readonly sessionRecovery: SessionRecovery
 
-  constructor({ userDataDir, renderer, isEncryptionAvailable = () => true, mediaGateway, mediaCapabilities, skillImport, browserWorkspace }: BackendOptions) {
+  constructor({ userDataDir, renderer, isEncryptionAvailable = () => true, mediaGateway, mediaCapabilities, skillImport, browserWorkspace, virtualDesktop }: BackendOptions) {
     this.browserWorkspaceHost = browserWorkspace
     this.skillImport = skillImport
     this.userDataDir = userDataDir
@@ -640,6 +644,11 @@ class BackendRuntime {
       return scope && auth?.memberId === scope.memberId && auth.enterpriseId === scope.enterpriseId ? scope : null
     }, this.tasks, () => this.authSession.getSessionRevision(),
     async id => (await this.scheduledTasks.list()).definitions.some(definition => definition.id === id && !definition.deleted))
+    if (virtualDesktop) this.virtualDesktop = new VirtualDesktopService(virtualDesktop, () => {
+      const scope = this.currentScope()
+      const auth = this.authSession.getMeta()
+      return scope && auth?.memberId === scope.memberId && auth.enterpriseId === scope.enterpriseId ? scope : null
+    }, () => this.authSession.getSessionRevision())
     this.conversations = new ConversationService({ ...shared, tasks: this.tasks, workPlans: this.workPlans, queue: this.conversationQueue, wechat: this.wechat })
     const previewFiles = this.previewFiles = new DocumentPreviewStore(userDataDir, this.workPlans, this.arrangementCheckpoints)
     this.resultArchive = new ResultArchiveService(archiveStore, this, () => app.getPath('documents'), () => this.authSession.getSessionRevision())
@@ -942,6 +951,7 @@ class BackendRuntime {
   async stopAll(options?: { forLogin: boolean }): Promise<void> {
     this.browserWorkspace?.suspend()
     this.browserWorkspaceHost?.clear()
+    await this.virtualDesktop?.stopAll()
     const discussionLifetime = this.arrangementDiscussionLifetime
     discussionLifetime.abort()
     this.attachments.wechatShares.changingWorkspace(options?.forLogin === true)
@@ -1123,6 +1133,10 @@ class BackendRuntime {
       onScriptJobsChanged: () => this.renderer.scriptJobsChanged?.(),
       admitScriptSummary: (taskId, start) => this.conversationQueue.admitScriptSummary(taskId, start),
       browserWorkspace: this.browserWorkspaceHost,
+      virtualDesktop: this.virtualDesktop ? {
+        acquireAgent: (taskId, signal) => this.virtualDesktop!.acquireAgent(taskId, signal),
+        releaseTask: taskId => this.virtualDesktop!.releaseTask(taskId),
+      } : undefined,
       conversationPythonBackend: devBackends?.conversation.python ?? scriptBackends?.conversation.python ?? macPythonBackend,
       conversationPowerShellBackend: devBackends?.conversation.powershell ?? scriptBackends?.conversation.powershell,
       scheduledScriptBackends: devBackends?.scheduled ?? scriptBackends?.scheduled,

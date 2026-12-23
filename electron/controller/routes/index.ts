@@ -28,9 +28,11 @@ import { scheduledRoutes } from './scheduled'
 import { connectorRoutes } from './connectors'
 import { multimediaRoutes } from './multimedia'
 import { browserWorkspaceListeners, browserWorkspaceRoutes } from './browser-workspace'
+import { virtualDesktopRoutes } from './virtual-desktop'
 
 export const routes: readonly Route[] = [
   ...browserWorkspaceRoutes,
+  ...virtualDesktopRoutes,
   ...multimediaRoutes,
   ...connectorRoutes,
   ...skillImportRoutes,

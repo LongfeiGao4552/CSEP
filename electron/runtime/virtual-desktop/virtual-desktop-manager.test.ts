@@ -1,0 +1,288 @@
+import { describe, it } from 'node:test'
+import * as assert from 'node:assert/strict'
+import { defaultVirtualDesktopConfig, type VirtualDesktopAction, type VirtualDesktopConfig, type VirtualDesktopState } from '../../../src/shared/virtual-desktop'
+import {
+  VirtualDesktopBlockedError,
+  VirtualDesktopCredentialRequiredError,
+  type VirtualDesktopDriver,
+  type VirtualDesktopSettingsPort,
+} from '../../domain/virtual-desktop'
+import { VirtualDesktopManager } from './virtual-desktop-manager'
+
+function createFakeSettings(initial?: Partial<VirtualDesktopConfig>): VirtualDesktopSettingsPort & { secret?: string } {
+  let config: VirtualDesktopConfig = { ...defaultVirtualDesktopConfig(), ...initial }
+  const store: VirtualDesktopSettingsPort & { secret?: string } = {
+    secret: undefined,
+    async read() {
+      return { config: { ...config, blockedApps: [...config.blockedApps] }, hasSavedCredential: !!store.secret }
+    },
+    async writeConfig(next) {
+      config = { ...next, blockedApps: [...next.blockedApps] }
+    },
+    async readCredential() { return store.secret },
+    async writeCredential(secret) { store.secret = secret },
+    async clearCredential() { store.secret = undefined },
+  }
+  return store
+}
+
+function createFakeDriver() {
+  const actions: VirtualDesktopAction[] = []
+  let started = 0
+  let stopped = 0
+  let frames = 0
+  let lastCredential: string | undefined
+
+  const driver: VirtualDesktopDriver = {
+    platform: 'win32',
+    async probe() {
+      return { ready: true, summary: 'ready', childSessionsEnabled: true, rdpControlAvailable: true, helperCompiled: true }
+    },
+    async start(options) {
+      started++
+      lastCredential = options.credential
+      return { width: options.width, height: options.height, transport: 'in-session-pipe' }
+    },
+    async captureFrame() {
+      frames++
+      return { width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.from(`frame-${frames}`).toString('base64'), capturedAt: Date.now() }
+    },
+    async performAction(action) {
+      actions.push(action)
+    },
+    async stop() {
+      stopped++
+    },
+  }
+
+  return { driver, actions, getStats: () => ({ started, stopped, frames, lastCredential }) }
+}
+
+describe('VirtualDesktopManager', () => {
+  it('connects locally, executes actions, blocks sensitive apps, and never leaks credentials into state', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const { driver, actions, getStats } = createFakeDriver()
+    const states: VirtualDesktopState[] = []
+    const manager = new VirtualDesktopManager({
+      driver,
+      settings,
+      settleAfterActionMs: 0,
+      onStateChanged: s => states.push(s),
+    })
+
+    const cfg = await manager.command({ action: 'configure', config: { enabled: true }, credential: 'top-secret-pw' })
+    assert.equal(cfg.state.hasSavedCredential, true)
+    assert.equal(JSON.stringify(cfg.state).includes('top-secret-pw'), false)
+
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-1', abort.signal)
+    assert.ok(agent)
+
+    const shot = await agent.screenshot()
+    assert.equal(shot.frame.sequence, 1)
+    assert.equal(getStats().started, 1)
+    assert.equal(getStats().lastCredential, 'top-secret-pw')
+
+    const clicked = await agent.act({ action: 'click', x: 320, y: 240 })
+    assert.equal(clicked.frame.sequence, 2)
+    assert.equal(actions.length, 1)
+    assert.deepEqual(clicked.state.lastCursor, { x: 320, y: 240 })
+
+    await assert.rejects(
+      () => agent.act({ action: 'launch_app', target: '1Password.exe' }),
+      VirtualDesktopBlockedError,
+    )
+    assert.equal(actions.length, 1)
+
+    await manager.stopAll()
+    assert.equal(getStats().stopped, 1)
+    assert.ok(states.length > 0)
+  })
+
+  it('pauses AI cleanly during human takeover and resumes when handed back', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const { driver, actions } = createFakeDriver()
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-2', abort.signal)
+    assert.ok(agent)
+    await agent.screenshot()
+
+    const taken = await manager.command({ action: 'takeover' })
+    assert.equal(taken.state.status, 'takeover')
+
+    // AI action blocks while in human takeover
+    let aiCompleted = false
+    const aiPromise = agent.act({ action: 'click', x: 100, y: 100 }).then(res => {
+      aiCompleted = true
+      return res
+    })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(aiCompleted, false)
+
+    // User manual input works during takeover
+    await manager.command({ action: 'input', event: { action: 'type_text', text: '验证码1234' } })
+    assert.equal(actions.length, 1)
+    assert.equal(actions[0].action, 'type_text')
+
+    // Hand control back to AI
+    await manager.command({ action: 'resume' })
+    const aiRes = await aiPromise
+    assert.equal(aiCompleted, true)
+    assert.equal(actions.length, 2)
+    assert.equal(actions[1].action, 'click')
+    assert.equal(aiRes.state.status, 'running')
+  })
+
+  it('supports AI handoff request with resume and cancel paths', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const { driver } = createFakeDriver()
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-3', abort.signal)
+    assert.ok(agent)
+
+    const handoffPromise = agent.requestHandoff('请扫码登录 BOSS 直聘')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const midState = await manager.getState()
+    assert.equal(midState.status, 'handoff')
+    assert.equal(midState.handoffReason, '请扫码登录 BOSS 直聘')
+
+    await manager.command({ action: 'resume' })
+    const outcome = await handoffPromise
+    assert.equal(outcome.resumed, true)
+    assert.ok(outcome.frame)
+
+    const cancelPromise = agent.requestHandoff('请确认支付')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    await manager.command({ action: 'cancelHandoff' })
+    const cancelled = await cancelPromise
+    assert.equal(cancelled.resumed, false)
+  })
+
+  it('dispatches fast human inputs without waiting behind an in-flight screenshot and exposes local stream endpoint', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const fastInputs: VirtualDesktopAction[] = []
+    let releaseCapture!: () => void
+    let streamStarts = 0
+    let streamStops = 0
+    let firstCapture = true
+
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() {
+        return { ready: true, summary: 'ready' }
+      },
+      async start(options) {
+        return { width: options.width, height: options.height, transport: 'in-session-pipe' }
+      },
+      async captureFrame() {
+        if (firstCapture) {
+          firstCapture = false
+          return { width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.from('init').toString('base64'), capturedAt: Date.now() }
+        }
+        await new Promise<void>(resolve => { releaseCapture = resolve })
+        return { width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.from('slow').toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction() {
+        return
+      },
+      sendFastInput(action) {
+        fastInputs.push(action)
+      },
+      startFrameStream() {
+        streamStarts++
+      },
+      stopFrameStream() {
+        streamStops++
+      },
+      async stop() {
+        return
+      },
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    try {
+      const started = await manager.command({ action: 'start' })
+      assert.ok(started.state.stream?.url.startsWith('ws://127.0.0.1:'))
+      assert.ok((started.state.stream?.token.length ?? 0) >= 16)
+
+      // Hold opChain with a slow screenshot capture
+      const pendingShot = manager.command({ action: 'captureFrame' })
+      await new Promise(resolve => setTimeout(resolve, 15))
+
+      // Fast mouse move/down/up must complete immediately without waiting for releaseCapture
+      await manager.command({ action: 'input', event: { action: 'move', x: 120, y: 180 } })
+      await manager.command({ action: 'input', event: { action: 'mouse_down', x: 120, y: 180, button: 'left' } })
+      await manager.command({ action: 'input', event: { action: 'mouse_up', x: 120, y: 180, button: 'left' } })
+      assert.equal(fastInputs.length, 3)
+
+      releaseCapture()
+      await pendingShot
+    } finally {
+      await manager.stopAll()
+      assert.equal(streamStarts, 0)
+      assert.equal(streamStops, 0)
+    }
+  })
+
+  it('pauses AI in auth_required state on credential error and resumes automatically after inline submitCredential', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    let attempts = 0
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() {
+        return { ready: true, summary: 'ready' }
+      },
+      async start(options) {
+        attempts++
+        if (options.credential !== 'correct-ms-pass') {
+          throw new VirtualDesktopCredentialRequiredError('需要输入 Microsoft 账户密码', {
+            accountName: 'MicrosoftAccount\\user@example.com',
+            isMicrosoftAccount: true,
+          })
+        }
+        return { width: options.width, height: options.height, transport: 'in-session-pipe' }
+      },
+      async captureFrame() {
+        return { width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.from('ok').toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction() { return },
+      async stop() { return },
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    try {
+      const abort = new AbortController()
+      const agent = await manager.acquireAgent('task-auth', abort.signal)
+      assert.ok(agent)
+
+      const shotPromise = agent.screenshot()
+      await new Promise(resolve => setTimeout(resolve, 25))
+      const waitingState = await manager.getState()
+      assert.equal(waitingState.status, 'auth_required')
+      assert.equal(waitingState.authPrompt?.accountName, 'MicrosoftAccount\\user@example.com')
+      assert.equal(waitingState.authPrompt?.isMicrosoftAccount, true)
+
+      // Wrong password stays in auth_required with inline error without breaking the paused AI task
+      const badRes = await manager.command({ action: 'submitCredential', username: 'MicrosoftAccount\\user@example.com', password: 'wrong' })
+      assert.equal(badRes.state.status, 'auth_required')
+      assert.ok(badRes.state.authPrompt?.lastError)
+      assert.equal(JSON.stringify(badRes.state).includes('wrong'), false)
+
+      // Correct password saves encrypted credential, connects, and resumes the waiting AI call
+      const goodRes = await manager.command({ action: 'submitCredential', username: 'MicrosoftAccount\\user@example.com', password: 'correct-ms-pass' })
+      assert.equal(goodRes.state.status, 'running')
+      assert.equal(goodRes.state.authPrompt, null)
+      assert.equal(JSON.stringify(goodRes.state).includes('correct-ms-pass'), false)
+
+      const shot = await shotPromise
+      assert.equal(shot.frame.sequence, 2)
+      assert.equal(attempts, 3)
+    } finally {
+      await manager.stopAll()
+    }
+  })
+})

@@ -1,0 +1,282 @@
+import { z } from 'zod'
+
+export const VIRTUAL_DESKTOP_DEFAULT_WIDTH = 1280
+export const VIRTUAL_DESKTOP_DEFAULT_HEIGHT = 800
+export const VIRTUAL_DESKTOP_MIN_WIDTH = 1024
+export const VIRTUAL_DESKTOP_MAX_WIDTH = 1920
+export const VIRTUAL_DESKTOP_MIN_HEIGHT = 640
+export const VIRTUAL_DESKTOP_MAX_HEIGHT = 1200
+
+export const VIRTUAL_DESKTOP_SCREENSHOT_TOOL = 'virtual_desktop_screenshot'
+export const VIRTUAL_DESKTOP_ACTION_TOOL = 'virtual_desktop_action'
+export const VIRTUAL_DESKTOP_HANDOFF_TOOL = 'virtual_desktop_handoff'
+
+export const VIRTUAL_DESKTOP_TOOLS = [
+  VIRTUAL_DESKTOP_SCREENSHOT_TOOL,
+  VIRTUAL_DESKTOP_ACTION_TOOL,
+  VIRTUAL_DESKTOP_HANDOFF_TOOL,
+] as const
+
+export type VirtualDesktopToolName = typeof VIRTUAL_DESKTOP_TOOLS[number]
+
+export function isVirtualDesktopTool(name: string): name is VirtualDesktopToolName {
+  return (VIRTUAL_DESKTOP_TOOLS as readonly string[]).includes(name)
+}
+
+export const DEFAULT_BLOCKED_APPS = [
+  '1password',
+  'bitwarden',
+  'keepass',
+  'keychain access',
+  '钥匙串访问',
+  'credential manager',
+  'regedit',
+  'diskpart',
+] as const
+
+export const virtualDesktopPlatformSchema = z.enum(['win32', 'darwin', 'unsupported'])
+export type VirtualDesktopPlatform = z.infer<typeof virtualDesktopPlatformSchema>
+
+export const virtualDesktopBackendModeSchema = z.enum([
+  'windows-child-session',
+  'macos-vnc',
+  'macos-virtual-display',
+  'unsupported',
+])
+export type VirtualDesktopBackendMode = z.infer<typeof virtualDesktopBackendModeSchema>
+
+export const virtualDesktopMacModeSchema = z.enum(['macos-vnc', 'macos-virtual-display'])
+export type VirtualDesktopMacMode = z.infer<typeof virtualDesktopMacModeSchema>
+
+export const virtualDesktopStatusSchema = z.enum([
+  'disabled',
+  'idle',
+  'starting',
+  'auth_required',
+  'ready',
+  'running',
+  'takeover',
+  'handoff',
+  'error',
+])
+export type VirtualDesktopStatus = z.infer<typeof virtualDesktopStatusSchema>
+
+export const virtualDesktopConfigSchema = z.object({
+  enabled: z.boolean(),
+  width: z.number().int().min(VIRTUAL_DESKTOP_MIN_WIDTH).max(VIRTUAL_DESKTOP_MAX_WIDTH),
+  height: z.number().int().min(VIRTUAL_DESKTOP_MIN_HEIGHT).max(VIRTUAL_DESKTOP_MAX_HEIGHT),
+  macosMode: virtualDesktopMacModeSchema,
+  vncPort: z.number().int().min(1024).max(65535),
+  vncUsername: z.string().trim().max(128),
+  useSshTunnel: z.boolean(),
+  blockedApps: z.array(z.string().trim().min(1).max(128)).max(64),
+}).strict()
+
+export type VirtualDesktopConfig = z.infer<typeof virtualDesktopConfigSchema>
+
+export function defaultVirtualDesktopConfig(): VirtualDesktopConfig {
+  return {
+    enabled: false,
+    width: VIRTUAL_DESKTOP_DEFAULT_WIDTH,
+    height: VIRTUAL_DESKTOP_DEFAULT_HEIGHT,
+    macosMode: 'macos-vnc',
+    vncPort: 5900,
+    vncUsername: '',
+    useSshTunnel: false,
+    blockedApps: [...DEFAULT_BLOCKED_APPS],
+  }
+}
+
+export const virtualDesktopDiagnosticsSchema = z.object({
+  ready: z.boolean(),
+  summary: z.string().max(400),
+  transport: z.string().max(64).optional(),
+  childSessionsEnabled: z.boolean().optional(),
+  activeChildSessionId: z.number().int().nullable().optional(),
+  rdpControlAvailable: z.boolean().optional(),
+  helperCompiled: z.boolean().optional(),
+  accountName: z.string().max(160).optional(),
+  isMicrosoftAccount: z.boolean().optional(),
+  screenRecordingGranted: z.boolean().optional(),
+  accessibilityGranted: z.boolean().optional(),
+  screenSharingReachable: z.boolean().optional(),
+}).strict()
+
+export type VirtualDesktopDiagnostics = z.infer<typeof virtualDesktopDiagnosticsSchema>
+
+export const virtualDesktopCursorSchema = z.object({
+  x: z.number().int().min(0).max(VIRTUAL_DESKTOP_MAX_WIDTH),
+  y: z.number().int().min(0).max(VIRTUAL_DESKTOP_MAX_HEIGHT),
+}).strict()
+
+export const virtualDesktopAuthPromptSchema = z.object({
+  accountName: z.string().max(160),
+  isMicrosoftAccount: z.boolean().optional(),
+  reason: z.string().max(400),
+  lastError: z.string().max(400).nullable().optional(),
+}).strict()
+
+export type VirtualDesktopAuthPrompt = z.infer<typeof virtualDesktopAuthPromptSchema>
+
+export const virtualDesktopStreamSchema = z.object({
+  url: z.string().regex(/^ws:\/\/127\.0\.0\.1:\d+\/stream$/u),
+  token: z.string().min(16).max(128),
+}).strict()
+
+export type VirtualDesktopStreamEndpoint = z.infer<typeof virtualDesktopStreamSchema>
+
+export const virtualDesktopStateSchema = z.object({
+  supported: z.boolean(),
+  platform: virtualDesktopPlatformSchema,
+  backendMode: virtualDesktopBackendModeSchema,
+  enabled: z.boolean(),
+  status: virtualDesktopStatusSchema,
+  width: z.number().int().min(VIRTUAL_DESKTOP_MIN_WIDTH).max(VIRTUAL_DESKTOP_MAX_WIDTH),
+  height: z.number().int().min(VIRTUAL_DESKTOP_MIN_HEIGHT).max(VIRTUAL_DESKTOP_MAX_HEIGHT),
+  activeTaskId: z.string().max(128).nullable(),
+  currentActivity: z.string().max(240).nullable(),
+  handoffReason: z.string().max(400).nullable(),
+  lastCursor: virtualDesktopCursorSchema.nullable(),
+  frameSequence: z.number().int().min(0),
+  hasSavedCredential: z.boolean(),
+  errorMessage: z.string().max(400).nullable(),
+  config: virtualDesktopConfigSchema,
+  diagnostics: virtualDesktopDiagnosticsSchema.nullable(),
+  authPrompt: virtualDesktopAuthPromptSchema.nullable().optional(),
+  stream: virtualDesktopStreamSchema.nullable().optional(),
+}).strict()
+
+export type VirtualDesktopState = z.infer<typeof virtualDesktopStateSchema>
+
+export const virtualDesktopFrameSchema = z.object({
+  sequence: z.number().int().min(0),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  mimeType: z.enum(['image/jpeg', 'image/png']),
+  data: z.string().max(12_000_000),
+  capturedAt: z.number().int().min(0),
+  hash: z.string().max(64).optional(),
+}).strict()
+
+export type VirtualDesktopFrame = z.infer<typeof virtualDesktopFrameSchema>
+
+const coordX = z.number().int().min(0).max(VIRTUAL_DESKTOP_MAX_WIDTH)
+const coordY = z.number().int().min(0).max(VIRTUAL_DESKTOP_MAX_HEIGHT)
+const keyName = z.string().trim().min(1).max(32)
+
+export const virtualDesktopActionSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('click'), x: coordX, y: coordY, button: z.enum(['left', 'right', 'middle']).optional() }).strict(),
+  z.object({ action: z.literal('double_click'), x: coordX, y: coordY }).strict(),
+  z.object({ action: z.literal('right_click'), x: coordX, y: coordY }).strict(),
+  z.object({ action: z.literal('move'), x: coordX, y: coordY }).strict(),
+  z.object({ action: z.literal('mouse_down'), x: coordX, y: coordY, button: z.enum(['left', 'right', 'middle']).optional() }).strict(),
+  z.object({ action: z.literal('mouse_up'), x: coordX, y: coordY, button: z.enum(['left', 'right', 'middle']).optional() }).strict(),
+  z.object({ action: z.literal('drag'), fromX: coordX, fromY: coordY, toX: coordX, toY: coordY }).strict(),
+  z.object({ action: z.literal('scroll'), x: coordX, y: coordY, deltaX: z.number().int().min(-2400).max(2400).optional(), deltaY: z.number().int().min(-2400).max(2400) }).strict(),
+  z.object({ action: z.literal('type_text'), text: z.string().min(1).max(2000) }).strict(),
+  z.object({ action: z.literal('press_key'), key: keyName }).strict(),
+  z.object({ action: z.literal('hotkey'), keys: z.array(keyName).min(1).max(4) }).strict(),
+  z.object({ action: z.literal('launch_app'), target: z.string().trim().min(1).max(260), args: z.array(z.string().max(512)).max(16).optional() }).strict(),
+  z.object({ action: z.literal('wait'), ms: z.number().int().min(100).max(10_000) }).strict(),
+])
+
+export type VirtualDesktopAction = z.infer<typeof virtualDesktopActionSchema>
+
+export const virtualDesktopConfigPatchSchema = z.object({
+  enabled: z.boolean().optional(),
+  width: z.number().int().min(VIRTUAL_DESKTOP_MIN_WIDTH).max(VIRTUAL_DESKTOP_MAX_WIDTH).optional(),
+  height: z.number().int().min(VIRTUAL_DESKTOP_MIN_HEIGHT).max(VIRTUAL_DESKTOP_MAX_HEIGHT).optional(),
+  macosMode: virtualDesktopMacModeSchema.optional(),
+  vncPort: z.number().int().min(1024).max(65535).optional(),
+  vncUsername: z.string().trim().max(128).optional(),
+  useSshTunnel: z.boolean().optional(),
+  blockedApps: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+}).strict()
+
+export type VirtualDesktopConfigPatch = z.infer<typeof virtualDesktopConfigPatchSchema>
+
+export const virtualDesktopCommandSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('state') }).strict(),
+  z.object({ action: z.literal('probe') }).strict(),
+  z.object({
+    action: z.literal('configure'),
+    config: virtualDesktopConfigPatchSchema,
+    credential: z.string().max(256).optional(),
+    clearCredential: z.boolean().optional(),
+  }).strict(),
+  z.object({ action: z.literal('start'), taskId: z.string().min(1).max(128).optional() }).strict(),
+  z.object({ action: z.literal('stop') }).strict(),
+  z.object({ action: z.literal('takeover') }).strict(),
+  z.object({ action: z.literal('resume') }).strict(),
+  z.object({ action: z.literal('cancelHandoff') }).strict(),
+  z.object({
+    action: z.literal('submitCredential'),
+    username: z.string().trim().max(160).optional(),
+    password: z.string().min(1).max(256),
+    taskId: z.string().min(1).max(128).optional(),
+  }).strict(),
+  z.object({ action: z.literal('cancelAuth') }).strict(),
+  z.object({ action: z.literal('captureFrame'), preview: z.boolean().optional(), knownHash: z.string().max(64).optional() }).strict(),
+  z.object({ action: z.literal('input'), event: virtualDesktopActionSchema }).strict(),
+  z.object({ action: z.literal('enableWindowsChildSessions') }).strict(),
+  z.object({
+    action: z.literal('openSystemSettings'),
+    target: z.enum(['screen-recording', 'accessibility', 'screen-sharing']),
+  }).strict(),
+])
+
+export type VirtualDesktopCommand = z.infer<typeof virtualDesktopCommandSchema>
+
+export interface VirtualDesktopCommandResponse {
+  state: VirtualDesktopState
+  frame?: VirtualDesktopFrame | null
+  unchanged?: boolean
+}
+
+export function normalizeAppIdentifier(value: string): string {
+  return value.normalize('NFKC').trim().toLowerCase().replace(/\.(?:exe|app|lnk|bat|cmd)$/u, '')
+}
+
+export function isBlockedAppTarget(target: string, blockedApps: readonly string[]): string | undefined {
+  const normalized = normalizeAppIdentifier(target)
+  const baseName = normalized.split(/[\\/]/u).pop() ?? normalized
+  for (const entry of blockedApps) {
+    const blocked = normalizeAppIdentifier(entry)
+    if (!blocked) continue
+    if (normalized === blocked || baseName === blocked || baseName.includes(blocked)) {
+      return entry
+    }
+  }
+  return undefined
+}
+
+export function describeVirtualDesktopAction(action: VirtualDesktopAction): string {
+  switch (action.action) {
+    case 'click':
+      return action.button === 'right' ? `右键点击 (${action.x}, ${action.y})` : `点击 (${action.x}, ${action.y})`
+    case 'double_click':
+      return `双击 (${action.x}, ${action.y})`
+    case 'right_click':
+      return `右键点击 (${action.x}, ${action.y})`
+    case 'move':
+      return `移动光标 (${action.x}, ${action.y})`
+    case 'mouse_down':
+      return `按下鼠标 (${action.x}, ${action.y})`
+    case 'mouse_up':
+      return `释放鼠标 (${action.x}, ${action.y})`
+    case 'drag':
+      return `拖拽 (${action.fromX}, ${action.fromY}) → (${action.toX}, ${action.toY})`
+    case 'scroll':
+      return `滚动页面 (${action.deltaY >= 0 ? '向下' : '向上'})`
+    case 'type_text':
+      return `输入文字（${action.text.length} 字符）`
+    case 'press_key':
+      return `按键 ${action.key}`
+    case 'hotkey':
+      return `组合键 ${action.keys.join('+')}`
+    case 'launch_app':
+      return `打开应用 ${action.target}`
+    case 'wait':
+      return `等待 ${action.ms}ms`
+  }
+}

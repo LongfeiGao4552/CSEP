@@ -399,6 +399,12 @@ const electronAPI = {
     ipcRenderer.on(EVENT_CHANNELS.BROWSER_WORKSPACE_CHANGED, handler);
     return () => ipcRenderer.removeListener(EVENT_CHANNELS.BROWSER_WORKSPACE_CHANGED, handler);
   },
+  virtualDesktopCommand: input => ipcRenderer.invoke(INVOKE_CHANNELS.VIRTUAL_DESKTOP_COMMAND, input),
+  onVirtualDesktopChanged: callback => {
+    const handler = (_event: IpcRendererEvent, state: import('../src/shared/virtual-desktop').VirtualDesktopState) => callback(state);
+    ipcRenderer.on(EVENT_CHANNELS.VIRTUAL_DESKTOP_CHANGED, handler);
+    return () => ipcRenderer.removeListener(EVENT_CHANNELS.VIRTUAL_DESKTOP_CHANGED, handler);
+  },
   onTaskUpdated: callback => {
     const handler = (_event: IpcRendererEvent, task: ClientTask) => callback(task);
     ipcRenderer.on(EVENT_CHANNELS.TASK_UPDATED, handler);
