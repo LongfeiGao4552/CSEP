@@ -10,6 +10,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -126,7 +127,63 @@ namespace CsepVirtualDesktop
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr hWnd);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT point);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowEx(IntPtr hwndParent, IntPtr hwndChildAfter, string lpszClass, string lpszWindow);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("oleacc.dll")]
+        private static extern int AccessibleObjectFromWindow(
+            IntPtr hwnd,
+            uint dwId,
+            ref Guid riid,
+            [MarshalAs(UnmanagedType.IUnknown)] out object ppvObject);
+
         private const int SW_RESTORE = 9;
+        private const uint GA_ROOT = 2;
+        private const uint OBJID_CLIENT = 0xFFFFFFFCu;
+        private const uint LVM_GETNEXTITEM = 0x100C;
+        private const int LVNI_SELECTED = 2;
+        private static readonly Guid IID_IAccessible = new Guid("618736e0-3c3d-11cf-810c-00aa00389b71");
 
         private sealed class CaptureScratch : IDisposable
         {
@@ -185,6 +242,82 @@ namespace CsepVirtualDesktop
         private static volatile int _lastCursorX = 640;
         private static volatile int _lastCursorY = 400;
 
+        private enum ShellSurfaceKind
+        {
+            None = 0,
+            Taskbar = 1,
+            Desktop = 2,
+            StartOrSearch = 3
+        }
+
+        private sealed class ShellLaunchCandidate
+        {
+            public long Seq;
+            public string Target;
+            public string ProcName;
+            public int BeforeWindowCount;
+            public IntPtr BeforeFgHwnd;
+        }
+
+        private static readonly object ShellQueueLock = new object();
+        private static readonly Queue<Action> ShellWorkQueue = new Queue<Action>();
+        private static readonly AutoResetEvent ShellWorkWakeEvent = new AutoResetEvent(false);
+        private static readonly object AutoLaunchDebounceLock = new object();
+        private static readonly Dictionary<string, long> LastAutoLaunchTickByProc = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+        private static long _shellClickSeq;
+        private static long _lastLeftDownSeq;
+        private static int _lastLeftDownX;
+        private static int _lastLeftDownY;
+        private static ShellSurfaceKind _lastLeftDownShellKind;
+        private static int _prevLeftUpX;
+        private static int _prevLeftUpY;
+        private static long _prevLeftUpTick;
+        private static ShellLaunchCandidate _probedCandidate;
+
+        private static void StartShellInterceptorThread()
+        {
+            var thread = new Thread(RunShellInterceptorLoop)
+            {
+                IsBackground = true,
+                Name = "CsepShellInterceptor"
+            };
+            try { thread.SetApartmentState(ApartmentState.STA); } catch { }
+            thread.Start();
+        }
+
+        private static void EnqueueShellWork(Action work)
+        {
+            if (_shuttingDown || work == null) return;
+            lock (ShellQueueLock)
+            {
+                if (ShellWorkQueue.Count >= 32)
+                {
+                    ShellWorkQueue.Dequeue();
+                }
+                ShellWorkQueue.Enqueue(work);
+            }
+            ShellWorkWakeEvent.Set();
+        }
+
+        private static void RunShellInterceptorLoop()
+        {
+            while (!_shuttingDown)
+            {
+                Action next = null;
+                lock (ShellQueueLock)
+                {
+                    if (ShellWorkQueue.Count > 0) next = ShellWorkQueue.Dequeue();
+                }
+                if (next == null)
+                {
+                    ShellWorkWakeEvent.WaitOne(500);
+                    continue;
+                }
+                try { next(); } catch { }
+            }
+        }
+
         private static ImageCodecInfo FindJpegCodec()
         {
             foreach (var codec in ImageCodecInfo.GetImageEncoders())
@@ -198,6 +331,10 @@ namespace CsepVirtualDesktop
         {
             try { SetProcessDPIAware(); } catch { }
             _shuttingDown = false;
+
+            // Dedicated STA thread that detects clicks on locked browsers in Taskbar/Desktop/Start Menu
+            // and seamlessly relaunches them in an isolated profile without blocking mouse/keyboard input.
+            StartShellInterceptorThread();
 
             // Dedicated high-priority input & stream-control pipe thread so mouse/keyboard never wait on screenshots.
             var inputThread = new Thread(() => RunFastInputPipe(pipeName + "-in", token))
@@ -295,6 +432,7 @@ namespace CsepVirtualDesktop
             }
 
             _shuttingDown = true;
+            ShellWorkWakeEvent.Set();
             StopFrameStream();
             return 0;
         }
@@ -720,6 +858,10 @@ namespace CsepVirtualDesktop
                     int y = Clamp(JsonWire.GetInt(action, "y"), 0, bounds.Height - 1);
                     string button = JsonWire.GetString(action, "button", "left");
                     MoveMouse(x, y, bounds);
+                    if (string.Equals(button, "left", StringComparison.OrdinalIgnoreCase))
+                    {
+                        OnLeftMouseDownForShell(x, y);
+                    }
                     SendMouseButton(button, true);
                     break;
                 }
@@ -730,6 +872,10 @@ namespace CsepVirtualDesktop
                     string button = JsonWire.GetString(action, "button", "left");
                     MoveMouse(x, y, bounds);
                     SendMouseButton(button, false);
+                    if (string.Equals(button, "left", StringComparison.OrdinalIgnoreCase))
+                    {
+                        OnLeftMouseUpForShell(x, y);
+                    }
                     break;
                 }
                 case "click":
@@ -738,7 +884,16 @@ namespace CsepVirtualDesktop
                     int y = Clamp(JsonWire.GetInt(action, "y"), 0, bounds.Height - 1);
                     string button = JsonWire.GetString(action, "button", "left");
                     MoveMouse(x, y, bounds);
-                    ClickMouse(button);
+                    if (string.Equals(button, "left", StringComparison.OrdinalIgnoreCase))
+                    {
+                        long seq = PrepareLeftClickForShell(x, y, false);
+                        ClickMouse(button);
+                        CompleteLeftClickForShell(seq, x, y, false);
+                    }
+                    else
+                    {
+                        ClickMouse(button);
+                    }
                     break;
                 }
                 case "double_click":
@@ -746,9 +901,11 @@ namespace CsepVirtualDesktop
                     int x = Clamp(JsonWire.GetInt(action, "x"), 0, bounds.Width - 1);
                     int y = Clamp(JsonWire.GetInt(action, "y"), 0, bounds.Height - 1);
                     MoveMouse(x, y, bounds);
+                    long seq = PrepareLeftClickForShell(x, y, true);
                     ClickMouse("left");
                     Thread.Sleep(35);
                     ClickMouse("left");
+                    CompleteLeftClickForShell(seq, x, y, true);
                     break;
                 }
                 case "right_click":
@@ -810,7 +967,14 @@ namespace CsepVirtualDesktop
                 case "press_key":
                 {
                     string key = JsonWire.GetString(action, "key");
+                    bool isEnter = string.Equals(key, "enter", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(key, "return", StringComparison.OrdinalIgnoreCase);
+                    long enterSeq = isEnter ? PrepareEnterKeyForShell() : 0;
                     PressHotkey(new List<string> { key });
+                    if (enterSeq > 0)
+                    {
+                        ArmShellFallbackVerification(enterSeq);
+                    }
                     break;
                 }
                 case "hotkey":
@@ -1037,6 +1201,11 @@ namespace CsepVirtualDesktop
 
         private static void InjectChromiumIsolationArgs(List<string> argList, string profileName)
         {
+            // Strip shortcut-baked profile/source flags that conflict with an isolated --user-data-dir.
+            argList.RemoveAll(a =>
+                !string.IsNullOrEmpty(a) && (
+                    a.StartsWith("--profile-directory", StringComparison.OrdinalIgnoreCase) ||
+                    a.StartsWith("--source-shortcut-location", StringComparison.OrdinalIgnoreCase)));
             if (!HasArgPrefix(argList, "--user-data-dir"))
             {
                 string profileDir = EnsureProfileDir(profileName);
@@ -1048,6 +1217,56 @@ namespace CsepVirtualDesktop
             if (!HasArgExact(argList, "--new-window")) argList.Insert(4, "--new-window");
         }
 
+        private static List<string> SplitCommandLineArgs(string raw)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrWhiteSpace(raw)) return result;
+            var current = new StringBuilder();
+            bool inQuotes = false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c == '"')
+                {
+                    inQuotes = !inQuotes;
+                }
+                else if (char.IsWhiteSpace(c) && !inQuotes)
+                {
+                    if (current.Length > 0)
+                    {
+                        result.Add(current.ToString());
+                        current.Length = 0;
+                    }
+                }
+                else
+                {
+                    current.Append(c);
+                }
+            }
+            if (current.Length > 0) result.Add(current.ToString());
+            return result;
+        }
+
+        private static bool DirectoryHasChromiumMarkers(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            if (File.Exists(Path.Combine(dir, "chrome_elf.dll"))) return true;
+            if (File.Exists(Path.Combine(dir, "msedge_elf.dll"))) return true;
+            if (File.Exists(Path.Combine(dir, "libcef.dll"))) return true;
+            if (File.Exists(Path.Combine(dir, "v8_context_snapshot.bin"))) return true;
+            if (File.Exists(Path.Combine(dir, "resources", "app.asar"))) return true;
+            if (File.Exists(Path.Combine(dir, "resources", "electron.asar"))) return true;
+            try
+            {
+                foreach (string dll in Directory.EnumerateFiles(dir, "*_elf.dll", SearchOption.TopDirectoryOnly))
+                {
+                    if (!string.IsNullOrEmpty(dll)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static bool IsChromiumOrElectronExe(string exePath)
         {
             if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return false;
@@ -1055,13 +1274,56 @@ namespace CsepVirtualDesktop
             {
                 string dir = Path.GetDirectoryName(exePath);
                 if (string.IsNullOrEmpty(dir)) return false;
-                if (File.Exists(Path.Combine(dir, "chrome_elf.dll"))) return true;
-                if (File.Exists(Path.Combine(dir, "libcef.dll"))) return true;
-                if (File.Exists(Path.Combine(dir, "resources", "app.asar"))) return true;
-                if (File.Exists(Path.Combine(dir, "resources", "electron.asar"))) return true;
+                if (DirectoryHasChromiumMarkers(dir)) return true;
+                // Check immediate versioned subfolders (e.g. Chrome\Application\151.x\, Quark\7.6.x\).
+                int checkedSubdirs = 0;
+                foreach (string sub in Directory.EnumerateDirectories(dir))
+                {
+                    if (DirectoryHasChromiumMarkers(sub)) return true;
+                    if (++checkedSubdirs >= 12) break;
+                }
             }
             catch { }
             return false;
+        }
+
+        private static bool IsChromiumBrowserExe(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath)) return false;
+            string name = Path.GetFileName(exePath).ToLowerInvariant();
+            if (name == "chrome.exe" || name == "msedge.exe" || name == "quark.exe" ||
+                name == "brave.exe" || name == "vivaldi.exe" || name == "opera.exe" ||
+                name == "360chrome.exe" || name == "360chromex.exe" || name == "chromium.exe" ||
+                name == "centbrowser.exe" || name == "arc.exe" || name == "qqbrowser.exe" ||
+                name == "sogouexplorer.exe" || name == "ucbrowser.exe")
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool IsSingleAccountImApp(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            string lower = value.Trim().ToLowerInvariant();
+            string baseName = lower;
+            try
+            {
+                if (lower.IndexOf('\\') >= 0 || lower.IndexOf('/') >= 0)
+                {
+                    baseName = Path.GetFileNameWithoutExtension(lower);
+                }
+                else if (lower.EndsWith(".exe", StringComparison.Ordinal))
+                {
+                    baseName = lower.Substring(0, lower.Length - 4);
+                }
+            }
+            catch { }
+            return baseName == "dingtalk" || baseName == "dingtalklauncher" || baseName == "钉钉" ||
+                   baseName == "weixin" || baseName == "wechat" || baseName == "微信" ||
+                   baseName == "wxwork" || baseName == "企业微信" ||
+                   baseName == "qq" || baseName == "tim" ||
+                   baseName == "feishu" || baseName == "lark" || baseName == "飞书";
         }
 
         private static string ResolveShortcutTarget(string lnkPath, out string shortcutArgs)
@@ -1091,7 +1353,7 @@ namespace CsepVirtualDesktop
             return lnkPath;
         }
 
-        private static string FindShortcutByName(string query)
+        private static string FindShortcutByName(string query, bool exactOnly = false)
         {
             if (string.IsNullOrWhiteSpace(query) || query.IndexOfAny(new[] { '\\', '/', ':' }) >= 0) return null;
             string needle = query.Trim();
@@ -1126,7 +1388,7 @@ namespace CsepVirtualDesktop
                         {
                             return lnk;
                         }
-                        if (partialMatch == null && name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (!exactOnly && partialMatch == null && name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             partialMatch = lnk;
                         }
@@ -1134,7 +1396,7 @@ namespace CsepVirtualDesktop
                 }
                 catch { }
             }
-            return partialMatch;
+            return exactOnly ? null : partialMatch;
         }
 
         private static string LookupAppPathRegistry(string exeName)
@@ -1250,6 +1512,691 @@ namespace CsepVirtualDesktop
             catch { }
         }
 
+        private static string GetWindowClassNameSafe(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return "";
+            try
+            {
+                var sb = new StringBuilder(128);
+                int len = GetClassName(hWnd, sb, sb.Capacity);
+                return len > 0 ? sb.ToString() : "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string GetProcessNameForHwnd(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return "";
+            try
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0) return "";
+                using (var p = Process.GetProcessById((int)pid))
+                {
+                    return p.ProcessName ?? "";
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static int CountVisibleWindowsInSession(string procName, int sessionId)
+        {
+            if (string.IsNullOrEmpty(procName)) return 0;
+            var pids = new HashSet<uint>();
+            try
+            {
+                foreach (var p in Process.GetProcessesByName(procName))
+                {
+                    try
+                    {
+                        if (p.SessionId == sessionId) pids.Add((uint)p.Id);
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+            if (pids.Count == 0) return 0;
+
+            int visibleCount = 0;
+            try
+            {
+                EnumWindows((hWnd, lParam) =>
+                {
+                    if (!IsWindowVisible(hWnd)) return true;
+                    uint pid;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    if (!pids.Contains(pid)) return true;
+                    RECT rc;
+                    if (IsIconic(hWnd) || (GetWindowRect(hWnd, out rc) && (rc.Right - rc.Left) > 80 && (rc.Bottom - rc.Top) > 60))
+                    {
+                        visibleCount++;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return visibleCount;
+        }
+
+        private static bool IsHwndOfProcessInSession(IntPtr hWnd, string procName, int sessionId)
+        {
+            if (hWnd == IntPtr.Zero || string.IsNullOrEmpty(procName)) return false;
+            try
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0) return false;
+                using (var p = Process.GetProcessById((int)pid))
+                {
+                    return p.SessionId == sessionId &&
+                           string.Equals(p.ProcessName, procName, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static ShellSurfaceKind ClassifyShellPoint(int x, int y, out IntPtr hwnd, out IntPtr rootHwnd)
+        {
+            hwnd = IntPtr.Zero;
+            rootHwnd = IntPtr.Zero;
+            try
+            {
+                hwnd = WindowFromPoint(new POINT { x = x, y = y });
+                if (hwnd == IntPtr.Zero) return ShellSurfaceKind.None;
+
+                string cls = GetWindowClassNameSafe(hwnd);
+                if (string.Equals(cls, "SysListView32", StringComparison.Ordinal))
+                {
+                    string parentCls = GetWindowClassNameSafe(GetParent(hwnd));
+                    if (string.Equals(parentCls, "SHELLDLL_DefView", StringComparison.Ordinal))
+                    {
+                        rootHwnd = GetAncestor(hwnd, GA_ROOT);
+                        return ShellSurfaceKind.Desktop;
+                    }
+                }
+
+                rootHwnd = GetAncestor(hwnd, GA_ROOT);
+                if (rootHwnd == IntPtr.Zero) rootHwnd = hwnd;
+                string rootCls = GetWindowClassNameSafe(rootHwnd);
+                if (string.Equals(rootCls, "Shell_TrayWnd", StringComparison.Ordinal) ||
+                    string.Equals(rootCls, "Shell_SecondaryTrayWnd", StringComparison.Ordinal))
+                {
+                    return ShellSurfaceKind.Taskbar;
+                }
+
+                if (string.Equals(rootCls, "Windows.UI.Core.CoreWindow", StringComparison.Ordinal) ||
+                    string.Equals(rootCls, "ApplicationFrameWindow", StringComparison.Ordinal) ||
+                    string.Equals(rootCls, "Xaml_WindowedPopupClass", StringComparison.Ordinal))
+                {
+                    string proc = GetProcessNameForHwnd(rootHwnd);
+                    if (string.Equals(proc, "StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(proc, "SearchHost", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(proc, "SearchApp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return ShellSurfaceKind.StartOrSearch;
+                    }
+                }
+            }
+            catch { }
+            return ShellSurfaceKind.None;
+        }
+
+        private static void OnLeftMouseDownForShell(int x, int y)
+        {
+            IntPtr hwnd;
+            IntPtr rootHwnd;
+            ShellSurfaceKind kind = ClassifyShellPoint(x, y, out hwnd, out rootHwnd);
+            long seq = Interlocked.Increment(ref _shellClickSeq);
+            _lastLeftDownSeq = seq;
+            _lastLeftDownX = x;
+            _lastLeftDownY = y;
+            _lastLeftDownShellKind = kind;
+
+            if (kind == ShellSurfaceKind.Taskbar || kind == ShellSurfaceKind.StartOrSearch)
+            {
+                EnqueueShellWork(() => _probedCandidate = ProbeShellSurface(seq, kind, hwnd, rootHwnd, x, y));
+            }
+            else if (kind == ShellSurfaceKind.Desktop)
+            {
+                long now = Environment.TickCount & 0x7FFFFFFF;
+                long elapsed = (now - _prevLeftUpTick) & 0x7FFFFFFF;
+                if (_prevLeftUpTick != 0 && elapsed <= 600 &&
+                    Math.Abs(x - _prevLeftUpX) <= 10 && Math.Abs(y - _prevLeftUpY) <= 10)
+                {
+                    EnqueueShellWork(() => _probedCandidate = ProbeShellSurface(seq, kind, hwnd, rootHwnd, x, y));
+                }
+            }
+        }
+
+        private static void OnLeftMouseUpForShell(int x, int y)
+        {
+            bool dragged = Math.Abs(x - _lastLeftDownX) > 10 || Math.Abs(y - _lastLeftDownY) > 10;
+            long now = Environment.TickCount & 0x7FFFFFFF;
+            long elapsed = (now - _prevLeftUpTick) & 0x7FFFFFFF;
+            bool isDoubleClick = !dragged && _prevLeftUpTick != 0 && elapsed <= 600 &&
+                                 Math.Abs(x - _prevLeftUpX) <= 10 && Math.Abs(y - _prevLeftUpY) <= 10;
+
+            if (isDoubleClick)
+            {
+                _prevLeftUpTick = 0;
+            }
+            else if (!dragged)
+            {
+                _prevLeftUpX = x;
+                _prevLeftUpY = y;
+                _prevLeftUpTick = now == 0 ? 1 : now;
+            }
+
+            if (dragged) return;
+
+            ShellSurfaceKind kind = _lastLeftDownShellKind;
+            long seq = _lastLeftDownSeq;
+            if (kind == ShellSurfaceKind.Taskbar || kind == ShellSurfaceKind.StartOrSearch)
+            {
+                ArmShellFallbackVerification(seq);
+            }
+            else if (kind == ShellSurfaceKind.Desktop && isDoubleClick)
+            {
+                ArmShellFallbackVerification(seq);
+            }
+        }
+
+        private static long PrepareLeftClickForShell(int x, int y, bool isDoubleClick)
+        {
+            IntPtr hwnd;
+            IntPtr rootHwnd;
+            ShellSurfaceKind kind = ClassifyShellPoint(x, y, out hwnd, out rootHwnd);
+            if (kind == ShellSurfaceKind.None) return 0;
+
+            long now = Environment.TickCount & 0x7FFFFFFF;
+            long elapsed = (now - _prevLeftUpTick) & 0x7FFFFFFF;
+            bool effectiveDouble = isDoubleClick || (
+                kind == ShellSurfaceKind.Desktop && _prevLeftUpTick != 0 && elapsed <= 600 &&
+                Math.Abs(x - _prevLeftUpX) <= 10 && Math.Abs(y - _prevLeftUpY) <= 10);
+
+            if (kind == ShellSurfaceKind.Desktop && !effectiveDouble)
+            {
+                _prevLeftUpX = x;
+                _prevLeftUpY = y;
+                _prevLeftUpTick = now == 0 ? 1 : now;
+                return 0;
+            }
+            if (effectiveDouble) _prevLeftUpTick = 0;
+
+            long seq = Interlocked.Increment(ref _shellClickSeq);
+            if (kind == ShellSurfaceKind.StartOrSearch)
+            {
+                // Start Menu closes immediately on mouse-up, so probe briefly before sending the click.
+                using (var done = new ManualResetEventSlim(false))
+                {
+                    EnqueueShellWork(() =>
+                    {
+                        try { _probedCandidate = ProbeShellSurface(seq, kind, hwnd, rootHwnd, x, y); }
+                        finally { done.Set(); }
+                    });
+                    done.Wait(120);
+                }
+            }
+            else
+            {
+                EnqueueShellWork(() => _probedCandidate = ProbeShellSurface(seq, kind, hwnd, rootHwnd, x, y));
+            }
+            return seq;
+        }
+
+        private static void CompleteLeftClickForShell(long seq, int x, int y, bool isDoubleClick)
+        {
+            if (seq <= 0) return;
+            ArmShellFallbackVerification(seq);
+        }
+
+        private static long PrepareEnterKeyForShell()
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return 0;
+            string cls = GetWindowClassNameSafe(fg);
+            bool isDesktop = string.Equals(cls, "Progman", StringComparison.Ordinal) ||
+                             string.Equals(cls, "WorkerW", StringComparison.Ordinal);
+            bool isStartOrSearch = false;
+            if (!isDesktop && (string.Equals(cls, "Windows.UI.Core.CoreWindow", StringComparison.Ordinal) ||
+                               string.Equals(cls, "ApplicationFrameWindow", StringComparison.Ordinal)))
+            {
+                string proc = GetProcessNameForHwnd(fg);
+                isStartOrSearch = string.Equals(proc, "StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(proc, "SearchHost", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(proc, "SearchApp", StringComparison.OrdinalIgnoreCase);
+            }
+            if (!isDesktop && !isStartOrSearch) return 0;
+
+            long seq = Interlocked.Increment(ref _shellClickSeq);
+            using (var done = new ManualResetEventSlim(false))
+            {
+                EnqueueShellWork(() =>
+                {
+                    try
+                    {
+                        _probedCandidate = isDesktop
+                            ? ProbeFocusedDesktopItem(seq, fg)
+                            : ProbeFocusedStartOrSearchItem(seq);
+                    }
+                    finally { done.Set(); }
+                });
+                done.Wait(100);
+            }
+            return seq;
+        }
+
+        private static void ArmShellFallbackVerification(long seq)
+        {
+            if (seq <= 0) return;
+            EnqueueShellWork(() =>
+            {
+                ShellLaunchCandidate candidate = _probedCandidate;
+                if (candidate == null || candidate.Seq != seq) return;
+                _probedCandidate = null;
+                ScheduleBlockedLaunchFallback(candidate);
+            });
+        }
+
+        private static ShellLaunchCandidate ProbeShellSurface(
+            long seq,
+            ShellSurfaceKind kind,
+            IntPtr hwnd,
+            IntPtr rootHwnd,
+            int x,
+            int y)
+        {
+            try
+            {
+                if (kind == ShellSurfaceKind.Taskbar)
+                {
+                    return ProbeTaskbarButtonAt(seq, rootHwnd, x, y);
+                }
+                if (kind == ShellSurfaceKind.Desktop)
+                {
+                    return ProbeDesktopIconAt(seq, hwnd, x, y, false);
+                }
+                if (kind == ShellSurfaceKind.StartOrSearch)
+                {
+                    return ProbeStartOrSearchAt(seq, rootHwnd, x, y);
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool IsRunningTaskbarButtonName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.IndexOf("运行窗口", StringComparison.Ordinal) >= 0 ||
+                   name.IndexOf("running window", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("執行中的視窗", StringComparison.Ordinal) >= 0 ||
+                   name.IndexOf("執行中視窗", StringComparison.Ordinal) >= 0;
+        }
+
+        private static ShellLaunchCandidate ProbeTaskbarButtonAt(long seq, IntPtr taskbarHwnd, int x, int y)
+        {
+            if (taskbarHwnd == IntPtr.Zero) return null;
+            AutomationElement tb = AutomationElement.FromHandle(taskbarHwnd);
+            if (tb == null) return null;
+
+            var cr = new CacheRequest
+            {
+                TreeScope = TreeScope.Element,
+                AutomationElementMode = AutomationElementMode.None
+            };
+            cr.Add(AutomationElement.NameProperty);
+            cr.Add(AutomationElement.AutomationIdProperty);
+            cr.Add(AutomationElement.BoundingRectangleProperty);
+
+            string hitName = null;
+            string hitAid = null;
+            double bestArea = double.MaxValue;
+            using (cr.Activate())
+            {
+                var btns = tb.FindAll(
+                    TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                for (int i = 0; i < btns.Count; i++)
+                {
+                    try
+                    {
+                        var b = btns[i];
+                        var rect = b.Cached.BoundingRectangle;
+                        if (rect.IsEmpty || !rect.Contains(x, y)) continue;
+                        double area = rect.Width * rect.Height;
+                        if (area <= 0 || area >= bestArea) continue;
+                        bestArea = area;
+                        hitName = b.Cached.Name;
+                        hitAid = b.Cached.AutomationId;
+                    }
+                    catch { }
+                }
+            }
+
+            if (IsRunningTaskbarButtonName(hitName)) return null;
+            return ResolveCandidateFromShellLabel(seq, hitName, hitAid);
+        }
+
+        private static ShellLaunchCandidate ProbeDesktopIconAt(long seq, IntPtr lvHwnd, int x, int y, bool selectedOnly)
+        {
+            if (lvHwnd == IntPtr.Zero) return null;
+            Guid iid = IID_IAccessible;
+            object obj;
+            int hr = AccessibleObjectFromWindow(lvHwnd, OBJID_CLIENT, ref iid, out obj);
+            if (hr != 0 || obj == null) return null;
+            try
+            {
+                dynamic acc = obj;
+                string itemName = null;
+                if (!selectedOnly)
+                {
+                    try
+                    {
+                        object hit = acc.accHitTest(x, y);
+                        if (hit is int && (int)hit > 0)
+                        {
+                            itemName = acc.accName((int)hit) as string;
+                        }
+                    }
+                    catch { }
+                }
+                if (string.IsNullOrWhiteSpace(itemName))
+                {
+                    int sel = (int)SendMessage(lvHwnd, LVM_GETNEXTITEM, (IntPtr)(-1), (IntPtr)LVNI_SELECTED);
+                    if (sel >= 0)
+                    {
+                        try { itemName = acc.accName(sel + 1) as string; } catch { }
+                    }
+                }
+                return ResolveCandidateFromShellLabel(seq, itemName, null);
+            }
+            finally
+            {
+                try { Marshal.ReleaseComObject(obj); } catch { }
+            }
+        }
+
+        private static ShellLaunchCandidate ProbeFocusedDesktopItem(long seq, IntPtr desktopRootHwnd)
+        {
+            IntPtr defView = FindWindowEx(desktopRootHwnd, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defView == IntPtr.Zero) return null;
+            IntPtr lv = FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+            if (lv == IntPtr.Zero) return null;
+            return ProbeDesktopIconAt(seq, lv, 0, 0, true);
+        }
+
+        private static ShellLaunchCandidate ProbeStartOrSearchAt(long seq, IntPtr rootHwnd, int x, int y)
+        {
+            string hitName = null;
+            try
+            {
+                AutomationElement el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                var walker = TreeWalker.ControlViewWalker;
+                for (int depth = 0; el != null && depth < 3; depth++)
+                {
+                    string n = el.Current.Name;
+                    if (!string.IsNullOrWhiteSpace(n))
+                    {
+                        hitName = n;
+                        break;
+                    }
+                    el = walker.GetParent(el);
+                }
+            }
+            catch { }
+
+            if (string.IsNullOrWhiteSpace(hitName) && rootHwnd != IntPtr.Zero)
+            {
+                try
+                {
+                    AutomationElement root = AutomationElement.FromHandle(rootHwnd);
+                    if (root != null)
+                    {
+                        var cr = new CacheRequest
+                        {
+                            TreeScope = TreeScope.Element,
+                            AutomationElementMode = AutomationElementMode.None
+                        };
+                        cr.Add(AutomationElement.NameProperty);
+                        cr.Add(AutomationElement.BoundingRectangleProperty);
+                        double bestArea = double.MaxValue;
+                        using (cr.Activate())
+                        {
+                            var cond = new OrCondition(
+                                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem));
+                            var items = root.FindAll(TreeScope.Descendants, cond);
+                            for (int i = 0; i < items.Count; i++)
+                            {
+                                try
+                                {
+                                    var item = items[i];
+                                    var rect = item.Cached.BoundingRectangle;
+                                    if (rect.IsEmpty || !rect.Contains(x, y)) continue;
+                                    double area = rect.Width * rect.Height;
+                                    if (area <= 0 || area >= bestArea) continue;
+                                    string n = item.Cached.Name;
+                                    if (!string.IsNullOrWhiteSpace(n))
+                                    {
+                                        bestArea = area;
+                                        hitName = n;
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return ResolveCandidateFromShellLabel(seq, hitName, null);
+        }
+
+        private static ShellLaunchCandidate ProbeFocusedStartOrSearchItem(long seq)
+        {
+            try
+            {
+                AutomationElement focused = AutomationElement.FocusedElement;
+                if (focused == null) return null;
+                return ResolveCandidateFromShellLabel(seq, focused.Current.Name, focused.Current.AutomationId);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string CleanShellDisplayName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Trim();
+            string[] suffixes =
+            {
+                " - 已固定", " (已固定)", " 已固定", " 已钉选",
+                " - Pinned", " (Pinned)", " Pinned",
+                "，应用", ", App", " 应用"
+            };
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                foreach (string suffix in suffixes)
+                {
+                    if (s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        s = s.Substring(0, s.Length - suffix.Length).Trim();
+                        changed = true;
+                    }
+                }
+            }
+            return s;
+        }
+
+        private static ShellLaunchCandidate BuildShellCandidate(long seq, string target, string procName)
+        {
+            if (string.IsNullOrEmpty(target) || string.IsNullOrEmpty(procName)) return null;
+            int currentSessionId = Process.GetCurrentProcess().SessionId;
+            return new ShellLaunchCandidate
+            {
+                Seq = seq,
+                Target = target,
+                ProcName = procName,
+                BeforeWindowCount = CountVisibleWindowsInSession(procName, currentSessionId),
+                BeforeFgHwnd = GetForegroundWindow()
+            };
+        }
+
+        private static ShellLaunchCandidate ResolveCandidateFromShellLabel(long seq, string rawName, string rawAutomationId)
+        {
+            // 1. Check Taskbar Appid (e.g. "Appid: Chrome", "Appid: MSEdge", "Appid: D:\Quark\quark.exe").
+            if (!string.IsNullOrWhiteSpace(rawAutomationId))
+            {
+                string aid = rawAutomationId.Trim();
+                if (aid.StartsWith("Appid:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string appId = aid.Substring(6).Trim();
+                    string appIdLower = appId.ToLowerInvariant();
+                    if (appIdLower == "chrome" || appIdLower.StartsWith("chrome.", StringComparison.Ordinal))
+                    {
+                        return BuildShellCandidate(seq, "chrome", "chrome");
+                    }
+                    if (appIdLower == "msedge" || appIdLower.StartsWith("msedge.", StringComparison.Ordinal))
+                    {
+                        return BuildShellCandidate(seq, "edge", "msedge");
+                    }
+                    if (appIdLower.IndexOf("firefox", StringComparison.Ordinal) >= 0)
+                    {
+                        return BuildShellCandidate(seq, "firefox", "firefox");
+                    }
+                    if (appIdLower.IndexOf("visualstudiocode", StringComparison.Ordinal) >= 0 ||
+                        appIdLower.EndsWith("\\code.exe", StringComparison.Ordinal))
+                    {
+                        return BuildShellCandidate(seq, "code", "Code");
+                    }
+                    if (appIdLower.EndsWith(".exe", StringComparison.Ordinal) && File.Exists(appId) &&
+                        !IsSingleAccountImApp(appId) && IsChromiumOrElectronExe(appId))
+                    {
+                        return BuildShellCandidate(seq, appId, Path.GetFileNameWithoutExtension(appId));
+                    }
+                }
+            }
+
+            // 2. Check cleaned display name (Desktop icon, Taskbar tooltip, Start Menu tile).
+            string clean = CleanShellDisplayName(rawName);
+            if (string.IsNullOrEmpty(clean) || IsSingleAccountImApp(clean)) return null;
+            string lower = clean.ToLowerInvariant();
+
+            if (lower == "google chrome" || lower == "chrome" ||
+                lower.EndsWith(" - chrome", StringComparison.Ordinal) ||
+                lower.StartsWith("google chrome ", StringComparison.Ordinal))
+            {
+                return BuildShellCandidate(seq, "chrome", "chrome");
+            }
+            if (lower == "microsoft edge" || lower == "edge" ||
+                lower.EndsWith(" - edge", StringComparison.Ordinal) ||
+                lower.StartsWith("microsoft edge ", StringComparison.Ordinal))
+            {
+                return BuildShellCandidate(seq, "edge", "msedge");
+            }
+            if (lower == "mozilla firefox" || lower == "firefox" ||
+                lower.StartsWith("mozilla firefox ", StringComparison.Ordinal))
+            {
+                return BuildShellCandidate(seq, "firefox", "firefox");
+            }
+            if (lower == "visual studio code" || lower == "vs code")
+            {
+                return BuildShellCandidate(seq, "code", "Code");
+            }
+
+            // 3. Exact Desktop / Start Menu .lnk lookup for other Chromium/Electron browsers & apps (e.g. Quark, Brave, Cursor).
+            string lnk = FindShortcutByName(clean, true);
+            if (lnk != null)
+            {
+                string scArgs;
+                string exePath = ResolveShortcutTarget(lnk, out scArgs);
+                if (!string.IsNullOrEmpty(exePath) &&
+                    exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(exePath) &&
+                    !IsSingleAccountImApp(exePath))
+                {
+                    string baseName = Path.GetFileName(exePath).ToLowerInvariant();
+                    if (baseName == "chrome.exe") return BuildShellCandidate(seq, "chrome", "chrome");
+                    if (baseName == "msedge.exe") return BuildShellCandidate(seq, "edge", "msedge");
+                    if (baseName == "firefox.exe") return BuildShellCandidate(seq, "firefox", "firefox");
+                    if (baseName == "code.exe") return BuildShellCandidate(seq, "code", "Code");
+                    if (IsChromiumOrElectronExe(exePath))
+                    {
+                        return BuildShellCandidate(seq, exePath, Path.GetFileNameWithoutExtension(exePath));
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static bool TryAcquireAutoLaunchSlot(string procName, int debounceMs)
+        {
+            long now = Environment.TickCount & 0x7FFFFFFF;
+            lock (AutoLaunchDebounceLock)
+            {
+                long prev;
+                if (LastAutoLaunchTickByProc.TryGetValue(procName, out prev))
+                {
+                    long elapsed = (now - prev) & 0x7FFFFFFF;
+                    if (elapsed < debounceMs) return false;
+                }
+                LastAutoLaunchTickByProc[procName] = now;
+                return true;
+            }
+        }
+
+        private static void ScheduleBlockedLaunchFallback(ShellLaunchCandidate candidate)
+        {
+            if (candidate == null || _shuttingDown) return;
+            int currentSessionId = Process.GetCurrentProcess().SessionId;
+            if (!HasProcessInOtherSession(candidate.ProcName, currentSessionId)) return;
+
+            System.Threading.Timer timer = null;
+            timer = new System.Threading.Timer(_ =>
+            {
+                try
+                {
+                    if (_shuttingDown) return;
+                    int afterWindowCount = CountVisibleWindowsInSession(candidate.ProcName, currentSessionId);
+                    IntPtr afterFg = GetForegroundWindow();
+                    bool fgBecameTarget = afterFg != IntPtr.Zero &&
+                                          afterFg != candidate.BeforeFgHwnd &&
+                                          IsHwndOfProcessInSession(afterFg, candidate.ProcName, currentSessionId);
+                    if (afterWindowCount > candidate.BeforeWindowCount || fgBecameTarget)
+                    {
+                        // Windows natively opened or focused a window in this session; no fallback needed.
+                        return;
+                    }
+                    if (!HasProcessInOtherSession(candidate.ProcName, currentSessionId)) return;
+                    if (!TryAcquireAutoLaunchSlot(candidate.ProcName, 2500)) return;
+                    LaunchApp(candidate.Target, new List<string>());
+                    StreamWakeEvent.Set();
+                }
+                catch { }
+                finally
+                {
+                    try { if (timer != null) timer.Dispose(); } catch { }
+                }
+            }, null, 380, Timeout.Infinite);
+        }
+
         private static void LaunchApp(string target, List<string> args)
         {
             string normalized = (target ?? "").Trim().Trim('"');
@@ -1277,7 +2224,7 @@ namespace CsepVirtualDesktop
                     fileName = ResolveShortcutTarget(fileName, out scArgs);
                     if (!string.IsNullOrEmpty(scArgs) && argList.Count == 0)
                     {
-                        argList.Add(scArgs);
+                        argList.AddRange(SplitCommandLineArgs(scArgs));
                     }
                     lower = fileName.ToLowerInvariant();
                 }
@@ -1371,16 +2318,23 @@ namespace CsepVirtualDesktop
                                 fileName = ResolveShortcutTarget(lnk, out scArgs);
                                 if (!string.IsNullOrEmpty(scArgs) && argList.Count == 0)
                                 {
-                                    argList.Add(scArgs);
+                                    argList.AddRange(SplitCommandLineArgs(scArgs));
                                 }
                             }
                         }
                     }
-                    // Automatically isolate any Electron / CEF / Chromium desktop app so it bypasses Session 5's SingletonLock.
+                    // Automatically isolate any Chromium browser or Electron / CEF desktop app so it bypasses Session 5's SingletonLock.
                     if (File.Exists(fileName) && IsChromiumOrElectronExe(fileName) && !HasArgPrefix(argList, "--user-data-dir"))
                     {
                         string appProfile = Path.GetFileNameWithoutExtension(fileName);
-                        argList.Insert(0, "--user-data-dir=" + EnsureProfileDir(appProfile));
+                        if (IsChromiumBrowserExe(fileName))
+                        {
+                            InjectChromiumIsolationArgs(argList, appProfile);
+                        }
+                        else
+                        {
+                            argList.Insert(0, "--user-data-dir=" + EnsureProfileDir(appProfile));
+                        }
                     }
                 }
             }
