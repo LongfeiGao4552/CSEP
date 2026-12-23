@@ -690,7 +690,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
 
   private async dispatchHumanInput(event: VirtualDesktopAction): Promise<void> {
     if (!this.connected) throw new Error('虚拟桌面尚未连接。')
-    if (this.status !== 'takeover' && this.status !== 'handoff' && this.status !== 'ready') {
+    if (this.status !== 'takeover' && this.status !== 'handoff') {
       throw new Error('请先点击「接管操作」再手动操作虚拟桌面。')
     }
     this.assertActionAllowed(event)

@@ -314,12 +314,14 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const [streamDimensions, setStreamDimensions] = useState<{ width: number; height: number } | null>(null)
   const [showGuide, setShowGuide] = useState(false)
   const [firstTipDismissed, setFirstTipDismissed] = useState<boolean>(readFirstTipDismissed)
+  const [takeoverHintVisible, setTakeoverHintVisible] = useState(false)
+  const takeoverHintTimerRef = useRef<number | null>(null)
   const pendingSettingsReturnRef = useRef(false)
 
   const width = streamDimensions?.width ?? frame?.width ?? state?.width ?? 1280
   const height = streamDimensions?.height ?? frame?.height ?? state?.height ?? 800
   const connected = Boolean(state && ['ready', 'running', 'takeover', 'handoff'].includes(state.status))
-  const interactive = Boolean(state && (state.status === 'takeover' || state.status === 'handoff' || state.status === 'ready'))
+  const interactive = Boolean(state && (state.status === 'takeover' || state.status === 'handoff'))
   const streamUrl = state?.stream?.url
   const streamToken = state?.stream?.token
   const isWin = state?.platform === 'win32'
@@ -358,6 +360,33 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const dismissFirstTip = useCallback(() => {
     setFirstTipDismissed(true)
     writeFirstTipDismissed()
+  }, [])
+
+  const flashTakeoverHint = useCallback(() => {
+    setTakeoverHintVisible(true)
+    if (takeoverHintTimerRef.current !== null) {
+      window.clearTimeout(takeoverHintTimerRef.current)
+    }
+    takeoverHintTimerRef.current = window.setTimeout(() => {
+      takeoverHintTimerRef.current = null
+      setTakeoverHintVisible(false)
+    }, 2400)
+  }, [])
+
+  useEffect(() => {
+    if (interactive || !connected) {
+      setTakeoverHintVisible(false)
+      if (takeoverHintTimerRef.current !== null) {
+        window.clearTimeout(takeoverHintTimerRef.current)
+        takeoverHintTimerRef.current = null
+      }
+    }
+  }, [connected, interactive])
+
+  useEffect(() => () => {
+    if (takeoverHintTimerRef.current !== null) {
+      window.clearTimeout(takeoverHintTimerRef.current)
+    }
   }, [])
 
   useEffect(() => {
@@ -693,7 +722,9 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
       <div className="ent-vd-pane-toolbar">
         <span>
           {state?.currentActivity || (connected
-            ? (isMac && macMode === 'macos-virtual-display' ? '本机虚拟副屏运行中，可随时人工接管' : '本机隔离会话运行中，不抢占主桌面光标')
+            ? (interactive
+              ? '已人工接管，可直接点击、拖拽和输入文字'
+              : '当前为只读预览，点击右侧「接管操作」后可手动操作')
             : '纯本地隔离运行，无需远程服务器')}
         </span>
         <div className="ent-vd-actions">
@@ -724,7 +755,7 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
               {state?.status === 'takeover' ? (
                 <button type="button" className="ent-btn primary sm" disabled={busy} onClick={() => void command({ action: 'resume' })}>
                   <RotateCcw size={13} aria-hidden />
-                  交还 AI
+                  {state.activeTaskId ? '交还 AI' : '结束接管'}
                 </button>
               ) : state?.status !== 'handoff' ? (
                 <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void command({ action: 'takeover' })}>
@@ -763,7 +794,7 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
 
       {connected && hasPaintedFrame && !firstTipDismissed && !showGuide && (
         <div className="ent-vd-first-tip" role="note">
-          <span>提示：可直接用鼠标和键盘操作下方画面，或在左侧发消息让 AI 执行；遇到扫码/登录可点上方「接管操作」。</span>
+          <span>提示：当前为只读预览；需要手动点击、登录或扫码时，请先点击上方「接管操作」，完成后点「结束接管 / 交还 AI」。</span>
           <button type="button" className="ent-btn sm ghost" onClick={dismissFirstTip}>知道了</button>
         </div>
       )}
@@ -944,10 +975,10 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
         <div className="ent-vd-stage-wrap">
           <div
             ref={stageRef}
-            tabIndex={0}
+            tabIndex={interactive ? 0 : -1}
             role="application"
-            aria-label={interactive ? '可交互虚拟桌面画面（鼠标移动、点击、拖拽和按键会实时发送到虚拟桌面）' : '虚拟桌面预览画面'}
-            className={`ent-vd-stage${interactive ? ' interactive' : ''}`}
+            aria-label={interactive ? '可交互虚拟桌面画面（鼠标移动、点击、拖拽和按键会实时发送到虚拟桌面）' : '只读虚拟桌面预览画面（请先点击接管操作）'}
+            className={`ent-vd-stage${interactive ? ' interactive' : ' locked'}`}
             style={{ aspectRatio: `${width} / ${height}` }}
             onPointerMove={event => {
               if (!interactive) return
@@ -955,7 +986,13 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
               if (pt) scheduleMove(pt)
             }}
             onPointerDown={event => {
-              if (!interactive) return
+              if (!interactive) {
+                if (connected) {
+                  event.preventDefault()
+                  flashTakeoverHint()
+                }
+                return
+              }
               if (event.button > 2) return
               if (event.button === 1) event.preventDefault()
               stageRef.current?.focus()
@@ -988,8 +1025,7 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
               releaseAllButtons()
             }}
             onContextMenu={event => {
-              if (!interactive) return
-              event.preventDefault()
+              if (connected) event.preventDefault()
             }}
             onKeyDown={event => {
               if (!interactive) return
@@ -1022,21 +1058,28 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
               style={{ display: hasPaintedFrame ? 'block' : 'none', width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none' }}
             />
             {hasPaintedFrame ? (
-              state?.lastCursor && state.status === 'running' ? (
-                <span
-                  className="ent-vd-cursor"
-                  aria-hidden
-                  style={{
-                    left: `${(state.lastCursor.x / width) * 100}%`,
-                    top: `${(state.lastCursor.y / height) * 100}%`,
-                  }}
-                />
-              ) : null
+              <>
+                {state?.lastCursor && state.status === 'running' ? (
+                  <span
+                    className="ent-vd-cursor"
+                    aria-hidden
+                    style={{
+                      left: `${(state.lastCursor.x / width) * 100}%`,
+                      top: `${(state.lastCursor.y / height) * 100}%`,
+                    }}
+                  />
+                ) : null}
+                {!interactive && takeoverHintVisible ? (
+                  <div className="ent-vd-stage-lock-toast" role="status">
+                    请先点击上方「接管操作」后再手动操作虚拟桌面
+                  </div>
+                ) : null}
+              </>
             ) : (
               <div className="ent-vd-placeholder">
                 <LoaderCircle size={24} className="ent-spin" aria-hidden />
                 <strong>正在获取虚拟桌面实时画面…</strong>
-                <span>画面即将呈现，随后可直接用鼠键操作或在左侧对话中让 AI 执行。</span>
+                <span>画面即将呈现，如需手动操作请点击上方「接管操作」，或直接在左侧对话中让 AI 执行。</span>
               </div>
             )}
           </div>

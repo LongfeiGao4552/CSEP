@@ -209,6 +209,15 @@ describe('VirtualDesktopManager', () => {
       assert.ok(started.state.stream?.url.startsWith('ws://127.0.0.1:'))
       assert.ok((started.state.stream?.token.length ?? 0) >= 16)
 
+      // Human input must be blocked in read-only 'ready' preview until user explicitly clicks takeover
+      await assert.rejects(
+        () => manager.command({ action: 'input', event: { action: 'click', x: 120, y: 180 } }),
+        /接管操作/u,
+      )
+      assert.equal(fastInputs.length, 0)
+
+      await manager.command({ action: 'takeover' })
+
       // Hold opChain with a slow screenshot capture
       const pendingShot = manager.command({ action: 'captureFrame' })
       await new Promise(resolve => setTimeout(resolve, 15))
@@ -225,6 +234,13 @@ describe('VirtualDesktopManager', () => {
       // launch_app routes through performAction (not fire-and-forget fast input) so errors surface cleanly
       await manager.command({ action: 'input', event: { action: 'launch_app', target: 'chrome' } })
       assert.equal(fastInputs.length, 3)
+
+      // Ending takeover locks manual input again
+      await manager.command({ action: 'resume' })
+      await assert.rejects(
+        () => manager.command({ action: 'input', event: { action: 'click', x: 120, y: 180 } }),
+        /接管操作/u,
+      )
     } finally {
       await manager.stopAll()
       assert.equal(streamStarts, 0)

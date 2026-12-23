@@ -229,6 +229,29 @@
   border-color: var(--ent-brand-solid);
 }
 
+.ent-vd-stage.locked {
+  cursor: not-allowed;
+  user-select: none;
+}
+
+.ent-vd-stage-lock-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgb(17 20 26 / 86%);
+  border: 1px solid rgb(255 255 255 / 18%);
+  color: #f4f6fa;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 35%);
+}
+
 .ent-vd-stage:focus-visible {
   outline: 2px solid var(--ent-brand-solid);
   outline-offset: 2px;
