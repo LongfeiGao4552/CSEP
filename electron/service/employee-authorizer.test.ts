@@ -120,18 +120,22 @@ describe('general assistant model authorization', () => {
     await pending
   })
 
-  it('carries catalog vision capability for both general and employee runs', async () => {
+  it('carries the catalog display name and vision capability for both general and employee runs', async () => {
     let vision: boolean | null = false
     const authorizer = new EmployeeAuthorizer(session, new EmployeeDirectory(async () => [subscription('sub-a', 'model')]), fakeSkills(), GATEWAY, undefined, {
       async list(token) {
         assert.equal(token, 'access-token')
-        return [{ modelId: 'model', displayName: 'model', billingMultiplier: null, discountLabel: null, isFree: null, vision }]
+        return [{ modelId: 'model', displayName: 'Model name', billingMultiplier: null, discountLabel: null, isFree: null, vision }]
       },
     })
     for (const capability of [false, true, null] as const) {
       vision = capability
-      assert.equal((await authorizer.authorizeModel('model'))?.vision, capability)
-      assert.equal((await authorizer.authorize('sub-a'))?.vision, capability)
+      const general = await authorizer.authorizeModel('model')
+      const employee = await authorizer.authorize('sub-a')
+      assert.equal(general?.vision, capability)
+      assert.equal(employee?.vision, capability)
+      assert.equal(general?.modelDisplayName, 'Model name')
+      assert.equal(employee?.modelDisplayName, 'Model name')
     }
   })
 
@@ -1281,6 +1285,26 @@ describe('C1 employee runtime preparation', () => {
     manifest.runtime.allowedModels = []
     assert.equal(await authorizer.authorize('sub-a'), null)
     assert.equal(skills.prepared(), 0)
+  })
+
+  it('keeps a handoff model only when both the runtime and subscription allow it', async () => {
+    const manifest = runtimeManifest()
+    manifest.runtime.allowedModels = ['preferred', 'shared', 'runtime-only']
+    manifest.runtime.skills = []
+    const directory = new EmployeeDirectory(async () => [{ ...subscription('sub-a'), allowedModels: ['preferred', 'shared', 'directory-only'] }])
+    let prepared = 0
+    const skills: SkillProvisioner = {
+      async prepare() { prepared++; return { skillPaths: [], skills: [] } },
+      invalidate() {},
+    }
+    const authorizer = new EmployeeAuthorizer(session, directory, skills, GATEWAY, { async getRuntime() { return manifest } })
+    for (const [preferredModelId, expected] of [['shared', 'shared'], ['runtime-only', 'preferred'], ['directory-only', 'preferred']] as const) {
+      const result = await authorizer.authorize('sub-a', { preferredModelId })
+      assert.equal(result?.modelId, expected)
+      assert.equal(result?.runtimeSnapshot?.modelId, expected)
+    }
+    assert.equal(await authorizer.authorize('sub-a', 'directory-only'), null)
+    assert.equal(prepared, 3)
   })
 
   for (const preferred of ['retired', 'unavailable']) {

@@ -23,6 +23,7 @@ import * as cloudDocumentResult from '../../shared/cloud-document-result';
 import { ArrangementMediaPanel, savedArrangementImages } from '../../components/workspace/ArrangementMediaPanel';
 import { DocumentPreviewButton } from '../../components/workspace/DocumentPreviewButton';
 import { ResultFileOpenMenu } from '../../components/workspace/ResultFileOpenMenu';
+import { ResultFileVideoDetails } from '../../components/workspace/ResultFileVideoDetails';
 import { supportsDocumentPreview } from '../../shared/document-preview';
 import { SaveWordCopyButton } from '../../components/workspace/SaveWordCopyButton';
 import { useResultFilePreview } from '../../features/enterprise/use-result-file-preview';
@@ -52,7 +53,7 @@ const cardSource = ts.transpileModule(readFileSync(cardFilename, 'utf8'), { comp
 const cardModule = { exports: {} };
 const cardDependencies: Record<string, unknown> = { react: React, 'react/jsx-runtime': jsxRuntime, 'lucide-react': icons,
   '../../features/enterprise/use-result-file-preview': { useResultFilePreview }, './DocumentPreviewButton': { DocumentPreviewButton },
-  './ResultFileOpenMenu': { ResultFileOpenMenu }, '../../shared/document-preview': { supportsDocumentPreview },
+  './ResultFileOpenMenu': { ResultFileOpenMenu }, './ResultFileVideoDetails': { ResultFileVideoDetails }, '../../shared/document-preview': { supportsDocumentPreview },
   './SaveWordCopyButton': { SaveWordCopyButton }, '../ContentCopyMenu': contentCopy,
   '../feedback/FeedbackProvider': { useFeedback },
   './file-menu-actions': fileMenuActions,
@@ -235,24 +236,10 @@ it('keeps script jobs in the process panel without a status strip above the conv
   assert.match(html, /aria-label="工作过程"[^>]*>.*aria-label="后台脚本任务".*Python · 待核实/);
 });
 
-it('returns directly to a new conversation regardless of work type or navigation history', () => {
-  for (const canGoBack of [true, false]) {
-    for (const kind of ['conversation', 'flow'] as const) {
-      const replacements: unknown[] = [];
-      const mounted = mountDetail({ ...work, kind, workType: { state: 'resolved', kind: kind === 'flow' ? 'arrangement' : 'conversation' } }, {
-        canGoBack,
-        replaceRoute: route => { replacements.push(route); },
-        goBack: () => assert.fail('must not revisit navigation history'),
-        navigate: () => assert.fail('must not append navigation history'),
-        stopWork: async () => assert.fail('must not stop the work'),
-        deleteWork: async () => assert.fail('must not delete the work'),
-      });
-      try {
-        const button = mounted.find(element => element.type === 'button' && element.props.className === 'ent-wk-back');
-        (button.props.onClick as () => void)();
-        assert.deepEqual(replacements, [{ name: 'arrange', mode: 'chat' }]);
-      } finally { mounted.unmount(); }
-    }
+it('omits the redundant top back button in the work detail header', () => {
+  for (const kind of ['conversation', 'flow'] as const) {
+    const html = renderDetail({ ...work, kind, workType: { state: 'resolved', kind: kind === 'flow' ? 'arrangement' : 'conversation' } });
+    assert.doesNotMatch(html, /class="ent-wk-back"/);
   }
 });
 
@@ -625,7 +612,7 @@ describe('WorkDetailPage media entry', () => {
     const conversationCard = conversationPage.find(element => element.type === ResultFileCard);
     assert.equal(conversationCard.props.taskId, work.id);
     assert.equal(conversationCard.props.file, conversationFile);
-    assert.equal(conversationCard.props.conversation, true);
+    assert.deepEqual(resultFileRequest(work.id, conversationCard.props.file), { taskId: work.id, fileId: conversationFile.id });
     conversationPage.unmount();
 
     const arrangementFile = { id: 'node-a:report', name: 'report.docx', path: 'C:\\work\\report.docx', note: '', nodeId: 'node-a', deliverableId: 'report' };
@@ -633,7 +620,7 @@ describe('WorkDetailPage media entry', () => {
     const arrangementCard = arrangementPage.find(element => element.type === ResultFileCard);
     assert.equal(arrangementCard.props.taskId, work.id);
     assert.equal(arrangementCard.props.file, arrangementFile);
-    assert.equal(arrangementCard.props.conversation, false);
+    assert.deepEqual(resultFileRequest(work.id, arrangementCard.props.file), { taskId: work.id, nodeId: 'node-a', deliverableId: 'report' });
     arrangementPage.unmount();
   });
 

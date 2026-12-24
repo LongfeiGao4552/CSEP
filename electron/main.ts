@@ -9,13 +9,15 @@
  */
 import './common/undici-polyfill'; // Pi SDK 使用的网络兼容层，必须是第一个副作用 import。
 import { isIsolatedNativeCandidate } from './bootstrap/native-candidate-startup';
-import { app, dialog, powerMonitor, safeStorage } from 'electron';
+import { app, dialog, Notification, powerMonitor, safeStorage } from 'electron';
 import { createBackend } from './bootstrap/build-backend';
 import { createAppUpdater } from './bootstrap/create-app-updater';
-import { createMainWindow, mainRendererDocument } from './bootstrap/main-window';
+import { createMainWindow, mainRendererDocument, mainWindowIconPath } from './bootstrap/main-window';
+import { shouldShowDesktopNotification, TaskDesktopNotifier } from './bootstrap/task-desktop-notifier';
 import { createSkillImport } from './bootstrap/create-skill-import';
 import { installSkillImportDeepLinks } from './bootstrap/skill-import-deep-link';
 import { resolveSkillImportInstances } from './common/runtime-config';
+import { loadGatewayProtocolConfig } from './common/gateway-protocol-config';
 import type { SkillImportService } from './service/skill-import-service';
 import { registerResultFileScheme, installResultFileProtocol } from './bootstrap/result-file-protocol';
 import { RendererBridge } from './bootstrap/renderer-bridge';
@@ -41,6 +43,10 @@ import {
 } from './errors/error-reporter';
 
 const log = logger.child('main');
+const DEFAULT_WINDOWS_APP_USER_MODEL_ID = 'cn.longdao.longsilicon';
+if (process.platform === 'win32' && !isIsolatedNativeCandidate) {
+  app.setAppUserModelId(app.isPackaged ? DEFAULT_WINDOWS_APP_USER_MODEL_ID : process.execPath);
+}
 registerResultFileScheme();
 
 /** main -> renderer 的唯一出口，同时持有当前窗口。 */
@@ -88,6 +94,7 @@ if (deepLinks.primary) app.whenReady().then(async () => {
   // 组装必须先成功再开窗。失败就弹中文错误框并退出——留一个"能打开但坏掉"的窗口
   // 比直接退出更糟：用户会以为应用还能用（第 4.3 节、C3）。
   try {
+    await loadGatewayProtocolConfig(app.getPath('userData'));
     const rendererDocument = mainRendererDocument(app.isPackaged);
     if (app.isPackaged && !isIsolatedNativeCandidate) app.setAsDefaultProtocolClient('sep-import');
     let importVisible = false;
@@ -97,7 +104,13 @@ if (deepLinks.primary) app.whenReady().then(async () => {
         if (state.visible && !importVisible) focusMainWindow();
         importVisible = state.visible;
       } });
-    const browserWorkspace = new BrowserWorkspace(() => bridge.currentWindow(), taskId => bridge.browserWorkspaceChanged(taskId));
+    let taskDesktopNotifier: TaskDesktopNotifier | null = null;
+    const browserWorkspace = new BrowserWorkspace(
+      () => bridge.currentWindow(),
+      taskId => bridge.browserWorkspaceChanged(taskId),
+      undefined,
+      (taskId, active, site) => taskDesktopNotifier?.browserLoginChanged(taskId, active, site),
+    );
     const virtualDesktop = createVirtualDesktopRuntime({
       userDataDir: app.getPath('userData'),
       isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
@@ -135,6 +148,32 @@ if (deepLinks.primary) app.whenReady().then(async () => {
       bridge.attach(window, rendererDocument);
       windowClose.attach(window);
     }
+    taskDesktopNotifier = new TaskDesktopNotifier({
+      isSupported: () => Notification.isSupported(),
+      shouldNotify: () => shouldShowDesktopNotification(bridge.currentWindow()),
+      createNotification: payload => new Notification({
+        title: payload.title,
+        body: payload.body,
+        ...(payload.icon ? { icon: payload.icon } : {}),
+      }),
+      icon: mainWindowIconPath,
+      onOpenTask: taskId => {
+        const existed = Boolean(bridge.currentWindow());
+        if (!existed) openMainWindow(backend.speech, skillImport);
+        focusMainWindow();
+        const window = bridge.currentWindow();
+        if (!existed && window && !window.isDestroyed()) {
+          window.webContents.once('did-finish-load', () => bridge.openTaskNotification(taskId));
+        } else {
+          bridge.openTaskNotification(taskId);
+        }
+      },
+      onFocusWindow: () => {
+        if (!bridge.currentWindow()) openMainWindow(backend.speech, skillImport);
+        focusMainWindow();
+      },
+    });
+    bridge.setTaskObserver(taskDesktopNotifier);
     const uninstallResultFiles = installResultFileProtocol(backend.resultFiles);
     app.once('will-quit', uninstallResultFiles);
     registerRoutes({ ...createRequestContext(backend, () => bridge.currentWindow(), updater), rendererDocument, windowClose }, { routes, listeners });
@@ -143,6 +182,9 @@ if (deepLinks.primary) app.whenReady().then(async () => {
     };
     powerMonitor.on('resume', onSystemResume);
     app.once('before-quit', () => {
+      bridge.setTaskObserver(null);
+      taskDesktopNotifier?.dispose();
+      taskDesktopNotifier = null;
       windowClose.beginShutdown();
       powerMonitor.removeListener('resume', onSystemResume);
       updater.dispose();

@@ -33,6 +33,7 @@ export interface TaskToolPolicy {
 export interface EmployeeRuntimeConfig {
   subscriptionId: string
   modelId: string
+  modelDisplayName?: string
   /** Null or absent means the platform has not declared vision support. */
   vision?: boolean | null
   gatewayUrl: string
@@ -67,6 +68,7 @@ export interface QueuedRun {
   remainingScheduledTime?: () => number
   fullFileAccess?: boolean
   wechatTurn?: import('../domain/wechat-inbox').WechatConversationTurn
+  wecomTurn?: { group: boolean; assertCurrent(): void }
   /** Host-only admission guard for a verified connector binding. */
   wechatBinding?: { id: string; assertCurrent: () => void; image?: { data: string; mimeType: string };
     workspace?: import('../domain/wechat-inbox').ActiveWechatWorkspace; approve?: (summary: string, signal: AbortSignal) => Promise<boolean> }

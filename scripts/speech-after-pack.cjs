@@ -1,7 +1,6 @@
 module.exports = async (context, env = process.env) => {
   await (await import('./mac-icon.mjs')).afterMacIconPack(context)
   await (await import('./connector-assets.mjs')).afterConnectorPack(context)
-  await (await import('./verify-packaged-runtime.mjs')).verifyAfterPack(context)
   await (await import('./speech-packaging.mjs')).afterPack(context)
   await (await import('./office-assets.mjs')).afterOfficePack(context)
   await (await import('./local-media-assets.mjs')).afterLocalMediaPack(context)
@@ -14,4 +13,5 @@ module.exports = async (context, env = process.env) => {
   await (await import('./windows-share-assets.mjs')).afterWindowsSharePack(context)
   await (await import('./virtual-desktop-assets.mjs')).afterVirtualDesktopPack(context, { env })
   await (await import('./stable-native-script-build.mjs')).afterStandardScriptPack(context, env)
+  await (await import('./verify-packaged-runtime.mjs')).verifyAfterPack(context)
 }

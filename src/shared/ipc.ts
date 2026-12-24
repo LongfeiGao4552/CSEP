@@ -348,6 +348,7 @@ export interface ElectronAPI {
   confirmWechatBinding(scanId: string, modelId: string, allowScannedAccount: true, permissionPreset?: WechatPermissionPreset, allowFullFileAccess?: true): Promise<IpcCommandResult & { data?: WechatConnectorState }>
   disconnectWechat(): Promise<IpcCommandResult>
   connectConnector(id: import('./connectors').ConnectorId): Promise<{ success: boolean; error?: IpcError }>
+  configureWecomChannel(input: import('./wecom-channel').WecomChannelAction): Promise<{ success: boolean; data?: import('./connectors').ConnectorState; error?: IpcError }>
   connectQQMail(credentials: import('./connectors').QQMailCredentials): Promise<{ success: boolean; error?: IpcError }>
   connectMailAssistant(credentials: import('./mail-assistant').MailAssistantCredentials): Promise<{ success: boolean; error?: IpcError }>
   connectGitHub(credentials: import('./connectors').GitHubCredentials): Promise<{ success: boolean; error?: IpcError }>
@@ -437,6 +438,7 @@ export interface ElectronAPI {
   setWindowTheme: (theme: WindowTheme) => Promise<IpcCommandResult>
   reportRenderFailure?: (kind: 'TypeError' | 'RangeError' | 'ReferenceError' | 'Error') => Promise<IpcCommandResult>
   windowClose: (command: WindowCloseCommand) => Promise<IpcCommandResult & { data?: WindowCloseBehavior }>
+  pasteIntoFocusedEditor: () => Promise<IpcCommandResult>
   onWindowCloseRequested: (callback: (requestId: number) => void) => () => void
   listSkillLibrary: (input?: SkillLibraryQuery) => Promise<IpcCommandResult & { data?: SkillLibraryItem[]; skippedCount?: number; updatedAt?: number; retryAt?: number }>
   previewLibrarySkill: (input: { capabilityId: string; versionId: string }) => Promise<IpcCommandResult & { data?: string }>
@@ -571,6 +573,7 @@ export interface ElectronAPI {
   onToolApprovalRequest: (callback: (request: ToolAuthorizationRequest) => void) => () => void
   onTaskUpdated: (callback: (task: ClientTask) => void) => () => void
   onTaskListUpdated: (callback: (tasks: ClientTask[]) => void) => () => void
+  onTaskNotificationOpened: (callback: (taskId: string) => void) => () => void
   onAuthenticationRequired: (callback: () => void) => () => void
   onArrangementPlanningEvent: (callback: (event: ArrangementPlanningProgress) => void) => () => void
   sendToolApprovalResponse: (response: ToolApprovalResponse) => void
