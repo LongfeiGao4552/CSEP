@@ -1,6 +1,10 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreVideo
+import Darwin
 import Foundation
 import ImageIO
 import ScreenCaptureKit
@@ -100,28 +104,259 @@ private func checkPermissions() -> (screenRecording: Bool, accessibility: Bool) 
     return (screenOk, axOk)
 }
 
-@available(macOS 14.0, *)
-private func captureDisplayJpeg(displayId: CGDirectDisplayID, width: Int, height: Int) async throws -> String {
-    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-    guard let display = content.displays.first(where: { $0.displayID == displayId }) ?? content.displays.first else {
-        throw NSError(domain: "CsepVirtualDesktop", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到可用的虚拟显示器。"])
+private let rtldDefaultHandle = UnsafeMutableRawPointer(bitPattern: -2)
+private var streamCapturerStorage: AnyObject? = nil
+
+private func hasLegacyDisplayCapture() -> Bool {
+    return dlsym(rtldDefaultHandle, "CGDisplayCreateImage") != nil
+}
+
+private func captureLegacyDisplayImage(displayId: CGDirectDisplayID) -> CGImage? {
+    typealias CGDisplayCreateImageFn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CGImage>?
+    guard let sym = dlsym(rtldDefaultHandle, "CGDisplayCreateImage") else {
+        return nil
     }
-    let filter = SCContentFilter(display: display, excludingWindows: [])
-    let config = SCStreamConfiguration()
-    config.width = width
-    config.height = height
-    config.showsCursor = true
-    let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    let fn = unsafeBitCast(sym, to: CGDisplayCreateImageFn.self)
+    return fn(displayId)?.takeRetainedValue()
+}
+
+private func resizeIfNeeded(_ image: CGImage, width: Int, height: Int) -> CGImage {
+    if image.width == width && image.height == height {
+        return image
+    }
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        return image
+    }
+    ctx.interpolationQuality = .high
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx.makeImage() ?? image
+}
+
+private func encodeJpeg(_ cgImage: CGImage, width: Int, height: Int) throws -> String {
+    let finalImage = resizeIfNeeded(cgImage, width: width, height: height)
     let mutableData = NSMutableData()
     guard let destination = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
         throw NSError(domain: "CsepVirtualDesktop", code: 2, userInfo: [NSLocalizedDescriptionKey: "JPEG 编码器初始化失败。"])
     }
     let options = [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary
-    CGImageDestinationAddImage(destination, cgImage, options)
+    CGImageDestinationAddImage(destination, finalImage, options)
     guard CGImageDestinationFinalize(destination) else {
         throw NSError(domain: "CsepVirtualDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: "截图编码失败。"])
     }
     return (mutableData as Data).base64EncodedString()
+}
+
+@available(macOS 12.3, *)
+private func findSCDisplay(displayId: CGDirectDisplayID, timeoutSeconds: Double = 6.0) throws -> SCDisplay {
+    let sem = DispatchSemaphore(value: 0)
+    var found: SCDisplay?
+    var capturedError: Error?
+    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
+        if let error = error {
+            capturedError = error
+        } else if let content = content {
+            found = content.displays.first(where: { $0.displayID == displayId }) ?? content.displays.first
+        }
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+        throw NSError(domain: "CsepVirtualDesktop", code: 4, userInfo: [NSLocalizedDescriptionKey: "获取虚拟显示器列表超时。"])
+    }
+    if let err = capturedError {
+        throw err
+    }
+    guard let display = found else {
+        throw NSError(domain: "CsepVirtualDesktop", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到可用的虚拟显示器。"])
+    }
+    return display
+}
+
+@available(macOS 14.0, *)
+private func captureDisplayViaScreenshotManager(displayId: CGDirectDisplayID, width: Int, height: Int) throws -> CGImage {
+    let display = try findSCDisplay(displayId: displayId)
+    let filter = SCContentFilter(display: display, excludingWindows: [])
+    let config = SCStreamConfiguration()
+    config.width = width
+    config.height = height
+    config.showsCursor = true
+
+    let sem = DispatchSemaphore(value: 0)
+    var resultImage: CGImage?
+    var capturedError: Error?
+    SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, error in
+        resultImage = image
+        capturedError = error
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + 8.0) == .timedOut {
+        throw NSError(domain: "CsepVirtualDesktop", code: 5, userInfo: [NSLocalizedDescriptionKey: "虚拟显示器截屏超时。"])
+    }
+    if let err = capturedError {
+        throw err
+    }
+    guard let image = resultImage else {
+        throw NSError(domain: "CsepVirtualDesktop", code: 6, userInfo: [NSLocalizedDescriptionKey: "未能获取虚拟显示器画面。"])
+    }
+    return image
+}
+
+@available(macOS 12.3, *)
+private final class PersistentSCStreamCapturer: NSObject, SCStreamOutput {
+    private let lock = NSLock()
+    private let ciContext = CIContext(options: nil)
+    private let queue = DispatchQueue(label: "cn.longdao.csep.virtual-desktop.scstream", qos: .userInteractive)
+    private var stream: SCStream?
+    private var latestImage: CGImage?
+    private var firstFrameSignaled = false
+    private let firstFrameSem = DispatchSemaphore(value: 0)
+    private var activeDisplayId: CGDirectDisplayID = 0
+    private var activeWidth: Int = 0
+    private var activeHeight: Int = 0
+
+    func start(displayId: CGDirectDisplayID, width: Int, height: Int) throws {
+        lock.lock()
+        let alreadyRunning = stream != nil && activeDisplayId == displayId && activeWidth == width && activeHeight == height
+        lock.unlock()
+        if alreadyRunning {
+            return
+        }
+        stop()
+        let display = try findSCDisplay(displayId: displayId)
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.showsCursor = true
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 15)
+        config.queueDepth = 3
+
+        let scStream = SCStream(filter: filter, configuration: config, delegate: nil)
+        try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+
+        let startSem = DispatchSemaphore(value: 0)
+        var startError: Error?
+        scStream.startCapture { error in
+            startError = error
+            startSem.signal()
+        }
+        if startSem.wait(timeout: .now() + 6.0) == .timedOut {
+            throw NSError(domain: "CsepVirtualDesktop", code: 7, userInfo: [NSLocalizedDescriptionKey: "启动 ScreenCaptureKit 采集流超时。"])
+        }
+        if let err = startError {
+            throw err
+        }
+        lock.lock()
+        self.stream = scStream
+        self.activeDisplayId = displayId
+        self.activeWidth = width
+        self.activeHeight = height
+        lock.unlock()
+    }
+
+    func captureImage(displayId: CGDirectDisplayID, width: Int, height: Int) throws -> CGImage {
+        try start(displayId: displayId, width: width, height: height)
+        lock.lock()
+        let existing = latestImage
+        lock.unlock()
+        if let img = existing {
+            return img
+        }
+        _ = firstFrameSem.wait(timeout: .now() + 3.0)
+        lock.lock()
+        let afterWait = latestImage
+        lock.unlock()
+        if let img = afterWait {
+            return img
+        }
+        throw NSError(domain: "CsepVirtualDesktop", code: 8, userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit 采集流未返回首帧画面。"])
+    }
+
+    func stop() {
+        lock.lock()
+        let current = stream
+        stream = nil
+        latestImage = nil
+        activeDisplayId = 0
+        lock.unlock()
+        guard let scStream = current else { return }
+        let stopSem = DispatchSemaphore(value: 0)
+        scStream.stopCapture { _ in
+            stopSem.signal()
+        }
+        _ = stopSem.wait(timeout: .now() + 2.0)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+        if let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let attachments = attachmentsArray.first,
+           let statusRaw = attachments[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw),
+           status != .complete {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ciImage = CIImage(cvImageBuffer: pixelBuffer)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
+        lock.lock()
+        latestImage = cgImage
+        let shouldSignal = !firstFrameSignaled
+        if shouldSignal { firstFrameSignaled = true }
+        lock.unlock()
+        if shouldSignal {
+            firstFrameSem.signal()
+        }
+    }
+}
+
+private func stopActiveCapturer() {
+    if #available(macOS 12.3, *), let capturer = streamCapturerStorage as? PersistentSCStreamCapturer {
+        capturer.stop()
+        streamCapturerStorage = nil
+    }
+}
+
+private func captureDisplayJpeg(displayId: CGDirectDisplayID, width: Int, height: Int) throws -> String {
+    if #available(macOS 14.0, *) {
+        let image = try captureDisplayViaScreenshotManager(displayId: displayId, width: width, height: height)
+        return try encodeJpeg(image, width: width, height: height)
+    }
+    if #available(macOS 12.3, *) {
+        let capturer: PersistentSCStreamCapturer
+        if let existing = streamCapturerStorage as? PersistentSCStreamCapturer {
+            capturer = existing
+        } else {
+            let created = PersistentSCStreamCapturer()
+            streamCapturerStorage = created
+            capturer = created
+        }
+        do {
+            let image = try capturer.captureImage(displayId: displayId, width: width, height: height)
+            return try encodeJpeg(image, width: width, height: height)
+        } catch {
+            capturer.stop()
+            streamCapturerStorage = nil
+            if let fallback = captureLegacyDisplayImage(displayId: displayId) {
+                return try encodeJpeg(fallback, width: width, height: height)
+            }
+            throw error
+        }
+    }
+    if let legacyImage = captureLegacyDisplayImage(displayId: displayId) {
+        return try encodeJpeg(legacyImage, width: width, height: height)
+    }
+    throw NSError(domain: "CsepVirtualDesktop", code: 9, userInfo: [NSLocalizedDescriptionKey: "无法截取当前 macOS 虚拟显示器画面，请检查「屏幕录制」权限。"])
 }
 
 private func keyCodeFor(_ raw: String) -> CGKeyCode? {
@@ -409,14 +644,26 @@ let args = CommandLine.arguments
 if args.contains("--probe") {
     let perms = checkPermissions()
     let hasVirtualDisplay = NSClassFromString("CGVirtualDisplay") != nil
-    let ready = perms.screenRecording && perms.accessibility && hasVirtualDisplay
+    let captureBackend: String
+    if #available(macOS 14.0, *) {
+        captureBackend = "scscreenshot"
+    } else if #available(macOS 12.3, *) {
+        captureBackend = "scstream"
+    } else if hasLegacyDisplayCapture() {
+        captureBackend = "cgdisplay"
+    } else {
+        captureBackend = "none"
+    }
+    let ready = perms.screenRecording && perms.accessibility && hasVirtualDisplay && captureBackend != "none"
     let summary: String
     if !perms.screenRecording {
         summary = "请在 macOS「系统设置 → 隐私与安全性 → 屏幕录制」中授权元机AI。"
     } else if !perms.accessibility {
         summary = "请在 macOS「系统设置 → 隐私与安全性 → 辅助功能」中授权元机AI。"
     } else if !hasVirtualDisplay {
-        summary = "当前 macOS 版本不支持 CGVirtualDisplay，请切换到本机屏幕共享 (VNC) 模式。"
+        summary = "当前 macOS 设备不支持 CGVirtualDisplay，请切换到本机屏幕共享 (VNC) 模式。"
+    } else if captureBackend == "none" {
+        summary = "当前 macOS 版本缺少可用的屏幕采集接口，请切换到本机屏幕共享 (VNC) 模式。"
     } else {
         summary = "macOS 虚拟显示器环境已就绪。"
     }
@@ -426,6 +673,7 @@ if args.contains("--probe") {
         "screenRecordingGranted": perms.screenRecording,
         "accessibilityGranted": perms.accessibility,
         "helperCompiled": true,
+        "captureBackend": captureBackend,
     ])
     exit(0)
 }
@@ -460,7 +708,6 @@ writeJson([
     "displayId": Int(bridge.displayId),
 ])
 
-let group = DispatchGroup()
 while let line = readLine() {
     guard let data = line.data(using: .utf8),
           let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -468,34 +715,26 @@ while let line = readLine() {
     let id = req["id"] as? String ?? ""
     let cmd = req["cmd"] as? String ?? ""
     if cmd == "shutdown" {
+        stopActiveCapturer()
         writeJson(["id": id, "ok": true])
         break
     }
     if cmd == "screenshot" {
-        if #available(macOS 14.0, *) {
-            group.enter()
-            Task {
-                do {
-                    let b64 = try await captureDisplayJpeg(displayId: bridge.displayId, width: width, height: height)
-                    writeJson([
-                        "id": id,
-                        "ok": true,
-                        "data": [
-                            "width": width,
-                            "height": height,
-                            "mimeType": "image/jpeg",
-                            "data": b64,
-                            "capturedAt": Int64(Date().timeIntervalSince1970 * 1000),
-                        ],
-                    ])
-                } catch {
-                    writeJson(["id": id, "ok": false, "error": error.localizedDescription])
-                }
-                group.leave()
-            }
-            group.wait()
-        } else {
-            writeJson(["id": id, "ok": false, "error": "macOS 虚拟显示器截屏需要 macOS 14 及以上版本。"])
+        do {
+            let b64 = try captureDisplayJpeg(displayId: bridge.displayId, width: width, height: height)
+            writeJson([
+                "id": id,
+                "ok": true,
+                "data": [
+                    "width": width,
+                    "height": height,
+                    "mimeType": "image/jpeg",
+                    "data": b64,
+                    "capturedAt": Int64(Date().timeIntervalSince1970 * 1000),
+                ],
+            ])
+        } catch {
+            writeJson(["id": id, "ok": false, "error": error.localizedDescription])
         }
     } else if cmd == "action", let action = req["action"] as? [String: Any] {
         performAction(action, bounds: bridge.bounds())
@@ -505,6 +744,7 @@ while let line = readLine() {
     }
 }
 
+stopActiveCapturer()
 bridge.destroy()
 
 private extension Array {

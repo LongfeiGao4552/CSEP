@@ -10,14 +10,19 @@ const exec = promisify(execFile)
 export const MAC_VIRTUAL_DESKTOP_HELPER = 'csep-virtual-desktop-mac'
 export const WIN_VIRTUAL_DESKTOP_HOST = 'csep-virtual-desktop.exe'
 export const WIN_VIRTUAL_DESKTOP_WORKER = 'csep-virtual-desktop-worker.exe'
-export const MAC_DEPLOYMENT_TARGET = '12.3'
+export const MAC_DEPLOYMENT_TARGET = '11.0'
 const MAC_FRAMEWORKS = [
   'AppKit',
   'ApplicationServices',
   'CoreGraphics',
+  'CoreImage',
+  'CoreMedia',
+  'CoreVideo',
   'ImageIO',
-  'ScreenCaptureKit',
   'UniformTypeIdentifiers',
+]
+const MAC_WEAK_FRAMEWORKS = [
+  'ScreenCaptureKit',
 ]
 
 export function resolveMacTargetArch(arch) {
@@ -86,6 +91,7 @@ export async function afterVirtualDesktopPack(
         '-target', `${arch}-apple-macosx${MAC_DEPLOYMENT_TARGET}`,
         '-swift-version', '5',
         ...MAC_FRAMEWORKS.flatMap(name => ['-framework', name]),
+        ...MAC_WEAK_FRAMEWORKS.flatMap(name => ['-Xlinker', '-weak_framework', '-Xlinker', name]),
         sourceFile,
         '-o', compiled,
       ], { timeout: 120_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true })
@@ -176,6 +182,15 @@ export async function verifyBundledVirtualDesktop(
       const actualArch = (archResult.stdout ?? '').trim()
       if (actualArch !== targetArch) {
         throw new Error(`macOS virtual desktop helper architecture mismatch (expected ${targetArch}, got ${actualArch || 'unknown'})`)
+      }
+      const otoolResult = await runner('/usr/bin/otool', ['-L', binary], { timeout: 30_000, windowsHide: true })
+      const linkedLibs = (otoolResult.stdout ?? '').split(/\r?\n/)
+      if (linkedLibs.some(line => /libswift_Concurrency\.dylib/i.test(line))) {
+        throw new Error('macOS virtual desktop helper must not link libswift_Concurrency.dylib (breaks macOS 11 compatibility)')
+      }
+      const sckLine = linkedLibs.find(line => /ScreenCaptureKit\.framework/i.test(line))
+      if (sckLine && !/\bweak\b/i.test(sckLine)) {
+        throw new Error('macOS virtual desktop helper must weak-link ScreenCaptureKit.framework for macOS 11 compatibility')
       }
       await runner('/usr/bin/codesign', ['--verify', '--strict', binary], { timeout: 30_000, windowsHide: true })
     }

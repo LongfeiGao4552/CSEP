@@ -73,14 +73,29 @@ test('macOS afterPack compiles and embeds target-architecture virtual desktop he
     assert.equal(calls.length, 1)
     assert.equal(calls[0][0], '/usr/bin/xcrun')
     assert.ok(calls[0][1].includes('swiftc'))
-    assert.ok(calls[0][1].includes(`${expectedArch}-apple-macosx${MAC_DEPLOYMENT_TARGET}`))
+    assert.equal(MAC_DEPLOYMENT_TARGET, '11.0')
+    assert.ok(calls[0][1].includes(`${expectedArch}-apple-macosx11.0`))
     assert.ok(calls[0][1].includes('5'))
-    assert.ok(calls[0][1].includes('ScreenCaptureKit'))
+    // ScreenCaptureKit must be weak-linked (never strong -framework ScreenCaptureKit) so macOS 11-12.2 loads cleanly.
+    const weakIdx = calls[0][1].indexOf('-weak_framework')
+    assert.ok(weakIdx > 0 && calls[0][1][weakIdx + 2] === 'ScreenCaptureKit')
+    for (let i = 0; i < calls[0][1].length - 1; i++) {
+      assert.notEqual(
+        `${calls[0][1][i]} ${calls[0][1][i + 1]}`,
+        '-framework ScreenCaptureKit',
+        'ScreenCaptureKit must not be strongly linked',
+      )
+    }
 
     const expectedPath = join(appOutDir, '元机AI.app', 'Contents', 'Resources', 'virtual-desktop', MAC_VIRTUAL_DESKTOP_HELPER)
     assert.equal(packed.binary, expectedPath)
     assert.equal((await stat(expectedPath)).isFile(), true)
 
+    const validOtool = [
+      `${expectedPath}:`,
+      '\t/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0)',
+      '\t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit (compatibility version 1.0.0, current version 1.0.0, weak)',
+    ].join('\n')
     const verifyCalls = []
     const verified = await verifyVirtualDesktopPack(context, {
       hostPlatform: process.platform,
@@ -88,11 +103,12 @@ test('macOS afterPack compiles and embeds target-architecture virtual desktop he
       runner: async (file, args) => {
         verifyCalls.push([file, args])
         if (file === '/usr/bin/lipo') return { stdout: `${expectedArch}\n`, stderr: '' }
+        if (file === '/usr/bin/otool') return { stdout: validOtool, stderr: '' }
         return { stdout: '', stderr: '' }
       },
     })
     assert.equal(verified.arch, expectedArch)
-    assert.deepEqual(verifyCalls.map(c => c[0]), ['/usr/bin/lipo', '/usr/bin/codesign'])
+    assert.deepEqual(verifyCalls.map(c => c[0]), ['/usr/bin/lipo', '/usr/bin/otool', '/usr/bin/codesign'])
 
     await assert.rejects(
       verifyVirtualDesktopPack(context, {
@@ -104,6 +120,32 @@ test('macOS afterPack compiles and embeds target-architecture virtual desktop he
         },
       }),
       /architecture mismatch/,
+    )
+
+    await assert.rejects(
+      verifyVirtualDesktopPack(context, {
+        hostPlatform: process.platform,
+        checkCodesign: true,
+        runner: async file => {
+          if (file === '/usr/bin/lipo') return { stdout: `${expectedArch}\n`, stderr: '' }
+          if (file === '/usr/bin/otool') return { stdout: '\t@rpath/libswift_Concurrency.dylib (compatibility version 1.0.0)\n', stderr: '' }
+          return { stdout: '', stderr: '' }
+        },
+      }),
+      /libswift_Concurrency\.dylib/,
+    )
+
+    await assert.rejects(
+      verifyVirtualDesktopPack(context, {
+        hostPlatform: process.platform,
+        checkCodesign: true,
+        runner: async file => {
+          if (file === '/usr/bin/lipo') return { stdout: `${expectedArch}\n`, stderr: '' }
+          if (file === '/usr/bin/otool') return { stdout: '\t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit (compatibility version 1.0.0)\n', stderr: '' }
+          return { stdout: '', stderr: '' }
+        },
+      }),
+      /weak-link ScreenCaptureKit/,
     )
   }
 })

@@ -27,14 +27,17 @@ SOURCE_FILE="$SCRIPT_DIR/../native/macos-virtual-desktop/VirtualDesktopHelper.sw
 OUTPUT_BIN="$OUTPUT_DIR/csep-virtual-desktop-mac"
 
 /usr/bin/xcrun swiftc -O \
-  -target "${TARGET_ARCH}-apple-macosx12.3" \
+  -target "${TARGET_ARCH}-apple-macosx11.0" \
   -swift-version 5 \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
+  -framework CoreImage \
+  -framework CoreMedia \
+  -framework CoreVideo \
   -framework ImageIO \
-  -framework ScreenCaptureKit \
   -framework UniformTypeIdentifiers \
+  -Xlinker -weak_framework -Xlinker ScreenCaptureKit \
   "$SOURCE_FILE" \
   -o "$OUTPUT_BIN"
 
