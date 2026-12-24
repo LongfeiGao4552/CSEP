@@ -39,8 +39,8 @@ const SETTINGS_PAGES: readonly SettingsPage[] = [
   { id: 'wechat-share', title: '微信分享', group: '个人', sections: [
     { id: 'wechat-share', title: '微信聊天记录分享', keywords: '微信 聊天记录 分享 Windows 入口 安装 证书 wechat' },
   ] },
-  { id: 'virtual-desktop', title: '虚拟桌面操控', group: '个人', sections: [
-    { id: 'virtual-desktop', title: '本地虚拟桌面电脑操控', keywords: '虚拟桌面 电脑操控 电脑应用操控 子会话 VNC 屏幕共享 虚拟显示器 接管操作 黑名单 computer use virtual desktop' },
+  { id: 'virtual-desktop', title: '电脑操控', group: '个人', sections: [
+    { id: 'virtual-desktop', title: '本地虚拟桌面', keywords: '虚拟桌面 电脑操控 电脑应用操控 虚拟桌面操控 子会话 VNC 屏幕共享 虚拟显示器 接管操作 禁止应用 黑名单 computer use virtual desktop' },
   ] },
 ]
 

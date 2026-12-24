@@ -8,7 +8,7 @@ import {
 } from '../../../src/shared/virtual-desktop'
 import type { VirtualDesktopAgent } from '../../domain/virtual-desktop'
 import type { PiMessage } from './pi-coding-agent-adapter'
-import { compactVirtualDesktopHistory, virtualDesktopToolDefinitions } from './pi-virtual-desktop-tools'
+import { VIRTUAL_DESKTOP_DISABLED_GUIDELINES, compactVirtualDesktopHistory, virtualDesktopToolDefinitions } from './pi-virtual-desktop-tools'
 
 describe('pi-virtual-desktop-tools', () => {
   it('executes screenshot, action, and handoff tools with image + text outputs', async () => {
@@ -74,5 +74,11 @@ describe('pi-virtual-desktop-tools', () => {
     assert.equal(compacted[2].role === 'toolResult' && compacted[2].content.some(p => p.type === 'image'), false)
     assert.equal(compacted[3].role === 'toolResult' && compacted[3].content.some(p => p.type === 'image'), true)
     assert.equal(compacted[4].role === 'toolResult' && compacted[4].content.some(p => p.type === 'image'), true)
+  })
+
+  it('guides the user to enable Computer Control in Settings when virtual desktop is disabled', () => {
+    const prompt = VIRTUAL_DESKTOP_DISABLED_GUIDELINES.join('\n')
+    assert.match(prompt, /设置 → 电脑操控/u)
+    assert.match(prompt, /电脑应用操控/u)
   })
 })

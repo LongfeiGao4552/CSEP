@@ -1,4 +1,4 @@
-import { CheckCircle2, Circle, KeyRound, Monitor, Play, RefreshCw, ShieldAlert, Sparkles, Square, Wrench } from 'lucide-react'
+import { CheckCircle2, KeyRound, Play, Plus, RefreshCw, Square, Wrench, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { VirtualDesktopMacMode, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
@@ -9,15 +9,24 @@ const RESOLUTION_PRESETS = [
   { label: '1920 × 1080', width: 1920, height: 1080 },
 ] as const
 
+const QUICK_BLOCK_SUGGESTIONS = [
+  '1Password',
+  '钥匙串访问',
+  '微信',
+  '钉钉',
+  '企业微信',
+  '支付宝',
+] as const
+
 function statusText(state: VirtualDesktopState): string {
   switch (state.status) {
-    case 'disabled': return '待开启'
-    case 'idle': return '已启用 · 待命'
+    case 'disabled': return '未开启'
+    case 'idle': return '已开启 · 待命'
     case 'starting': return '正在连接本地虚拟桌面…'
     case 'auth_required': return '等待验证本机账户'
-    case 'ready': return '本地虚拟桌面已连接'
-    case 'running': return 'AI 正在操控中'
-    case 'takeover': return '人工接管中'
+    case 'ready': return '已连接（只读预览）'
+    case 'running': return 'AI 操控中'
+    case 'takeover': return '已人工接管'
     case 'handoff': return '等待人工处理'
     case 'error': return '连接异常'
   }
@@ -31,14 +40,15 @@ export function VirtualDesktopSettings() {
   const [credentialInput, setCredentialInput] = useState('')
   const [vncUsername, setVncUsername] = useState('')
   const [vncPort, setVncPort] = useState('5900')
-  const [blockedText, setBlockedText] = useState('')
+  const [addingApp, setAddingApp] = useState(false)
+  const [newAppInput, setNewAppInput] = useState('')
+  const addAppInputRef = useRef<HTMLInputElement | null>(null)
   const pendingSettingsReturnRef = useRef(false)
 
   const syncFields = useCallback((next: VirtualDesktopState) => {
     setState(next)
     setVncUsername(next.config.vncUsername)
     setVncPort(String(next.config.vncPort))
-    setBlockedText(next.config.blockedApps.join(', '))
   }, [])
 
   const runCommand = useCallback(async (
@@ -56,7 +66,7 @@ export function VirtualDesktopSettings() {
         syncFields(res.data.state)
         return res.data.state
       }
-      if (!quiet) setError(res.error?.message || '虚拟桌面设置操作失败，请重试。')
+      if (!quiet) setError(res.error?.message || '电脑操控设置操作失败，请重试。')
       return null
     } catch {
       if (!quiet) setError('无法连接本地虚拟桌面服务，请重试。')
@@ -88,8 +98,14 @@ export function VirtualDesktopSettings() {
     return () => { window.removeEventListener('focus', onFocus) }
   }, [runCommand])
 
+  useEffect(() => {
+    if (addingApp) {
+      requestAnimationFrame(() => addAppInputRef.current?.focus())
+    }
+  }, [addingApp])
+
   if (!api?.virtualDesktopCommand) {
-    return <p className="ent-hint">当前环境不支持本地虚拟桌面操控。</p>
+    return <p className="ent-hint">当前环境不支持电脑操控（本地虚拟桌面）。</p>
   }
 
   const supported = state?.supported ?? false
@@ -98,18 +114,43 @@ export function VirtualDesktopSettings() {
   const macMode = state?.config.macosMode ?? 'macos-virtual-display'
   const connected = state ? ['ready', 'running', 'takeover', 'handoff'].includes(state.status) : false
   const envReady = state?.diagnostics?.ready === true
+  const blockedApps = state?.config.blockedApps ?? []
 
   const openMacSettings = (target: 'screen-recording' | 'accessibility' | 'screen-sharing') => {
     pendingSettingsReturnRef.current = true
     void runCommand({ action: 'openSystemSettings', target }, true)
   }
 
-  const saveBlockedApps = async () => {
-    const list = blockedText
-      .split(/[,，\n]+/u)
-      .map(item => item.trim())
-      .filter(Boolean)
-    await runCommand({ action: 'configure', config: { blockedApps: list } })
+  const handleToggleEnabled = async (nextEnabled: boolean) => {
+    const updated = await runCommand({ action: 'configure', config: { enabled: nextEnabled } })
+    if (updated && nextEnabled && !updated.diagnostics) {
+      await runCommand({ action: 'probe' }, true)
+    }
+  }
+
+  const addBlockedApp = async (rawName: string) => {
+    const trimmed = rawName.trim()
+    if (!trimmed) return
+    const exists = blockedApps.some(item => item.toLowerCase() === trimmed.toLowerCase())
+    if (exists) {
+      setNewAppInput('')
+      return
+    }
+    const updated = await runCommand({
+      action: 'configure',
+      config: { blockedApps: [...blockedApps, trimmed] },
+    })
+    if (updated) {
+      setNewAppInput('')
+      setAddingApp(false)
+    }
+  }
+
+  const removeBlockedApp = async (target: string) => {
+    await runCommand({
+      action: 'configure',
+      config: { blockedApps: blockedApps.filter(item => item !== target) },
+    })
   }
 
   const saveCredential = async () => {
@@ -135,221 +176,208 @@ export function VirtualDesktopSettings() {
     }
   }
 
+  const remainingSuggestions = QUICK_BLOCK_SUGGESTIONS.filter(
+    name => !blockedApps.some(existing => existing.toLowerCase() === name.toLowerCase()),
+  )
+
   return (
     <div className="ent-vd-settings">
-      <div className="ent-vd-banner">
-        <Monitor size={18} aria-hidden />
-        <div>
-          <strong>纯本地隔离虚拟桌面 · 开箱即用，无需远程服务器</strong>
-          <div>
-            Windows 自动使用本机子会话（Child Session），macOS 默认自动创建本机虚拟副屏（免配置 VNC 与密码）；AI 操作不抢占日常工作流，遇扫码或登录可随时一键「接管操作」。
-          </div>
-        </div>
+      <div className="ent-vd-wb-heading">
+        <span>电脑操控</span>
+        <span className="ent-vd-beta-badge">Beta</span>
       </div>
 
       {error && <p className="ent-profile-error" role="alert">{error}</p>}
       {state?.errorMessage && !error && <p className="ent-profile-error" role="status">{state.errorMessage}</p>}
 
-      <section className="ent-vd-card" aria-label="快速上手与环境准备">
-        <div className="ent-vd-row">
-          <div className="ent-vd-row-text">
-            <strong>3 步快速开启本地虚拟桌面</strong>
-            <small>完成以下准备后，在任意对话右上角点显示器图标，或直接发消息让 AI 操作浏览器和桌面软件。</small>
+      <section className="ent-vd-wb-card" aria-label="电脑应用操控与限制名单">
+        <div className="ent-vd-wb-row">
+          <div className="ent-vd-wb-copy">
+            <strong>电脑应用操控</strong>
+            <p>
+              开启后，元机AI 可在本机隔离虚拟桌面中使用电脑操控能力，你可以随时接管或停止。使用过程中可能会截屏或读取窗口内容，相关权限可在系统设置中随时收回。
+            </p>
+            <div className="ent-vd-wb-meta">
+              {!state?.diagnostics ? (
+                <span>正在检测本机运行环境…</span>
+              ) : envReady ? (
+                <span className="ok">
+                  <CheckCircle2 size={13} aria-hidden />
+                  {isMac
+                    ? macMode === 'macos-virtual-display'
+                      ? '已就绪 · macOS 虚拟副屏（纯本地运行，免配 VNC）'
+                      : '已就绪 · macOS 本机屏幕共享 (VNC)'
+                    : '已就绪 · Windows 本地子会话（纯本地运行，无需服务器）'}
+                </span>
+              ) : (
+                <span className="warn">{state.diagnostics.summary}</span>
+              )}
+
+              {isWin && state?.diagnostics?.childSessionsEnabled === false && (
+                <button
+                  type="button"
+                  className="ent-vd-inline-action"
+                  disabled={busy}
+                  onClick={() => void runCommand({ action: 'enableWindowsChildSessions' })}
+                >
+                  <Wrench size={12} aria-hidden />
+                  一键启用子会话
+                </button>
+              )}
+
+              {isMac && macMode === 'macos-virtual-display' && state?.diagnostics && !envReady && (
+                <>
+                  {!state.diagnostics.screenRecordingGranted && (
+                    <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacSettings('screen-recording')}>
+                      授权屏幕录制
+                    </button>
+                  )}
+                  {!state.diagnostics.accessibilityGranted && (
+                    <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacSettings('accessibility')}>
+                      授权辅助功能
+                    </button>
+                  )}
+                  <button type="button" className="ent-vd-inline-action ghost" disabled={busy} onClick={() => void runCommand({ action: 'probe' })}>
+                    重新检测
+                  </button>
+                </>
+              )}
+
+              {isMac && macMode === 'macos-vnc' && state?.diagnostics && !envReady && (
+                <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacSettings('screen-sharing')}>
+                  打开屏幕共享设置
+                </button>
+              )}
+            </div>
           </div>
-          <div className="ent-vd-actions">
-            {state && (
-              <span className={`ent-vd-pill${connected ? ' ok' : state.status === 'error' ? ' err' : ''}`}>
-                {statusText(state)}
-              </span>
-            )}
-            <button
-              type="button"
-              className="ent-btn sm"
+
+          <label className="ent-vd-toggle" aria-label="开启或关闭电脑应用操控">
+            <input
+              type="checkbox"
+              role="switch"
+              checked={Boolean(state?.enabled)}
               disabled={busy || !supported}
-              onClick={() => void runCommand({ action: 'probe' })}
-            >
-              <RefreshCw size={13} className={busy ? 'ent-spin' : undefined} aria-hidden />
-              检测环境
-            </button>
-          </div>
+              onChange={event => void handleToggleEnabled(event.target.checked)}
+            />
+            <span className="ent-vd-toggle-track" aria-hidden />
+          </label>
         </div>
 
-        <ol className="ent-vd-checklist" aria-label="配置引导步骤">
-          <li className={`ent-vd-check-item${state?.enabled ? ' done' : ''}`}>
-            <span className="ent-vd-check-icon" aria-hidden>
-              {state?.enabled ? <CheckCircle2 size={16} /> : <Circle size={16} />}
-            </span>
-            <div className="ent-vd-check-body">
-              <strong>1. 启用本地虚拟桌面操控</strong>
-              <small>开启后，支持视觉理解的硅基员工可在隔离桌面中执行操作，并在扫码、登录和敏感提交前自动暂停请您接管。</small>
-            </div>
+        <div className="ent-vd-wb-section">
+          <div className="ent-vd-wb-row center">
+            <strong>禁止元机AI 操作的应用</strong>
             <button
               type="button"
-              className={`ent-btn sm${state?.enabled ? '' : ' primary'}`}
+              className="ent-vd-wb-add-btn"
               disabled={busy || !supported}
-              onClick={() => void runCommand({ action: 'configure', config: { enabled: !state?.enabled } })}
+              onClick={() => setAddingApp(v => !v)}
             >
-              {state?.enabled ? '关闭操控' : '开启操控'}
+              添加应用
             </button>
-          </li>
+          </div>
 
-          <li className={`ent-vd-check-item${envReady ? ' done' : ''}`}>
-            <span className="ent-vd-check-icon" aria-hidden>
-              {envReady ? <CheckCircle2 size={16} /> : <Circle size={16} />}
-            </span>
-            <div className="ent-vd-check-body">
-              <strong>
-                {isMac
-                  ? macMode === 'macos-virtual-display'
-                    ? '2. 授予 macOS 屏幕录制与辅助功能权限'
-                    : '2. 开启 macOS 本机屏幕共享'
-                  : '2. 启用 Windows 本地子会话'}
-              </strong>
-              <small>
-                {state?.diagnostics
-                  ? state.diagnostics.summary
-                  : '正在检测本机运行环境…'}
-              </small>
-              {isMac && macMode === 'macos-virtual-display' && (
-                <div className="ent-vd-perm-row">
-                  <span className={`ent-vd-pill${state?.diagnostics?.screenRecordingGranted ? ' ok' : ' warn'}`}>
-                    {state?.diagnostics?.screenRecordingGranted ? <CheckCircle2 size={12} aria-hidden /> : <ShieldAlert size={12} aria-hidden />}
-                    屏幕录制：{state?.diagnostics?.screenRecordingGranted ? '已授权' : '待授权'}
-                  </span>
-                  {!state?.diagnostics?.screenRecordingGranted && (
-                    <button type="button" className="ent-btn sm" disabled={busy} onClick={() => openMacSettings('screen-recording')}>
-                      前往授权
+          {addingApp && (
+            <div className="ent-vd-wb-add-panel">
+              <div className="ent-vd-wb-add-form">
+                <input
+                  ref={addAppInputRef}
+                  type="text"
+                  aria-label="要禁止的应用名称"
+                  placeholder="输入应用名或进程名，如 微信、1Password、Keychain Access"
+                  value={newAppInput}
+                  disabled={busy}
+                  onChange={event => setNewAppInput(event.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      void addBlockedApp(newAppInput)
+                    } else if (event.key === 'Escape') {
+                      setAddingApp(false)
+                      setNewAppInput('')
+                    }
+                  }}
+                />
+                <button type="button" className="ent-btn sm primary" disabled={busy || !newAppInput.trim()} onClick={() => void addBlockedApp(newAppInput)}>
+                  添加
+                </button>
+                <button type="button" className="ent-btn sm ghost" onClick={() => { setAddingApp(false); setNewAppInput('') }}>
+                  取消
+                </button>
+              </div>
+              {remainingSuggestions.length > 0 && (
+                <div className="ent-vd-wb-suggestions">
+                  <span>常用推荐：</span>
+                  {remainingSuggestions.map(name => (
+                    <button
+                      key={name}
+                      type="button"
+                      className="ent-vd-wb-suggest-chip"
+                      disabled={busy}
+                      onClick={() => void addBlockedApp(name)}
+                    >
+                      <Plus size={11} aria-hidden />
+                      {name}
                     </button>
-                  )}
-                  <span className={`ent-vd-pill${state?.diagnostics?.accessibilityGranted ? ' ok' : ' warn'}`}>
-                    {state?.diagnostics?.accessibilityGranted ? <CheckCircle2 size={12} aria-hidden /> : <ShieldAlert size={12} aria-hidden />}
-                    辅助功能：{state?.diagnostics?.accessibilityGranted ? '已授权' : '待授权'}
-                  </span>
-                  {!state?.diagnostics?.accessibilityGranted && (
-                    <button type="button" className="ent-btn sm" disabled={busy} onClick={() => openMacSettings('accessibility')}>
-                      前往授权
-                    </button>
-                  )}
+                  ))}
                 </div>
               )}
             </div>
-            {isWin && state?.diagnostics?.childSessionsEnabled === false && (
-              <button
-                type="button"
-                className="ent-btn sm primary"
-                disabled={busy}
-                onClick={() => void runCommand({ action: 'enableWindowsChildSessions' })}
-              >
-                <Wrench size={13} aria-hidden />
-                一键启用
-              </button>
-            )}
-          </li>
+          )}
 
-          <li className={`ent-vd-check-item${connected ? ' done' : ''}`}>
-            <span className="ent-vd-check-icon" aria-hidden>
-              {connected ? <CheckCircle2 size={16} /> : <Sparkles size={16} />}
-            </span>
-            <div className="ent-vd-check-body">
-              <strong>3. 测试连接并在对话中使用</strong>
-              <small>
-                {isWin
-                  ? '首次启动若遇微软账户或 PIN 验证，系统会在对话区直接引导填写一次密码并加密保存；之后可直接对话让 AI 操作，或随时点「接管操作」。'
-                  : '权限就绪后点击测试连接即可体验虚拟副屏；对话中直接告诉 AI 需要操作的网页或桌面应用即可自动启动。'}
-              </small>
+          {blockedApps.length === 0 ? (
+            <p className="ent-vd-wb-empty">尚未添加应用</p>
+          ) : (
+            <div className="ent-vd-app-chips" role="list" aria-label="已禁止的应用列表">
+              {blockedApps.map(app => (
+                <span key={app} className="ent-vd-app-chip" role="listitem">
+                  <span>{app}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除禁止应用 ${app}`}
+                    disabled={busy}
+                    onClick={() => void removeBlockedApp(app)}
+                  >
+                    <X size={12} aria-hidden />
+                  </button>
+                </span>
+              ))}
             </div>
-            {connected ? (
-              <button type="button" className="ent-btn danger sm" disabled={busy} onClick={() => void runCommand({ action: 'stop' })}>
-                <Square size={13} aria-hidden />
-                断开虚拟桌面
-              </button>
-            ) : (
-              <button type="button" className="ent-btn sm primary" disabled={busy || !state?.enabled} onClick={() => void runCommand({ action: 'start' })}>
-                <Play size={13} aria-hidden />
-                测试连接
-              </button>
-            )}
-          </li>
-        </ol>
-
-        <div className="ent-vd-tips-card">
-          <strong>日常使用提示</strong>
-          <ul>
-            <li><strong>直接对话触发</strong>：例如发送“在虚拟桌面打开浏览器，帮我查询……”，AI 会自动打开右侧虚拟桌面并执行。</li>
-            <li><strong>随时接管操作</strong>：需要输入验证码、扫码登录或人工核对时，点击虚拟桌面顶部「接管操作」，完成后点「交还 AI」。</li>
-            <li><strong>多开与隔离说明</strong>：虚拟桌面中直接点击 Chrome / Edge / 夸克会自动以独立配置打开，互不干扰；微信/钉钉如需主桌面保持登录，建议优先在虚拟桌面浏览器中使用网页版。</li>
-          </ul>
+          )}
         </div>
       </section>
 
-      {isMac && (
-        <section className="ent-vd-card" aria-label="macOS 虚拟桌面模式">
+      <details className="ent-vd-advanced">
+        <summary>更多设置（环境检测、分辨率与进阶选项）</summary>
+        <div className="ent-vd-advanced-body">
           <div className="ent-vd-row">
             <div className="ent-vd-row-text">
-              <strong>macOS 隔离方式</strong>
-              <small>默认推荐「虚拟副屏（开箱即用）」：免配置 VNC 与密码，自动创建 1280×800 虚拟显示器；如需独立副账户彻底隔离光标，可切到 VNC 模式。</small>
+              <strong>当前状态与连接测试</strong>
+              <small>开启后可在任意对话直接让 AI 操控，或点击右上角虚拟桌面图标查看画面与接管操作。</small>
             </div>
-            <select
-              aria-label="macOS 虚拟桌面模式"
-              value={macMode}
-              disabled={busy}
-              onChange={event => void saveMacConnection(event.target.value as VirtualDesktopMacMode)}
-            >
-              <option value="macos-virtual-display">虚拟副屏（推荐 · 开箱即用）</option>
-              <option value="macos-vnc">本机屏幕共享 VNC（进阶 · 副账户零抢鼠）</option>
-            </select>
+            <div className="ent-vd-actions">
+              {state && (
+                <span className={`ent-vd-pill${connected ? ' ok' : state.status === 'error' ? ' err' : ''}`}>
+                  {statusText(state)}
+                </span>
+              )}
+              <button type="button" className="ent-btn sm" disabled={busy || !supported} onClick={() => void runCommand({ action: 'probe' })}>
+                <RefreshCw size={13} className={busy ? 'ent-spin' : undefined} aria-hidden />
+                检测环境
+              </button>
+              {connected ? (
+                <button type="button" className="ent-btn danger sm" disabled={busy} onClick={() => void runCommand({ action: 'stop' })}>
+                  <Square size={12} aria-hidden />
+                  停止
+                </button>
+              ) : (
+                <button type="button" className="ent-btn sm" disabled={busy || !state?.enabled} onClick={() => void runCommand({ action: 'start' })}>
+                  <Play size={13} aria-hidden />
+                  测试连接
+                </button>
+              )}
+            </div>
           </div>
 
-          {macMode === 'macos-vnc' && (
-            <>
-              <div className="ent-vd-field-grid">
-                <label className="ent-vd-field">
-                  <span>本机 VNC 端口（127.0.0.1）</span>
-                  <input type="number" min={1024} max={65535} value={vncPort} onChange={event => setVncPort(event.target.value)} />
-                </label>
-                <label className="ent-vd-field">
-                  <span>副账户用户名（开启 SSH 隧道时填写）</span>
-                  <input type="text" placeholder="例如 ai-sandbox" value={vncUsername} onChange={event => setVncUsername(event.target.value)} />
-                </label>
-              </div>
-              <div className="ent-vd-actions">
-                <label className="ent-vd-actions">
-                  <input
-                    type="checkbox"
-                    checked={state?.config.useSshTunnel ?? false}
-                    onChange={event => void saveMacConnection(undefined, event.target.checked)}
-                  />
-                  <span>通过本机 SSH 环回转发端口</span>
-                </label>
-                <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void saveMacConnection()}>保存连接参数</button>
-                <button type="button" className="ent-btn sm" disabled={busy} onClick={() => openMacSettings('screen-sharing')}>打开屏幕共享设置</button>
-              </div>
-              <div className="ent-vd-actions">
-                <input
-                  type="password"
-                  aria-label="VNC 屏幕共享密码"
-                  placeholder={state?.hasSavedCredential ? 'VNC 密码已加密保存在本机钥匙串' : '输入 macOS 屏幕共享 VNC 密码'}
-                  value={credentialInput}
-                  onChange={event => setCredentialInput(event.target.value)}
-                />
-                <button type="button" className="ent-btn sm" disabled={busy || !credentialInput.trim()} onClick={() => void saveCredential()}>
-                  <KeyRound size={13} aria-hidden />
-                  保存 VNC 密码
-                </button>
-                {state?.hasSavedCredential && (
-                  <button type="button" className="ent-btn danger ghost sm" disabled={busy} onClick={() => void runCommand({ action: 'configure', config: {}, clearCredential: true })}>
-                    清除密码
-                  </button>
-                )}
-              </div>
-            </>
-          )}
-        </section>
-      )}
-
-      <details className="ent-vd-advanced">
-        <summary>进阶设置（分辨率{isWin ? '、本机登录凭据' : ''}与禁止启动名单）</summary>
-        <div className="ent-vd-advanced-body">
           <div className="ent-vd-row">
             <div className="ent-vd-row-text">
               <strong>虚拟桌面分辨率</strong>
@@ -370,9 +398,73 @@ export function VirtualDesktopSettings() {
             </select>
           </div>
 
+          {isMac && (
+            <div className="ent-vd-field">
+              <div className="ent-vd-row">
+                <div className="ent-vd-row-text">
+                  <strong>macOS 隔离方式</strong>
+                  <small>默认「虚拟副屏」开箱即用；如需独立副账户彻底隔离光标，可切换至本机屏幕共享 VNC。</small>
+                </div>
+                <select
+                  aria-label="macOS 虚拟桌面模式"
+                  value={macMode}
+                  disabled={busy}
+                  onChange={event => void saveMacConnection(event.target.value as VirtualDesktopMacMode)}
+                >
+                  <option value="macos-virtual-display">虚拟副屏（推荐 · 开箱即用）</option>
+                  <option value="macos-vnc">本机屏幕共享 VNC（进阶）</option>
+                </select>
+              </div>
+              {macMode === 'macos-vnc' && (
+                <>
+                  <div className="ent-vd-field-grid">
+                    <label className="ent-vd-field">
+                      <span>本机 VNC 端口（127.0.0.1）</span>
+                      <input type="number" min={1024} max={65535} value={vncPort} onChange={event => setVncPort(event.target.value)} />
+                    </label>
+                    <label className="ent-vd-field">
+                      <span>副账户用户名（开启 SSH 隧道时填写）</span>
+                      <input type="text" placeholder="例如 ai-sandbox" value={vncUsername} onChange={event => setVncUsername(event.target.value)} />
+                    </label>
+                  </div>
+                  <div className="ent-vd-actions">
+                    <label className="ent-vd-actions">
+                      <input
+                        type="checkbox"
+                        checked={state?.config.useSshTunnel ?? false}
+                        onChange={event => void saveMacConnection(undefined, event.target.checked)}
+                      />
+                      <span>通过本机 SSH 环回转发端口</span>
+                    </label>
+                    <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void saveMacConnection()}>保存参数</button>
+                    <button type="button" className="ent-btn sm" disabled={busy} onClick={() => openMacSettings('screen-sharing')}>屏幕共享设置</button>
+                  </div>
+                  <div className="ent-vd-actions">
+                    <input
+                      type="password"
+                      aria-label="VNC 屏幕共享密码"
+                      placeholder={state?.hasSavedCredential ? 'VNC 密码已加密保存在本机钥匙串' : '输入 macOS 屏幕共享 VNC 密码'}
+                      value={credentialInput}
+                      onChange={event => setCredentialInput(event.target.value)}
+                    />
+                    <button type="button" className="ent-btn sm" disabled={busy || !credentialInput.trim()} onClick={() => void saveCredential()}>
+                      <KeyRound size={13} aria-hidden />
+                      保存密码
+                    </button>
+                    {state?.hasSavedCredential && (
+                      <button type="button" className="ent-btn danger ghost sm" disabled={busy} onClick={() => void runCommand({ action: 'configure', config: {}, clearCredential: true })}>
+                        清除密码
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {isWin && (
             <div className="ent-vd-field">
-              <span>Windows 本地登录凭据（通常无需提前填写，首次连接时可在对话中内联输入；仅通过系统 DPAPI 加密保存于本机）</span>
+              <span>Windows 本地登录凭据（通常无需提前填写，首次启动如遇验证将在对话区提示填写，仅通过系统 DPAPI 加密保存于本机）</span>
               <div className="ent-vd-actions">
                 <input
                   type="password"
@@ -393,16 +485,6 @@ export function VirtualDesktopSettings() {
               </div>
             </div>
           )}
-
-          <label className="ent-vd-field">
-            <span>禁止虚拟桌面启动的应用（逗号或换行分隔）</span>
-            <textarea value={blockedText} onChange={event => setBlockedText(event.target.value)} />
-          </label>
-          <div className="ent-vd-actions">
-            <button type="button" className="ent-btn sm" disabled={busy || !supported} onClick={() => void saveBlockedApps()}>
-              保存禁止名单
-            </button>
-          </div>
         </div>
       </details>
     </div>

@@ -700,7 +700,10 @@ export class ConversationExecutor {
               toolName: NATIVE_FIXTURE_EXTERNAL_WRITE, input: write, registeredTool: true }, signal) : Promise.resolve(false)
           },
         }) : undefined
-      virtualDesktop = scope && interactiveConversation && !wechat && !queued.scriptSummary && employee.vision !== false && this.options.virtualDesktop
+      const virtualDesktopAvailable = Boolean(
+        scope && interactiveConversation && !wechat && !queued.scriptSummary && employee.vision !== false && this.options.virtualDesktop,
+      )
+      virtualDesktop = virtualDesktopAvailable && this.options.virtualDesktop
         ? await this.options.virtualDesktop.acquireAgent(taskId, mediaSignal) : undefined
       worker = this.options.createWorker({
         context: {
@@ -736,6 +739,7 @@ export class ConversationExecutor {
           browserWorkspace: scope && interactiveConversation && !wechat
             ? this.options.browserWorkspace?.agent(scope, taskId) : undefined,
           virtualDesktop,
+          virtualDesktopAvailable,
           browserProfileScopeDir: scope && interactiveConversation
             ? this.options.taskRunStore?.getBrowserProfileScopeDir(scope) : undefined,
           pythonExportStateDir: runPaths ? join(runPaths.taskDir, 'python-exports') : undefined,
