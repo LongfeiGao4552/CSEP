@@ -364,6 +364,16 @@
   border-color: #00a06a;
 }
 
+.ent-vd-takeover-btn.danger {
+  color: var(--ent-danger, #b42318);
+  border-color: color-mix(in srgb, var(--ent-danger, #b42318) 28%, var(--ent-line-strong));
+}
+
+.ent-vd-takeover-btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ent-danger, #b42318) 8%, var(--ent-panel));
+  border-color: color-mix(in srgb, var(--ent-danger, #b42318) 48%, var(--ent-line-strong));
+}
+
 .ent-vd-takeover-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;

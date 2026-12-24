@@ -675,28 +675,16 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
         <span className="ent-vd-pane-gap" />
         <div className="ent-vd-chrome-actions">
           {connected && (
-            <>
-              <button
-                type="button"
-                className="ent-vd-icon-btn"
-                aria-label="刷新画面"
-                title="刷新画面"
-                disabled={busy}
-                onClick={() => void command({ action: 'captureFrame' })}
-              >
-                <RefreshCw size={14} aria-hidden />
-              </button>
-              <button
-                type="button"
-                className="ent-vd-icon-btn danger"
-                aria-label="停止虚拟桌面"
-                title="停止虚拟桌面"
-                disabled={busy}
-                onClick={() => void command({ action: 'stop' })}
-              >
-                <Square size={13} aria-hidden />
-              </button>
-            </>
+            <button
+              type="button"
+              className="ent-vd-icon-btn"
+              aria-label="刷新画面"
+              title="刷新画面"
+              disabled={busy}
+              onClick={() => void command({ action: 'captureFrame' })}
+            >
+              <RefreshCw size={14} aria-hidden />
+            </button>
           )}
           <button
             type="button"
@@ -795,6 +783,19 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
               onClick={() => void command({ action: 'takeover' })}
             >
               接管操作
+            </button>
+          )}
+          {connected && (
+            <button
+              type="button"
+              className="ent-vd-takeover-btn danger"
+              aria-label="暂停操作"
+              title="停止当前虚拟桌面操作"
+              disabled={busy}
+              onClick={() => void command({ action: 'stop' })}
+            >
+              <Square size={12} aria-hidden />
+              暂停操作
             </button>
           )}
         </div>
