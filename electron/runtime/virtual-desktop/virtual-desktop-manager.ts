@@ -74,6 +74,8 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   private pauseBarrier: PauseBarrier | null = null
   private authBarrier: PauseBarrier | null = null
   private activeTurnAbort: AbortController | null = null
+  private detachParentAbort: (() => void) | null = null
+  private sessionGeneration = 0
   private opChain: Promise<unknown> = Promise.resolve()
   private previewCaptureInFlight = false
   private streamServer: LocalVirtualDesktopStreamServer | null = null
@@ -341,6 +343,8 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     signal.addEventListener('abort', onParentAbort, { once: true })
 
     // Preempt any stale task slot cleanly.
+    this.detachParentAbort?.()
+    this.detachParentAbort = () => signal.removeEventListener('abort', onParentAbort)
     if (this.activeTurnAbort && !this.activeTurnAbort.signal.aborted) {
       this.activeTurnAbort.abort(new VirtualDesktopStopped('新的虚拟桌面任务已接管会话。'))
     }
@@ -377,6 +381,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         opSignal.throwIfAborted()
         await waitIfPaused(opSignal)
         await this.ensureConnected(taskId, opSignal)
+        opSignal.throwIfAborted()
         this.status = 'running'
         this.currentActivity = '截取虚拟桌面画面'
         this.notify()
@@ -389,6 +394,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         await waitIfPaused(opSignal)
         this.assertActionAllowed(action)
         await this.ensureConnected(taskId, opSignal)
+        opSignal.throwIfAborted()
         this.status = 'running'
         this.currentActivity = describeVirtualDesktopAction(action)
         this.trackCursor(action)
@@ -407,6 +413,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         const opSignal = combinedSignal(callSignal)
         opSignal.throwIfAborted()
         await this.ensureConnected(taskId, opSignal)
+        opSignal.throwIfAborted()
         const safeReason = redactText(reason.trim() || '请人工完成登录、验证或敏感确认。', 360)
         if (!this.pauseBarrier) this.pauseBarrier = createBarrier()
         const barrier = this.pauseBarrier
@@ -445,23 +452,22 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     }
   }
 
-  releaseTask(taskId: string): void {
+  async releaseTask(taskId: string): Promise<void> {
     if (this.activeTaskId !== taskId) return
+    const shouldStopSession =
+      this.connected ||
+      this.starting !== null ||
+      (this.status !== 'idle' && this.status !== 'disabled')
+    if (shouldStopSession) {
+      await this.stopSession(new VirtualDesktopStopped('任务已结束，已自动关闭虚拟桌面。'))
+      return
+    }
+    this.detachParentAbort?.()
+    this.detachParentAbort = null
     this.activeTaskId = null
     this.activeTurnAbort = null
     this.handoffReason = null
-    if (this.status === 'running' || this.status === 'handoff' || this.status === 'auth_required') {
-      const barrier = this.pauseBarrier
-      this.pauseBarrier = null
-      barrier?.resolve(false)
-      const authBarrier = this.authBarrier
-      this.authBarrier = null
-      authBarrier?.resolve(false)
-      this.authPrompt = null
-      this.status = this.connected ? 'ready' : this.config.enabled ? 'idle' : 'disabled'
-      this.currentActivity = null
-      this.notify()
-    }
+    this.notify()
   }
 
   async stopAll(reason?: Error): Promise<void> {
@@ -506,6 +512,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     if (mode === 'unsupported') {
       throw new Error('当前操作系统暂不支持本地虚拟桌面操控。')
     }
+    const gen = this.sessionGeneration
     const startTask = (async () => {
       this.status = 'starting'
       this.errorMessage = null
@@ -524,11 +531,23 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           credential,
           blockedApps: this.config.blockedApps,
         }, signal)
+        if (this.sessionGeneration !== gen) {
+          try { await this.options.driver.stop() } catch { /* ignore */ }
+          throw new VirtualDesktopStopped()
+        }
         this.width = info.width
         this.height = info.height
         this.connected = true
         this.authPrompt = null
         await this.ensureStreamServer()
+        if (this.sessionGeneration !== gen) {
+          this.connected = false
+          const leakedServer = this.streamServer
+          this.streamServer = null
+          if (leakedServer) { try { await leakedServer.close() } catch { /* ignore */ } }
+          try { await this.options.driver.stop() } catch { /* ignore */ }
+          throw new VirtualDesktopStopped()
+        }
         this.status = this.activeTaskId ? 'running' : 'ready'
         this.currentActivity = null
         this.diagnostics = {
@@ -540,6 +559,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         log.info('virtual desktop connected', { mode, transport: info.transport, width: info.width, height: info.height })
       } catch (error) {
         this.connected = false
+        if (this.sessionGeneration !== gen) {
+          throw error
+        }
         if (error instanceof VirtualDesktopCredentialRequiredError) {
           const safeMsg = redactText(error.message, 360)
           const accountName = error.accountName || this.config.vncUsername || this.diagnostics?.accountName || ''
@@ -609,6 +631,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   }
 
   private async stopSession(reason?: Error): Promise<void> {
+    this.sessionGeneration++
+    this.detachParentAbort?.()
+    this.detachParentAbort = null
     const turnAbort = this.activeTurnAbort
     this.activeTurnAbort = null
     this.activeTaskId = null

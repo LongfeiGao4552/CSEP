@@ -112,6 +112,6 @@ export interface VirtualDesktopRuntimePort {
   getState(): Promise<VirtualDesktopState>
   command(input: VirtualDesktopCommand): Promise<VirtualDesktopCommandResponse>
   acquireAgent(taskId: string, signal: AbortSignal): Promise<VirtualDesktopAgent | undefined>
-  releaseTask(taskId: string): void
+  releaseTask(taskId: string): Promise<void>
   stopAll(reason?: Error): Promise<void>
 }

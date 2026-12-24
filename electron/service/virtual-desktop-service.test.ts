@@ -28,7 +28,7 @@ function fakeRuntime(): VirtualDesktopRuntimePort {
     async getState() { return state },
     async command() { return { state } },
     async acquireAgent() { return undefined },
-    releaseTask() {},
+    async releaseTask() {},
     async stopAll() {},
   }
 }

@@ -344,4 +344,86 @@ describe('VirtualDesktopManager', () => {
     await manager.command({ action: 'openSystemSettings', target: 'screen-recording' })
     assert.deepEqual(openedTargets, ['screen-recording'])
   })
+
+  it('automatically closes the virtual desktop session when the owning task finishes, without stopping unused sessions', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const { driver, getStats } = createFakeDriver()
+    const states: VirtualDesktopState[] = []
+    const manager = new VirtualDesktopManager({
+      driver,
+      settings,
+      settleAfterActionMs: 0,
+      onStateChanged: s => states.push(s),
+    })
+
+    // Turn 1: ordinary chat turn that acquires agent but never opens virtual desktop -> releaseTask does not call driver.stop()
+    const abort1 = new AbortController()
+    const agent1 = await manager.acquireAgent('task-text-only', abort1.signal)
+    assert.ok(agent1)
+    await manager.releaseTask('task-text-only')
+    assert.equal(getStats().started, 0)
+    assert.equal(getStats().stopped, 0)
+    assert.equal((await manager.getState()).status, 'idle')
+    assert.equal((await manager.getState()).activeTaskId, null)
+
+    // Turn 2: task uses virtual desktop -> releaseTask automatically stops session and clears activeTaskId/stream
+    const abort2 = new AbortController()
+    const agent2 = await manager.acquireAgent('task-vd-run', abort2.signal)
+    assert.ok(agent2)
+    await agent2.screenshot()
+    assert.equal(getStats().started, 1)
+    assert.equal((await manager.getState()).status, 'running')
+
+    // Releasing an unrelated task id must not close the active session
+    await manager.releaseTask('task-stale')
+    assert.equal(getStats().stopped, 0)
+    assert.equal((await manager.getState()).status, 'running')
+
+    // Finishing the owning task closes the virtual desktop cleanly
+    await manager.releaseTask('task-vd-run')
+    assert.equal(getStats().stopped, 1)
+    const after = await manager.getState()
+    assert.equal(after.status, 'idle')
+    assert.equal(after.activeTaskId, null)
+    assert.equal(after.stream, null)
+    assert.equal(states.at(-1)?.status, 'idle')
+  })
+
+  it('cancels an in-flight start cleanly when releaseTask runs before driver.start finishes', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    let resolveStart!: (val: { width: number; height: number; transport: string }) => void
+    let stops = 0
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() { return { ready: true, summary: 'ready' } },
+      start() {
+        return new Promise(resolve => { resolveStart = resolve })
+      },
+      async captureFrame() {
+        return { width: 1280, height: 800, mimeType: 'image/jpeg', data: '', capturedAt: Date.now() }
+      },
+      async performAction() { return },
+      async stop() { stops++ },
+    }
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-cancel-start', abort.signal)
+    assert.ok(agent)
+
+    const shotPromise = agent.screenshot().catch(() => null)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal((await manager.getState()).status, 'starting')
+
+    await manager.releaseTask('task-cancel-start')
+    assert.equal((await manager.getState()).status, 'idle')
+
+    // Even when the superseded driver.start resolves afterwards, it must be torn down and never flip state back to running
+    resolveStart({ width: 1280, height: 800, transport: 'in-session-pipe' })
+    await shotPromise
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const finalState = await manager.getState()
+    assert.equal(finalState.status, 'idle')
+    assert.equal(finalState.activeTaskId, null)
+    assert.ok(stops >= 2)
+  })
 })

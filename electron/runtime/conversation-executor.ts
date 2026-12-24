@@ -114,7 +114,7 @@ export interface ConversationExecutorOptions {
   browserWorkspace?: import('../domain/browser-workspace').BrowserWorkspaceRuntimePort
   virtualDesktop?: {
     acquireAgent: (taskId: string, signal: AbortSignal) => Promise<import('../domain/virtual-desktop').VirtualDesktopAgent | undefined>
-    releaseTask: (taskId: string) => void
+    releaseTask: (taskId: string) => Promise<void> | void
   }
   taskManager: TaskManager
   taskRunStore: TaskRunStorePort | null
@@ -1026,7 +1026,7 @@ export class ConversationExecutor {
       knowledgeCancellation.abort()
       await cleanupRun(taskId, runId, [
         ['browser-control', () => finishBrowserTurn?.(false)],
-        ['virtual-desktop', () => { if (virtualDesktop) this.options.virtualDesktop?.releaseTask(taskId) }],
+        ['virtual-desktop', () => (virtualDesktop ? withTimeout(Promise.resolve(this.options.virtualDesktop?.releaseTask(taskId)), 5_000, 'virtual-desktop-release') : undefined)],
         ['video', () => this.options.video?.finishRun?.(taskId, runId)],
         ['events', () => this.options.events.forgetRun(runId)],
         ['worker', () => worker?.dispose()],

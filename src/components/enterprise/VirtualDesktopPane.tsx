@@ -50,17 +50,26 @@ export function useVirtualDesktop(taskId?: string) {
 
   useEffect(() => {
     if (!available) return
+    const isTaskActiveStatus = (s: VirtualDesktopState['status']) =>
+      s === 'starting' || s === 'running' || s === 'handoff' || s === 'takeover'
     void command({ action: 'state' }, true).then(data => {
-      if (data?.state) setState(data.state)
+      const current = data?.state
+      if (!current) return
+      setState(current)
+      if (taskId && current.activeTaskId === taskId && isTaskActiveStatus(current.status)) {
+        setOpen(true)
+      }
     })
     const off = api?.onVirtualDesktopChanged?.(next => {
       setState(next)
-      if (
-        taskId &&
-        next.activeTaskId === taskId &&
-        (next.status === 'starting' || next.status === 'running' || next.status === 'handoff')
-      ) {
+      if (taskId && next.activeTaskId === taskId && isTaskActiveStatus(next.status)) {
         setOpen(true)
+      } else if (next.status === 'idle' || next.status === 'disabled') {
+        lastFrameHashRef.current = undefined
+        setFrame(null)
+        setStreamActive(false)
+        setOpen(false)
+        setExpanded(false)
       }
     })
     return () => { off?.() }

@@ -62,8 +62,8 @@ export class VirtualDesktopService {
     return this.runtime.acquireAgent(taskId, signal)
   }
 
-  releaseTask(taskId: string): void {
-    this.runtime.releaseTask(taskId)
+  async releaseTask(taskId: string): Promise<void> {
+    await this.runtime.releaseTask(taskId)
   }
 
   async stopAll(reason?: Error): Promise<void> {
