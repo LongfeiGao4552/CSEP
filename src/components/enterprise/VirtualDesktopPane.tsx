@@ -1,23 +1,7 @@
-import { CheckCircle2, Eye, EyeOff, Hand, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Square, Wrench, X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { CheckCircle2, Eye, EyeOff, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Square, Wrench, X } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { VirtualDesktopAction, VirtualDesktopFrame, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
-
-const FIRST_TIP_STORAGE_KEY = 'csep.virtualDesktop.firstTipDismissed'
-
-function readFirstTipDismissed(): boolean {
-  try {
-    return typeof window !== 'undefined' && window.localStorage?.getItem(FIRST_TIP_STORAGE_KEY) === '1'
-  } catch {
-    return false
-  }
-}
-
-function writeFirstTipDismissed(): void {
-  try {
-    if (typeof window !== 'undefined') window.localStorage?.setItem(FIRST_TIP_STORAGE_KEY, '1')
-  } catch { /* ignore */ }
-}
 
 export function useVirtualDesktop(taskId?: string) {
   const api = typeof window !== 'undefined' ? window.electronAPI : undefined
@@ -313,7 +297,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const [hasPaintedFrame, setHasPaintedFrame] = useState(false)
   const [streamDimensions, setStreamDimensions] = useState<{ width: number; height: number } | null>(null)
   const [showGuide, setShowGuide] = useState(false)
-  const [firstTipDismissed, setFirstTipDismissed] = useState<boolean>(readFirstTipDismissed)
   const [takeoverHintVisible, setTakeoverHintVisible] = useState(false)
   const takeoverHintTimerRef = useRef<number | null>(null)
   const pendingSettingsReturnRef = useRef(false)
@@ -352,11 +335,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
       await command({ action: 'probe' }, true)
     }
   }, [command])
-
-  const dismissFirstTip = useCallback(() => {
-    setFirstTipDismissed(true)
-    writeFirstTipDismissed()
-  }, [])
 
   const flashTakeoverHint = useCallback(() => {
     setTakeoverHintVisible(true)
@@ -662,73 +640,107 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const statusBadge = !state ? '未初始化'
     : state.status === 'disabled' ? '待开启'
       : state.status === 'idle' ? '待命'
-        : state.status === 'starting' ? '连接中…'
+        : state.status === 'starting' ? '正在连接…'
           : state.status === 'auth_required' ? '等待验证本机账户'
             : state.status === 'ready' ? '已连接'
-              : state.status === 'running' ? 'AI 操控中'
-                : state.status === 'takeover' ? '已人工接管'
+              : state.status === 'running' ? '元机AI 操作中'
+                : state.status === 'takeover' ? '人工接管中'
                   : state.status === 'handoff' ? '等待人工处理'
                     : '连接异常'
 
-  const pillTone = state?.status === 'running' || state?.status === 'ready' ? 'ok'
-    : state?.status === 'takeover' || state?.status === 'handoff' || state?.status === 'auth_required' ? 'warn'
-      : state?.status === 'error' ? 'err' : ''
+  const statusTone = state?.status === 'running' ? 'active'
+    : state?.status === 'ready' ? 'ok'
+      : state?.status === 'takeover' || state?.status === 'handoff' || state?.status === 'auth_required' ? 'warn'
+        : state?.status === 'error' ? 'err' : 'neutral'
+
+  const showLiveDot = state?.status === 'running' || state?.status === 'ready' || state?.status === 'takeover' || state?.status === 'handoff'
+  const stageRatio = height > 0 ? width / height : 1.6
 
   return (
     <aside className={`ent-vd-pane${expanded ? ' expanded' : ''}`} aria-label="本地虚拟桌面">
-      <header className="ent-vd-pane-head">
-        <Monitor size={16} aria-hidden />
-        <strong>虚拟桌面</strong>
-        <span className={`ent-vd-pill ${pillTone}`}>{statusBadge}</span>
+      <header className="ent-vd-pane-chrome">
+        <div className="ent-vd-pane-tab">
+          <Monitor size={14} aria-hidden />
+          <span>虚拟桌面</span>
+        </div>
         <span className="ent-vd-pane-gap" />
-        <small>{width}×{height}</small>
-        <button
-          type="button"
-          className="ent-browser-icon"
-          aria-label="虚拟桌面使用指南"
-          aria-expanded={showGuide}
-          title="使用指南"
-          onClick={() => setShowGuide(v => !v)}
-        >
-          <HelpCircle size={15} aria-hidden />
-        </button>
-        <button type="button" className="ent-browser-icon" aria-label={expanded ? '恢复并排视图' : '放大虚拟桌面'} onClick={desktop.expand}>
-          {expanded ? <Minimize2 size={15} aria-hidden /> : <Maximize2 size={15} aria-hidden />}
-        </button>
-        <button type="button" className="ent-browser-icon" aria-label="关闭虚拟桌面面板" onClick={() => { desktop.close(); onClosed?.() }}>
-          <X size={15} aria-hidden />
-        </button>
+        <div className="ent-vd-chrome-actions">
+          {connected && (
+            <>
+              <button
+                type="button"
+                className="ent-vd-icon-btn"
+                aria-label="刷新画面"
+                title="刷新画面"
+                disabled={busy}
+                onClick={() => void command({ action: 'captureFrame' })}
+              >
+                <RefreshCw size={14} aria-hidden />
+              </button>
+              <button
+                type="button"
+                className="ent-vd-icon-btn danger"
+                aria-label="停止虚拟桌面"
+                title="停止虚拟桌面"
+                disabled={busy}
+                onClick={() => void command({ action: 'stop' })}
+              >
+                <Square size={13} aria-hidden />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className={`ent-vd-icon-btn${showGuide ? ' active' : ''}`}
+            aria-label="虚拟桌面使用指南"
+            aria-expanded={showGuide}
+            title="使用指南"
+            onClick={() => setShowGuide(v => !v)}
+          >
+            <HelpCircle size={15} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="ent-vd-icon-btn"
+            aria-label={expanded ? '恢复并排视图' : '放大虚拟桌面'}
+            title={expanded ? '恢复并排视图' : '放大虚拟桌面'}
+            onClick={desktop.expand}
+          >
+            {expanded ? <Minimize2 size={15} aria-hidden /> : <Maximize2 size={15} aria-hidden />}
+          </button>
+          <button
+            type="button"
+            className="ent-vd-icon-btn"
+            aria-label="关闭虚拟桌面面板"
+            title="收起面板"
+            onClick={() => { desktop.close(); onClosed?.() }}
+          >
+            <X size={15} aria-hidden />
+          </button>
+        </div>
       </header>
 
-      {state?.status === 'handoff' && (
-        <section className="ent-vd-handoff-bar" role="status">
-          <span>{state.handoffReason || '请在下方虚拟桌面中完成登录、扫码或验证操作，完成后交还 AI。'}</span>
-          <div className="ent-vd-actions">
-            <button type="button" className="ent-btn primary sm" disabled={busy} onClick={() => void command({ action: 'resume' })}>
-              <RotateCcw size={13} aria-hidden />
-              完成并交还 AI
-            </button>
-            <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void command({ action: 'cancelHandoff' })}>
-              取消
-            </button>
-          </div>
-        </section>
-      )}
-
-      <div className="ent-vd-pane-toolbar">
-        <span>
-          {state?.currentActivity || (connected
-            ? (interactive
-              ? '已人工接管，可直接点击、拖拽和输入文字'
-              : '当前为只读预览，点击右侧「接管操作」后可手动操作')
-            : '纯本地隔离运行，无需远程服务器')}
-        </span>
-        <div className="ent-vd-actions">
+      <div className="ent-vd-stage-bar">
+        <div className="ent-vd-stage-bar-left">
+          <strong className="ent-vd-stage-title">虚拟桌面</strong>
+          <span className={`ent-vd-status-chip ${statusTone}`}>
+            {state?.status === 'starting' ? (
+              <LoaderCircle size={12} className="ent-spin" aria-hidden />
+            ) : showLiveDot ? (
+              <span className={`ent-vd-status-dot${state?.status === 'running' || state?.status === 'handoff' ? ' pulse' : ''}`} aria-hidden />
+            ) : null}
+            <span>{statusBadge}</span>
+          </span>
+          {state?.status === 'running' && state.currentActivity && (
+            <span className="ent-vd-stage-activity" title={state.currentActivity}>{state.currentActivity}</span>
+          )}
+        </div>
+        <div className="ent-vd-stage-bar-right">
           {!connected ? (
             state?.enabled ? (
               <button
                 type="button"
-                className="ent-btn primary sm"
+                className="ent-vd-takeover-btn primary"
                 disabled={busy || state.status === 'starting' || (state.diagnostics !== null && !envReady)}
                 onClick={() => void command({ action: 'start', ...(taskId ? { taskId } : {}) })}
               >
@@ -736,53 +748,69 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
                 {state.status === 'starting' ? '启动中…' : '启动虚拟桌面'}
               </button>
             ) : null
+          ) : state?.status === 'takeover' ? (
+            <button
+              type="button"
+              className="ent-vd-takeover-btn active"
+              disabled={busy}
+              onClick={() => void command({ action: 'resume' })}
+            >
+              <RotateCcw size={13} aria-hidden />
+              {state.activeTaskId ? '交还 AI' : '结束接管'}
+            </button>
+          ) : state?.status === 'handoff' ? (
+            <div className="ent-vd-actions">
+              <button
+                type="button"
+                className="ent-vd-takeover-btn active"
+                disabled={busy}
+                onClick={() => void command({ action: 'resume' })}
+              >
+                <RotateCcw size={13} aria-hidden />
+                完成并交还 AI
+              </button>
+              <button
+                type="button"
+                className="ent-vd-takeover-btn"
+                disabled={busy}
+                onClick={() => void command({ action: 'cancelHandoff' })}
+              >
+                取消
+              </button>
+            </div>
           ) : (
-            <>
-              {state?.status === 'takeover' ? (
-                <button type="button" className="ent-btn primary sm" disabled={busy} onClick={() => void command({ action: 'resume' })}>
-                  <RotateCcw size={13} aria-hidden />
-                  {state.activeTaskId ? '交还 AI' : '结束接管'}
-                </button>
-              ) : state?.status !== 'handoff' ? (
-                <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void command({ action: 'takeover' })}>
-                  <Hand size={13} aria-hidden />
-                  接管操作
-                </button>
-              ) : null}
-              <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void command({ action: 'captureFrame' })}>
-                <RefreshCw size={13} aria-hidden />
-                刷新
-              </button>
-              <button type="button" className="ent-btn danger sm" disabled={busy} onClick={() => void command({ action: 'stop' })}>
-                <Square size={12} aria-hidden />
-                停止
-              </button>
-            </>
+            <button
+              type="button"
+              className="ent-vd-takeover-btn"
+              disabled={busy}
+              onClick={() => void command({ action: 'takeover' })}
+            >
+              接管操作
+            </button>
           )}
         </div>
       </div>
+
+      {state?.status === 'handoff' && (
+        <section className="ent-vd-handoff-bar" role="status">
+          <span>{state.handoffReason || '请在下方虚拟桌面中完成登录、扫码或验证操作，完成后点击「完成并交还 AI」。'}</span>
+        </section>
+      )}
 
       {showGuide && (
         <section className="ent-vd-guide-popover" aria-label="虚拟桌面使用说明">
           <div className="ent-vd-guide-popover-head">
             <strong>虚拟桌面使用指南</strong>
-            <button type="button" className="ent-browser-icon" aria-label="关闭使用指南" onClick={() => setShowGuide(false)}>
+            <button type="button" className="ent-vd-icon-btn" aria-label="关闭使用指南" onClick={() => setShowGuide(false)}>
               <X size={14} aria-hidden />
             </button>
           </div>
           <ol className="ent-vd-guide-list">
             <li><strong>对话直接操控</strong>：在左侧对话框直接提出需求（例如“在虚拟桌面打开浏览器帮我查……”），AI 会自动连接并在右侧操作。</li>
-            <li><strong>随时接管与交还</strong>：遇到登录、扫码或验证码时，点击「接管操作」即可用鼠标键盘直接操作画面（输入中文可用底部输入框），完成后点「交还 AI」。</li>
+            <li><strong>只读预览与接管</strong>：未接管前画面为只读预览；遇到登录、扫码或验证码时，点击右上角「接管操作」即可操作鼠键（输入中文可用底部输入框），完成后点「交还 AI」。</li>
             <li><strong>多开与隔离提示</strong>：点击虚拟桌面里的 Chrome / Edge / 夸克会自动以独立配置启动，不与主桌面冲突；钉钉、微信若需主桌面保持在线，建议在虚拟桌面浏览器中使用网页版。</li>
           </ol>
         </section>
-      )}
-
-      {connected && hasPaintedFrame && !firstTipDismissed && !showGuide && (
-        <div className="ent-vd-first-tip" role="note">
-          <span>提示：当前为只读预览；需要手动点击、登录或扫码时，请先点击上方「接管操作」，完成后点「结束接管 / 交还 AI」。</span>
-          <button type="button" className="ent-btn sm ghost" onClick={dismissFirstTip}>知道了</button>
-        </div>
       )}
 
       {state?.status === 'auth_required' && expanded && (
@@ -946,8 +974,8 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
             tabIndex={interactive ? 0 : -1}
             role="application"
             aria-label={interactive ? '可交互虚拟桌面画面（鼠标移动、点击、拖拽和按键会实时发送到虚拟桌面）' : '只读虚拟桌面预览画面（请先点击接管操作）'}
-            className={`ent-vd-stage${interactive ? ' interactive' : ' locked'}`}
-            style={{ aspectRatio: `${width} / ${height}` }}
+            className={`ent-vd-stage${interactive ? ' interactive' : ' locked'}${hasPaintedFrame ? ' painted' : ''}`}
+            style={{ '--vd-ratio': String(stageRatio) } as CSSProperties}
             onPointerMove={event => {
               if (!interactive) return
               const pt = toDesktopPoint(event.clientX, event.clientY)
@@ -1039,15 +1067,15 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
                 ) : null}
                 {!interactive && takeoverHintVisible ? (
                   <div className="ent-vd-stage-lock-toast" role="status">
-                    请先点击上方「接管操作」后再手动操作虚拟桌面
+                    请先点击右上角「接管操作」后再手动操作虚拟桌面
                   </div>
                 ) : null}
               </>
             ) : (
               <div className="ent-vd-placeholder">
-                <LoaderCircle size={24} className="ent-spin" aria-hidden />
-                <strong>正在获取虚拟桌面实时画面…</strong>
-                <span>画面即将呈现，如需手动操作请点击上方「接管操作」，或直接在左侧对话中让 AI 执行。</span>
+                <LoaderCircle size={22} className="ent-spin" aria-hidden />
+                <strong>正在加载虚拟桌面画面…</strong>
+                <span>画面就绪后将实时显示，如需手动操作请点击右上角「接管操作」。</span>
               </div>
             )}
           </div>
