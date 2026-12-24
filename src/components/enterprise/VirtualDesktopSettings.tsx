@@ -198,7 +198,7 @@ export function VirtualDesktopSettings() {
               ) : envReady ? (
                 <span className="ok">
                   <CheckCircle2 size={13} aria-hidden />
-                  已就绪 · 本机独立运行，对话中可直接让元机AI 操控电脑
+                  已就绪
                 </span>
               ) : (
                 <span className="warn">{state.diagnostics.summary}</span>
