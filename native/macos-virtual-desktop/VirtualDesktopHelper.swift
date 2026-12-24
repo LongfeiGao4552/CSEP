@@ -640,7 +640,7 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
     }
 }
 
-let args = CommandLine.arguments
+private let args = CommandLine.arguments
 if args.contains("--probe") {
     let perms = checkPermissions()
     let hasVirtualDisplay = NSClassFromString("CGVirtualDisplay") != nil
@@ -678,9 +678,9 @@ if args.contains("--probe") {
     exit(0)
 }
 
-let width = args.firstIndex(of: "--width").flatMap { Int(args[safe: $0 + 1] ?? "") } ?? 1280
-let height = args.firstIndex(of: "--height").flatMap { Int(args[safe: $0 + 1] ?? "") } ?? 800
-let perms = checkPermissions()
+private let width = args.firstIndex(of: "--width").flatMap { Int(args[safe: $0 + 1] ?? "") } ?? 1280
+private let height = args.firstIndex(of: "--height").flatMap { Int(args[safe: $0 + 1] ?? "") } ?? 800
+private let perms = checkPermissions()
 guard perms.screenRecording && perms.accessibility else {
     writeJson([
         "type": "error",
@@ -690,7 +690,7 @@ guard perms.screenRecording && perms.accessibility else {
     exit(1)
 }
 
-let bridge = VirtualDisplayBridge()
+private let bridge = VirtualDisplayBridge()
 guard bridge.create(width: width, height: height) else {
     writeJson([
         "type": "error",

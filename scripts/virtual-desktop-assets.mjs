@@ -41,6 +41,16 @@ function packagedResourcesDir(context) {
   return null
 }
 
+export function parseOtoolLoadCommands(output) {
+  const commands = []
+  for (const block of String(output ?? '').split(/^Load command \d+\s*$/m)) {
+    const cmd = /^\s*cmd\s+(\S+)/m.exec(block)?.[1]
+    const name = /^\s*name\s+(.+?)(?:\s+\(offset\s+\d+\))?\s*$/m.exec(block)?.[1]
+    if (cmd && name) commands.push({ cmd, name })
+  }
+  return commands
+}
+
 export async function verifyPeExecutable(filePath, expectedSubsystem) {
   const info = await lstat(filePath)
   if (!info.isFile() || info.isSymbolicLink() || info.size < 0x100) {
@@ -91,7 +101,10 @@ export async function afterVirtualDesktopPack(
         '-target', `${arch}-apple-macosx${MAC_DEPLOYMENT_TARGET}`,
         '-swift-version', '5',
         ...MAC_FRAMEWORKS.flatMap(name => ['-framework', name]),
-        ...MAC_WEAK_FRAMEWORKS.flatMap(name => ['-Xlinker', '-weak_framework', '-Xlinker', name]),
+        ...MAC_WEAK_FRAMEWORKS.flatMap(name => [
+          '-Xfrontend', '-disable-autolink-framework', '-Xfrontend', name,
+          '-Xlinker', '-weak_framework', '-Xlinker', name,
+        ]),
         sourceFile,
         '-o', compiled,
       ], { timeout: 120_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true })
@@ -183,13 +196,16 @@ export async function verifyBundledVirtualDesktop(
       if (actualArch !== targetArch) {
         throw new Error(`macOS virtual desktop helper architecture mismatch (expected ${targetArch}, got ${actualArch || 'unknown'})`)
       }
-      const otoolResult = await runner('/usr/bin/otool', ['-L', binary], { timeout: 30_000, windowsHide: true })
-      const linkedLibs = (otoolResult.stdout ?? '').split(/\r?\n/)
-      if (linkedLibs.some(line => /libswift_Concurrency\.dylib/i.test(line))) {
-        throw new Error('macOS virtual desktop helper must not link libswift_Concurrency.dylib (breaks macOS 11 compatibility)')
+      const otoolResult = await runner('/usr/bin/otool', ['-l', binary], {
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      })
+      const loadCommands = parseOtoolLoadCommands(otoolResult.stdout)
+      if (loadCommands.some(entry => entry.cmd === 'LC_LOAD_DYLIB' && /libswift_Concurrency\.dylib/i.test(entry.name))) {
+        throw new Error('macOS virtual desktop helper must not strongly link libswift_Concurrency.dylib (breaks macOS 11 compatibility)')
       }
-      const sckLine = linkedLibs.find(line => /ScreenCaptureKit\.framework/i.test(line))
-      if (sckLine && !/\bweak\b/i.test(sckLine)) {
+      if (loadCommands.some(entry => entry.cmd === 'LC_LOAD_DYLIB' && /ScreenCaptureKit\.framework/i.test(entry.name))) {
         throw new Error('macOS virtual desktop helper must weak-link ScreenCaptureKit.framework for macOS 11 compatibility')
       }
       await runner('/usr/bin/codesign', ['--verify', '--strict', binary], { timeout: 30_000, windowsHide: true })

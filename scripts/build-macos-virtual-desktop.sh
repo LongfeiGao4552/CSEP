@@ -37,6 +37,7 @@ OUTPUT_BIN="$OUTPUT_DIR/csep-virtual-desktop-mac"
   -framework CoreVideo \
   -framework ImageIO \
   -framework UniformTypeIdentifiers \
+  -Xfrontend -disable-autolink-framework -Xfrontend ScreenCaptureKit \
   -Xlinker -weak_framework -Xlinker ScreenCaptureKit \
   "$SOURCE_FILE" \
   -o "$OUTPUT_BIN"

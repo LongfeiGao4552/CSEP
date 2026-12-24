@@ -76,7 +76,9 @@ test('macOS afterPack compiles and embeds target-architecture virtual desktop he
     assert.equal(MAC_DEPLOYMENT_TARGET, '11.0')
     assert.ok(calls[0][1].includes(`${expectedArch}-apple-macosx11.0`))
     assert.ok(calls[0][1].includes('5'))
-    // ScreenCaptureKit must be weak-linked (never strong -framework ScreenCaptureKit) so macOS 11-12.2 loads cleanly.
+    // ScreenCaptureKit must disable Swift autolinking and be weak-linked so macOS 11-12.2 loads cleanly.
+    const autolinkIdx = calls[0][1].indexOf('-disable-autolink-framework')
+    assert.ok(autolinkIdx > 0 && calls[0][1][autolinkIdx + 2] === 'ScreenCaptureKit')
     const weakIdx = calls[0][1].indexOf('-weak_framework')
     assert.ok(weakIdx > 0 && calls[0][1][weakIdx + 2] === 'ScreenCaptureKit')
     for (let i = 0; i < calls[0][1].length - 1; i++) {
@@ -93,8 +95,14 @@ test('macOS afterPack compiles and embeds target-architecture virtual desktop he
 
     const validOtool = [
       `${expectedPath}:`,
-      '\t/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0)',
-      '\t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit (compatibility version 1.0.0, current version 1.0.0, weak)',
+      'Load command 18',
+      '          cmd LC_LOAD_DYLIB',
+      '      cmdsize 88',
+      '         name /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (offset 24)',
+      'Load command 19',
+      '          cmd LC_LOAD_WEAK_DYLIB',
+      '      cmdsize 104',
+      '         name /System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit (offset 24)',
     ].join('\n')
     const verifyCalls = []
     const verified = await verifyVirtualDesktopPack(context, {
@@ -103,7 +111,10 @@ test('macOS afterPack compiles and embeds target-architecture virtual desktop he
       runner: async (file, args) => {
         verifyCalls.push([file, args])
         if (file === '/usr/bin/lipo') return { stdout: `${expectedArch}\n`, stderr: '' }
-        if (file === '/usr/bin/otool') return { stdout: validOtool, stderr: '' }
+        if (file === '/usr/bin/otool') {
+          assert.equal(args[0], '-l')
+          return { stdout: validOtool, stderr: '' }
+        }
         return { stdout: '', stderr: '' }
       },
     })
@@ -122,26 +133,36 @@ test('macOS afterPack compiles and embeds target-architecture virtual desktop he
       /architecture mismatch/,
     )
 
+    const strongConcurrencyOtool = [
+      'Load command 20',
+      '          cmd LC_LOAD_DYLIB',
+      '         name @rpath/libswift_Concurrency.dylib (offset 24)',
+    ].join('\n')
     await assert.rejects(
       verifyVirtualDesktopPack(context, {
         hostPlatform: process.platform,
         checkCodesign: true,
         runner: async file => {
           if (file === '/usr/bin/lipo') return { stdout: `${expectedArch}\n`, stderr: '' }
-          if (file === '/usr/bin/otool') return { stdout: '\t@rpath/libswift_Concurrency.dylib (compatibility version 1.0.0)\n', stderr: '' }
+          if (file === '/usr/bin/otool') return { stdout: strongConcurrencyOtool, stderr: '' }
           return { stdout: '', stderr: '' }
         },
       }),
       /libswift_Concurrency\.dylib/,
     )
 
+    const strongSckOtool = [
+      'Load command 21',
+      '          cmd LC_LOAD_DYLIB',
+      '         name /System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit (offset 24)',
+    ].join('\n')
     await assert.rejects(
       verifyVirtualDesktopPack(context, {
         hostPlatform: process.platform,
         checkCodesign: true,
         runner: async file => {
           if (file === '/usr/bin/lipo') return { stdout: `${expectedArch}\n`, stderr: '' }
-          if (file === '/usr/bin/otool') return { stdout: '\t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit (compatibility version 1.0.0)\n', stderr: '' }
+          if (file === '/usr/bin/otool') return { stdout: strongSckOtool, stderr: '' }
           return { stdout: '', stderr: '' }
         },
       }),
