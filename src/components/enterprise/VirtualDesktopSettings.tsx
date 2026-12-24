@@ -1,4 +1,4 @@
-import { CheckCircle2, KeyRound, Play, Plus, RefreshCw, Square, Wrench, X } from 'lucide-react'
+import { CheckCircle2, KeyRound, Laptop, Monitor, Play, Plus, RefreshCw, Square, Wrench, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { VirtualDesktopMacMode, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
@@ -198,11 +198,7 @@ export function VirtualDesktopSettings() {
               ) : envReady ? (
                 <span className="ok">
                   <CheckCircle2 size={13} aria-hidden />
-                  {isMac
-                    ? macMode === 'macos-virtual-display'
-                      ? '已就绪 · macOS 虚拟副屏（纯本地运行，免配 VNC）'
-                      : '已就绪 · macOS 本机屏幕共享 (VNC)'
-                    : '已就绪 · Windows 本地子会话（纯本地运行，无需服务器）'}
+                  已就绪 · 本机独立运行，对话中可直接让元机AI 操控电脑
                 </span>
               ) : (
                 <span className="warn">{state.diagnostics.summary}</span>
@@ -338,6 +334,40 @@ export function VirtualDesktopSettings() {
               ))}
             </div>
           )}
+        </div>
+      </section>
+
+      <section className="ent-vd-compat-card" aria-label="支持的电脑配置">
+        <div className="ent-vd-compat-head">
+          <strong>支持的电脑配置</strong>
+          <span>操控过程全部在您的电脑本地完成，请确认设备满足以下基本要求</span>
+        </div>
+        <div className="ent-vd-compat-grid">
+          <div className={`ent-vd-compat-os${isWin ? ' current' : ''}`}>
+            <div className="ent-vd-compat-os-title">
+              <Monitor size={15} aria-hidden />
+              <strong>Windows 电脑</strong>
+              {isWin && <span className="ent-vd-compat-badge">当前设备</span>}
+            </div>
+            <ul className="ent-vd-compat-list">
+              <li><strong>系统版本：</strong>Windows 10 / Windows 11（64 位）</li>
+              <li><strong>电脑配置：</strong>建议 8 GB 及以上内存（16 GB 运行更流畅）</li>
+              <li><strong>使用说明：</strong>首次使用按页面提示完成一次系统开启；请保持电脑亮屏唤醒，避免与其他电脑操控类软件同时运行</li>
+            </ul>
+          </div>
+
+          <div className={`ent-vd-compat-os${isMac ? ' current' : ''}`}>
+            <div className="ent-vd-compat-os-title">
+              <Laptop size={15} aria-hidden />
+              <strong>Mac 电脑（macOS）</strong>
+              {isMac && <span className="ent-vd-compat-badge">当前设备</span>}
+            </div>
+            <ul className="ent-vd-compat-list">
+              <li><strong>系统版本：</strong>macOS 12 及以上（兼容 macOS 11）</li>
+              <li><strong>电脑配置：</strong>支持 Apple M 系列芯片与 Intel 芯片，建议 8 GB 及以上内存（16 GB 运行更流畅）</li>
+              <li><strong>使用说明：</strong>首次使用需在「系统设置 → 隐私与安全性」中开启「屏幕录制」和「辅助功能」两项权限</li>
+            </ul>
+          </div>
         </div>
       </section>
 

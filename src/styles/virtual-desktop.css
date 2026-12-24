@@ -1208,3 +1208,99 @@
   margin: 0;
   font-size: inherit;
 }
+
+.ent-vd-compat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 22px;
+  border-radius: 14px;
+  border: 1px solid var(--ent-line);
+  background: var(--ent-panel);
+}
+
+.ent-vd-compat-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ent-vd-compat-head strong {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ent-ink);
+}
+
+.ent-vd-compat-head span {
+  font-size: 12.5px;
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-compat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.ent-vd-compat-os {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--ent-line);
+  background: var(--ent-panel-subtle);
+}
+
+.ent-vd-compat-os.current {
+  border-color: color-mix(in srgb, #00b578 38%, var(--ent-line));
+  background: color-mix(in srgb, #00b578 4%, var(--ent-panel-subtle));
+}
+
+.ent-vd-compat-os-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ent-ink);
+}
+
+.ent-vd-compat-os-title strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.ent-vd-compat-os-title svg {
+  color: var(--ent-ink-2);
+  flex: 0 0 auto;
+}
+
+.ent-vd-compat-badge {
+  margin-left: auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: #e8f8f0;
+  color: #059669;
+}
+
+.ent-shell.dark .ent-vd-compat-badge {
+  background: rgb(16 185 129 / 16%);
+  color: #34d399;
+}
+
+.ent-vd-compat-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-compat-list li strong {
+  font-weight: 500;
+  color: var(--ent-ink);
+}
