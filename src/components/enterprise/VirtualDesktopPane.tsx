@@ -800,7 +800,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
           <section className="ent-vd-onboarding" aria-label="电脑操控引导与开关">
             <div className="ent-vd-wb-heading">
               <span>电脑操控</span>
-              <span className="ent-vd-beta-badge">Beta</span>
             </div>
 
             {state?.status === 'starting' && (

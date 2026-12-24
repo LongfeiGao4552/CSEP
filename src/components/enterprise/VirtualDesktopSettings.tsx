@@ -182,11 +182,6 @@ export function VirtualDesktopSettings() {
 
   return (
     <div className="ent-vd-settings">
-      <div className="ent-vd-wb-heading">
-        <span>电脑操控</span>
-        <span className="ent-vd-beta-badge">Beta</span>
-      </div>
-
       {error && <p className="ent-profile-error" role="alert">{error}</p>}
       {state?.errorMessage && !error && <p className="ent-profile-error" role="status">{state.errorMessage}</p>}
 
