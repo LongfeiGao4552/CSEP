@@ -1,4 +1,4 @@
-import { CheckCircle2, Eye, EyeOff, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Square, Wrench, X } from 'lucide-react'
+import { Eye, EyeOff, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Square, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { VirtualDesktopAction, VirtualDesktopFrame, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
@@ -308,7 +308,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const [showGuide, setShowGuide] = useState(false)
   const [takeoverHintVisible, setTakeoverHintVisible] = useState(false)
   const takeoverHintTimerRef = useRef<number | null>(null)
-  const pendingSettingsReturnRef = useRef(false)
 
   const width = streamDimensions?.width ?? frame?.width ?? state?.width ?? 1280
   const height = streamDimensions?.height ?? frame?.height ?? state?.height ?? 800
@@ -316,34 +315,7 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const interactive = Boolean(state && (state.status === 'takeover' || state.status === 'handoff'))
   const streamUrl = state?.stream?.url
   const streamToken = state?.stream?.token
-  const isWin = state?.platform === 'win32'
-  const isMac = state?.platform === 'darwin'
-  const macMode = state?.config.macosMode ?? 'macos-virtual-display'
   const envReady = state?.diagnostics?.ready === true
-
-  // Automatically re-probe once when the user switches back from OS System Settings (e.g., macOS permissions).
-  useEffect(() => {
-    if (typeof window === 'undefined' || connected) return
-    const onFocus = () => {
-      if (!pendingSettingsReturnRef.current) return
-      pendingSettingsReturnRef.current = false
-      void command({ action: 'probe' }, true)
-    }
-    window.addEventListener('focus', onFocus)
-    return () => { window.removeEventListener('focus', onFocus) }
-  }, [command, connected])
-
-  const openMacPermissionSettings = useCallback((target: 'screen-recording' | 'accessibility' | 'screen-sharing') => {
-    pendingSettingsReturnRef.current = true
-    void command({ action: 'openSystemSettings', target }, true)
-  }, [command])
-
-  const handleToggleEnabled = useCallback(async (nextEnabled: boolean) => {
-    const updated = await command({ action: 'configure', config: { enabled: nextEnabled } })
-    if (updated && nextEnabled && !updated.state.diagnostics) {
-      await command({ action: 'probe' }, true)
-    }
-  }, [command])
 
   const flashTakeoverHint = useCallback(() => {
     setTakeoverHintVisible(true)
@@ -835,15 +807,11 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
 
       {!connected ? (
         <div className="ent-vd-onboarding-wrap">
-          <section className="ent-vd-onboarding" aria-label="电脑操控引导与开关">
-            <div className="ent-vd-wb-heading">
-              <span>电脑操控</span>
-            </div>
-
+          <section className="ent-vd-onboarding" aria-label="虚拟桌面连接状态">
             {state?.status === 'starting' && (
               <div className="ent-vd-onboarding-status" role="status">
                 <LoaderCircle size={15} className="ent-spin" aria-hidden />
-                <span>{state.currentActivity || '正在建立本机隔离会话并准备桌面画面…'}</span>
+                <span>{state.currentActivity || '正在建立本地虚拟桌面连接…'}</span>
               </div>
             )}
 
@@ -854,127 +822,12 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
               </div>
             )}
 
-            <div className="ent-vd-wb-card compact">
-              <div className="ent-vd-wb-row">
-                <div className="ent-vd-wb-copy">
-                  <strong>电脑应用操控</strong>
-                  <p>
-                    开启后，元机AI 可在本机隔离虚拟桌面中使用电脑操控能力，你可以随时接管或停止。使用过程中可能会截屏或读取窗口内容，相关权限可在「设置 → 电脑操控」中随时收回。
-                  </p>
-                  <div className="ent-vd-wb-meta">
-                    {!state?.diagnostics ? (
-                      <span>正在检测本机运行环境…</span>
-                    ) : envReady ? (
-                      <span className="ok">
-                        <CheckCircle2 size={13} aria-hidden />
-                        {isMac
-                          ? macMode === 'macos-virtual-display'
-                            ? '已就绪 · macOS 虚拟副屏（免配置 VNC）'
-                            : '已就绪 · macOS 本机屏幕共享 (VNC)'
-                          : '已就绪 · Windows 本地子会话（无需服务器）'}
-                      </span>
-                    ) : (
-                      <span className="warn">{state.diagnostics.summary}</span>
-                    )}
-
-                    {isWin && state?.diagnostics?.childSessionsEnabled === false && (
-                      <button
-                        type="button"
-                        className="ent-vd-inline-action"
-                        disabled={busy}
-                        onClick={() => void command({ action: 'enableWindowsChildSessions' })}
-                      >
-                        <Wrench size={12} aria-hidden />
-                        一键启用子会话
-                      </button>
-                    )}
-
-                    {isMac && macMode === 'macos-virtual-display' && state?.diagnostics && !envReady && (
-                      <>
-                        {!state.diagnostics.screenRecordingGranted && (
-                          <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacPermissionSettings('screen-recording')}>
-                            授权屏幕录制
-                          </button>
-                        )}
-                        {!state.diagnostics.accessibilityGranted && (
-                          <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacPermissionSettings('accessibility')}>
-                            授权辅助功能
-                          </button>
-                        )}
-                      </>
-                    )}
-
-                    {isMac && macMode === 'macos-vnc' && state?.diagnostics && !envReady && (
-                      <>
-                        <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacPermissionSettings('screen-sharing')}>
-                          打开屏幕共享设置
-                        </button>
-                        <button
-                          type="button"
-                          className="ent-vd-inline-action ghost"
-                          disabled={busy}
-                          onClick={async () => {
-                            await command({ action: 'configure', config: { macosMode: 'macos-virtual-display' } })
-                            await command({ action: 'probe' }, true)
-                          }}
-                        >
-                          改用免配虚拟副屏
-                        </button>
-                      </>
-                    )}
-
-                    <button
-                      type="button"
-                      className="ent-vd-inline-action ghost"
-                      disabled={busy || !state?.supported}
-                      onClick={() => void command({ action: 'probe' })}
-                    >
-                      <RefreshCw size={11} className={busy ? 'ent-spin' : undefined} aria-hidden />
-                      重新检测
-                    </button>
-                  </div>
-                </div>
-
-                <label className="ent-vd-toggle" aria-label="开启或关闭电脑应用操控">
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={Boolean(state?.enabled)}
-                    disabled={busy || !state?.supported}
-                    onChange={event => void handleToggleEnabled(event.target.checked)}
-                  />
-                  <span className="ent-vd-toggle-track" aria-hidden />
-                </label>
+            {state && state.status !== 'starting' && state.status !== 'auth_required' && (
+              <div className="ent-vd-onboarding-status" role="status">
+                <Monitor size={15} aria-hidden />
+                <span>{state.diagnostics && !envReady ? state.diagnostics.summary : '虚拟桌面连接准备中，可随时在「设置 → 电脑操控」管理相关权限。'}</span>
               </div>
-
-              {state?.enabled && (
-                <div className="ent-vd-wb-launch-bar">
-                  <button
-                    type="button"
-                    className="ent-btn primary sm"
-                    disabled={busy || state.status === 'starting' || (state.diagnostics !== null && !envReady)}
-                    onClick={() => void command({ action: 'start', ...(taskId ? { taskId } : {}) })}
-                  >
-                    <Play size={13} aria-hidden />
-                    {state.status === 'starting' ? '正在启动虚拟桌面…' : '启动虚拟桌面'}
-                  </button>
-                  <small>
-                    {isWin
-                      ? '首次连接如遇本机登录验证，将在左侧对话内联提示填写一次密码。'
-                      : '启动后将自动创建独立虚拟副屏并实时推送画面。'}
-                  </small>
-                </div>
-              )}
-
-              <div className="ent-vd-wb-guide">
-                <strong>使用指引</strong>
-                <ul>
-                  <li><strong>开启后对话即用</strong>：打开上方开关（或在「设置 → 电脑操控」开启）后，直接发消息如“在虚拟桌面打开浏览器查……”即可自动运行。</li>
-                  <li><strong>只读预览与接管</strong>：连接后默认只读不可误触；遇扫码、登录或验证码时，点击顶部「接管操作」亲自操作，完成后交还 AI。</li>
-                  <li><strong>多开与隔离提示</strong>：点击虚拟桌面里的 Chrome / Edge / 夸克会自动以独立配置打开；微信/钉钉如需主桌面保持在线，建议在虚拟桌面浏览器使用网页版。</li>
-                </ul>
-              </div>
-            </div>
+            )}
           </section>
         </div>
       ) : (
