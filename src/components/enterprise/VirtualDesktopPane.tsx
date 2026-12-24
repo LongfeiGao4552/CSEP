@@ -1,4 +1,4 @@
-import { Eye, EyeOff, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, RefreshCw, RotateCcw, Send, ShieldCheck, Square, X } from 'lucide-react'
+import { Eye, EyeOff, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, RefreshCw, RotateCcw, Send, Square, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { VirtualDesktopAction, VirtualDesktopFrame, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
@@ -162,11 +162,12 @@ interface PanelProps {
   onClosed?: () => void
 }
 
-/** 对话框内联本机账户验证卡片：替代系统 Windows 安全中心弹窗，填写后本机加密保存并继续虚拟桌面任务。 */
+/** 对话框内联本机账户验证卡片：简洁单行密码输入，本机加密保存后继续虚拟桌面任务。 */
 export function VirtualDesktopAuthCard({ taskId, desktop }: { taskId?: string; desktop: ReturnType<typeof useVirtualDesktop> }) {
   const { state, busy, command } = desktop
   const authPrompt = state?.status === 'auth_required' ? state.authPrompt : null
   const [account, setAccount] = useState('')
+  const [editingAccount, setEditingAccount] = useState(false)
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -181,9 +182,12 @@ export function VirtualDesktopAuthCard({ taskId, desktop }: { taskId?: string; d
     if (!isAuthRequired) {
       setPassword('')
       setLocalError(null)
+      setEditingAccount(false)
       return
     }
-    setAccount(promptAccountName || savedUsername)
+    const initialAccount = promptAccountName || savedUsername
+    setAccount(initialAccount)
+    setEditingAccount(false)
     setLocalError(null)
     requestAnimationFrame(() => passwordInputRef.current?.focus())
   }, [isAuthRequired, promptAccountName, savedUsername])
@@ -194,6 +198,7 @@ export function VirtualDesktopAuthCard({ taskId, desktop }: { taskId?: string; d
   const isMsAccount = authPrompt.isMicrosoftAccount === true
   const disabled = busy || submitting
   const errorText = localError || authPrompt.lastError || null
+  const displayAccount = account.replace(/^MicrosoftAccount\\/iu, '')
 
   const submit = async () => {
     const trimmedPassword = password
@@ -212,7 +217,7 @@ export function VirtualDesktopAuthCard({ taskId, desktop }: { taskId?: string; d
         ...(taskId ? { taskId } : {}),
       }, true)
       if (!res) {
-        setLocalError('提交验证失败，请重试。')
+        setLocalError('验证失败，请重试。')
       } else if (res.state.status === 'auth_required') {
         setPassword('')
         requestAnimationFrame(() => passwordInputRef.current?.focus())
@@ -225,74 +230,96 @@ export function VirtualDesktopAuthCard({ taskId, desktop }: { taskId?: string; d
   }
 
   return (
-    <section className="ent-vd-auth-card" role="region" aria-label="验证本机账户以启动虚拟桌面">
+    <section className="ent-vd-auth-card" role="region" aria-label="验证电脑登录密码">
       <div className="ent-vd-auth-head">
-        <Lock size={15} aria-hidden />
-        <strong>{isMac ? '需要验证本机屏幕共享密码以启动虚拟桌面' : '需要验证本机 Windows 账户以启动虚拟桌面'}</strong>
-        <span className="ent-vd-pill ok">
-          <ShieldCheck size={12} aria-hidden />
-          仅本机加密保存
-        </span>
-      </div>
-      <p className="ent-vd-auth-desc">
-        {isMac
-          ? '请输入 macOS「系统设置 → 通用 → 共享 → 屏幕共享」中设置的本机 VNC 密码。'
-          : isMsAccount
-            ? `检测到当前为 Microsoft 账户（${authPrompt.accountName || '当前账户'}）。如果平时用开机 PIN / Windows Hello 登录，请填写该微软账号的登录密码（不是 PIN 码）。`
-            : authPrompt.reason || '请输入当前 Windows 账户的登录密码，以便在本机创建独立的虚拟桌面子会话。'}
-      </p>
-      <div className="ent-vd-auth-fields">
-        <label className="ent-vd-field">
-          <span>{isMac ? '本机账户（可选）' : 'Windows 账户'}</span>
-          <input
-            type="text"
-            value={account}
-            disabled={disabled}
-            placeholder={isMac ? '默认当前用户' : '例如 MicrosoftAccount\\you@example.com'}
-            onChange={event => setAccount(event.target.value)}
-          />
-        </label>
-        <label className="ent-vd-field">
-          <span>{isMac ? '屏幕共享密码' : isMsAccount ? 'Microsoft 账户密码（非 PIN 码）' : '本机登录密码'}</span>
-          <div className="ent-vd-password-wrap">
-            <input
-              ref={passwordInputRef}
-              type={showPassword ? 'text' : 'password'}
-              value={password}
-              disabled={disabled}
-              autoComplete="current-password"
-              placeholder={isMac ? '请输入 VNC 密码' : isMsAccount ? '请输入微软账户密码' : '请输入本机登录密码'}
-              onChange={event => setPassword(event.target.value)}
-              onKeyDown={event => {
-                if (event.key === 'Enter') {
-                  event.preventDefault()
-                  void submit()
-                }
-              }}
-            />
+        <div className="ent-vd-auth-title">
+          <Lock size={14} aria-hidden />
+          <strong>{isMac ? '验证屏幕共享密码' : '验证电脑登录密码'}</strong>
+          {displayAccount && !editingAccount && (
+            <span className="ent-vd-auth-account" title={account}>{displayAccount}</span>
+          )}
+          {!isMac && (
             <button
               type="button"
-              className="ent-vd-eye-btn"
-              aria-label={showPassword ? '隐藏密码' : '显示密码'}
-              onClick={() => setShowPassword(v => !v)}
+              className="ent-vd-auth-link"
+              disabled={disabled}
+              onClick={() => setEditingAccount(v => !v)}
             >
-              {showPassword ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}
+              {editingAccount ? '收起' : displayAccount ? '切换账号' : '填写账号'}
             </button>
-          </div>
-        </label>
+          )}
+        </div>
+        <button
+          type="button"
+          className="ent-vd-auth-close"
+          aria-label="取消验证"
+          title="取消"
+          disabled={disabled}
+          onClick={() => void command({ action: 'cancelAuth' })}
+        >
+          <X size={14} aria-hidden />
+        </button>
       </div>
-      {errorText && <p className="ent-vd-auth-error" role="alert">{errorText}</p>}
-      <div className="ent-vd-auth-foot">
-        <small>密码仅通过系统安全加密保存在本机，不会上传服务器或发送给 AI。</small>
-        <div className="ent-vd-actions">
-          <button type="button" className="ent-btn sm ghost" disabled={disabled} onClick={() => void command({ action: 'cancelAuth' })}>
-            取消
-          </button>
-          <button type="button" className="ent-btn sm primary" disabled={disabled || !password} onClick={() => void submit()}>
-            {submitting ? '正在验证并连接…' : '保存并启动虚拟桌面'}
+
+      <p className="ent-vd-auth-desc">
+        {isMac
+          ? '请输入系统「屏幕共享」密码，仅加密保存在本机。'
+          : isMsAccount
+            ? '请填写微软账号密码（非开机 PIN 码），仅加密保存在本机。'
+            : '请填写当前电脑的登录密码，仅加密保存在本机。'}
+      </p>
+
+      {editingAccount && (
+        <input
+          type="text"
+          className="ent-vd-auth-input"
+          aria-label="Windows 账户"
+          value={account}
+          disabled={disabled}
+          placeholder="例如 MicrosoftAccount\you@example.com 或本机用户名"
+          onChange={event => setAccount(event.target.value)}
+        />
+      )}
+
+      <div className="ent-vd-auth-row">
+        <div className="ent-vd-password-wrap">
+          <input
+            ref={passwordInputRef}
+            type={showPassword ? 'text' : 'password'}
+            className="ent-vd-auth-input"
+            aria-label={isMac ? '屏幕共享密码' : isMsAccount ? '微软账号密码' : '电脑登录密码'}
+            value={password}
+            disabled={disabled}
+            autoComplete="current-password"
+            placeholder={isMac ? '请输入屏幕共享密码' : isMsAccount ? '请输入微软账号密码（非 PIN 码）' : '请输入电脑登录密码'}
+            onChange={event => setPassword(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                void submit()
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="ent-vd-eye-btn"
+            aria-label={showPassword ? '隐藏密码' : '显示密码'}
+            onClick={() => setShowPassword(v => !v)}
+          >
+            {showPassword ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}
           </button>
         </div>
+        <button
+          type="button"
+          className="ent-vd-auth-submit"
+          disabled={disabled || !password}
+          onClick={() => void submit()}
+        >
+          {submitting ? '验证中…' : '确认继续'}
+        </button>
       </div>
+
+      {errorText && <p className="ent-vd-auth-error" role="alert">{errorText}</p>}
     </section>
   )
 }

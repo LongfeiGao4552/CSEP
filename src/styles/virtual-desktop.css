@@ -545,18 +545,18 @@
 .ent-vd-auth-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   margin-bottom: 10px;
   padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--ent-brand-solid) 35%, var(--ent-line));
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--ent-brand-solid) 5%, var(--ent-panel));
+  border: 1px solid var(--ent-line);
+  border-radius: 12px;
+  background: var(--ent-panel);
   color: var(--ent-ink);
-  box-shadow: 0 2px 10px rgb(0 0 0 / 5%);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 4%);
 }
 
 .ent-vd-pane-auth-wrap {
-  padding: 10px 10px 0;
+  padding: 10px 14px 0;
 }
 
 .ent-vd-pane-auth-wrap .ent-vd-auth-card {
@@ -566,14 +566,74 @@
 .ent-vd-auth-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
+}
+
+.ent-vd-auth-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
   flex-wrap: wrap;
   font-size: 13px;
 }
 
-.ent-vd-auth-head > svg {
-  color: var(--ent-brand-ink);
+.ent-vd-auth-title > svg {
+  color: var(--ent-ink-2);
   flex: 0 0 auto;
+}
+
+.ent-vd-auth-title strong {
+  font-weight: 600;
+  color: var(--ent-ink);
+}
+
+.ent-vd-auth-account {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--ent-panel-subtle);
+  color: var(--ent-ink-2);
+  font-size: 12px;
+}
+
+.ent-vd-auth-link {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--ent-ink-3, var(--ent-ink-2));
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ent-vd-auth-link:hover:not(:disabled) {
+  color: var(--ent-ink);
+  text-decoration: underline;
+}
+
+.ent-vd-auth-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ent-ink-2);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.ent-vd-auth-close:hover:not(:disabled) {
+  background: var(--ent-panel-subtle);
+  color: var(--ent-ink);
 }
 
 .ent-vd-auth-desc {
@@ -583,20 +643,41 @@
   color: var(--ent-ink-2);
 }
 
-.ent-vd-auth-fields {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 10px;
+.ent-vd-auth-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ent-vd-auth-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--ent-line-strong);
+  border-radius: 8px;
+  background: var(--ent-panel-subtle);
+  color: var(--ent-ink);
+  font: inherit;
+  font-size: 13px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ent-vd-auth-input:focus {
+  outline: none;
+  border-color: var(--ent-brand-solid);
+  background: var(--ent-panel);
 }
 
 .ent-vd-password-wrap {
   position: relative;
   display: flex;
   align-items: center;
+  flex: 1 1 0;
+  min-width: 0;
 }
 
-.ent-vd-password-wrap input {
-  padding-right: 32px;
+.ent-vd-password-wrap .ent-vd-auth-input {
+  padding-right: 34px;
 }
 
 .ent-vd-eye-btn {
@@ -609,7 +690,7 @@
   height: 24px;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
   color: var(--ent-ink-2);
   cursor: pointer;
@@ -617,30 +698,42 @@
 
 .ent-vd-eye-btn:hover {
   color: var(--ent-ink);
-  background: var(--ent-panel-subtle);
+  background: var(--ent-line);
+}
+
+.ent-vd-auth-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--ent-brand-solid);
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: opacity 140ms ease, filter 140ms ease;
+}
+
+.ent-vd-auth-submit:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.ent-vd-auth-submit:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .ent-vd-auth-error {
   margin: 0;
-  padding: 6px 9px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--ent-danger, #b42318) 9%, var(--ent-panel));
-  color: var(--ent-danger, #b42318);
   font-size: 12px;
   line-height: 1.45;
-}
-
-.ent-vd-auth-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.ent-vd-auth-foot small {
-  font-size: 11px;
-  color: var(--ent-ink-2);
+  color: var(--ent-danger, #b42318);
 }
 
 /* Out-of-the-box onboarding checklist, usage guide popover & first-run tip */
