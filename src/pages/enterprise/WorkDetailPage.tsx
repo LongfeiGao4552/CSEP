@@ -2,7 +2,7 @@
 
 import {
   AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, Cloud, Copy, ExternalLink, FileOutput, History, Inbox, Info, LoaderCircle, MessageCircle,
-  Monitor, PanelRight, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
+  PanelRight, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Empty, StepStateChip } from '../../components/enterprise/atoms';
@@ -125,7 +125,6 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
   const browserToggle = useRef<HTMLButtonElement | null>(null);
   const virtualDesktop = useVirtualDesktop(browserTaskId);
   const virtualDesktopOpen = virtualDesktop.available && virtualDesktop.open && !(browserOpen && browser.expanded);
-  const virtualDesktopToggle = useRef<HTMLButtonElement | null>(null);
   const inspector = useRef<HTMLDialogElement | null>(null);
   const addToConversation = useRef<AddFileToConversation>(null);
   const addFromResults: AddFileToConversation = useCallback(async file => {
@@ -218,13 +217,6 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
             <button ref={browserToggle} type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="浏览器工作区"
               aria-expanded={browserOpen} disabled={browser.waiting} onClick={browser.toggle}><PanelRight size={16} aria-hidden /></button>
           </IconHint>}
-          {virtualDesktop.available && <IconHint label={virtualDesktopOpen ? '收起虚拟桌面' : '打开本地虚拟桌面'} side="bottom">
-            <button ref={virtualDesktopToggle} type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="本地虚拟桌面"
-              aria-expanded={virtualDesktopOpen} disabled={virtualDesktop.waiting} onClick={() => {
-                if (!virtualDesktopOpen && browserOpen) browser.close();
-                virtualDesktop.toggle();
-              }}><Monitor size={16} aria-hidden /></button>
-          </IconHint>}
           <IconHint label="产出结果" side="bottom"><button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="查看产出结果" aria-haspopup="dialog" aria-controls={`work-inspector-${work.id}`} aria-expanded={panel === 'results'} onClick={() => openInspector('results')}><FileOutput size={16} aria-hidden /></button></IconHint>
           {isConversation ? <IconHint label="工作过程" side="bottom"><button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="查看工作过程" aria-haspopup="dialog" aria-controls={`work-inspector-${work.id}`} aria-expanded={panel === 'process'} onClick={() => openInspector('process')}><LoaderCircle size={16} aria-hidden /></button></IconHint> : null}
           <IconHint label="工作信息" side="bottom"><button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="查看工作信息" aria-haspopup="dialog" aria-controls={`work-inspector-${work.id}`} aria-expanded={panel === 'info'} onClick={() => openInspector('info')}><Info size={16} aria-hidden /></button></IconHint>
@@ -312,8 +304,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
         </div>
         {browserTaskId && browserOpen && <BrowserWorkspacePanel taskId={browserTaskId} browser={browser}
           obscured={panel !== null || (virtualDesktopOpen && virtualDesktop.expanded)} onClosed={() => browserToggle.current?.focus()} />}
-        {browserTaskId && virtualDesktopOpen && <VirtualDesktopPanel taskId={browserTaskId} desktop={virtualDesktop}
-          onClosed={() => virtualDesktopToggle.current?.focus()} />}
+        {browserTaskId && virtualDesktopOpen && <VirtualDesktopPanel taskId={browserTaskId} desktop={virtualDesktop} />}
 
         {/* 原生模态面板悬浮在工作空间上方，查询组件在关闭时仍保持挂载。 */}
         <dialog

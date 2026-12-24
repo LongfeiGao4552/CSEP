@@ -347,7 +347,7 @@ export function VirtualDesktopSettings() {
           <div className="ent-vd-row">
             <div className="ent-vd-row-text">
               <strong>当前状态与连接测试</strong>
-              <small>开启后可在任意对话直接让 AI 操控，或点击右上角虚拟桌面图标查看画面与接管操作。</small>
+              <small>开启后可在任意对话直接让 AI 操控，任务启动时会自动展开右侧虚拟桌面画面并支持随时「接管操作」。</small>
             </div>
             <div className="ent-vd-actions">
               {state && (
