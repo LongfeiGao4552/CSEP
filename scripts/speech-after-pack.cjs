@@ -12,5 +12,6 @@ module.exports = async (context, env = process.env) => {
   }
   await (await import('./mac-wechat-share.mjs')).afterMacWechatSharePack(context)
   await (await import('./windows-share-assets.mjs')).afterWindowsSharePack(context)
+  await (await import('./virtual-desktop-assets.mjs')).afterVirtualDesktopPack(context, { env })
   await (await import('./stable-native-script-build.mjs')).afterStandardScriptPack(context, env)
 }

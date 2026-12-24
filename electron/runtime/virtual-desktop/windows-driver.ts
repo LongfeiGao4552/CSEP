@@ -51,6 +51,10 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
     return join(this.options.resourcesPath, 'virtual-desktop', 'csep-virtual-desktop.exe')
   }
 
+  private packagedWorkerBinaryPath(): string {
+    return join(this.options.resourcesPath, 'virtual-desktop', 'csep-virtual-desktop-worker.exe')
+  }
+
   private devBinaryDir(): string {
     return join(this.options.userDataDir, 'virtual-desktop-bin')
   }
@@ -83,8 +87,9 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
   private async ensureBinary(): Promise<string> {
     if (this.options.isPackaged) {
       const packaged = this.packagedBinaryPath()
-      if (!existsSync(packaged)) {
-        throw new Error('当前安装包未包含 Windows 虚拟桌面组件。')
+      const packagedWorker = this.packagedWorkerBinaryPath()
+      if (!existsSync(packaged) || !existsSync(packagedWorker)) {
+        throw new Error('当前安装包未包含完整的 Windows 虚拟桌面组件。')
       }
       return packaged
     }

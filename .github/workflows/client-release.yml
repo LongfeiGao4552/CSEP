@@ -182,6 +182,17 @@ jobs:
           test -x "$extension/Contents/MacOS/YuanjiAIWechatShare"
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$extension/Contents/Info.plist" | grep -Fx 'com.apple.share-services'
           codesign --verify --strict "$extension"
+      - name: Verify embedded macOS virtual desktop helper
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          shopt -s nullglob
+          product=$(node -p 'require("./package.json").build.productName')
+          paths=(dist/local/stable/mac*/"$product.app"/Contents/Resources)
+          test "${#paths[@]}" = 1
+          node scripts/virtual-desktop-assets.mjs --verify "$PWD/${paths[0]}" darwin "$TARGET_ARCH"
+          "${paths[0]}/virtual-desktop/csep-virtual-desktop-mac" --probe | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); if (d.helperCompiled !== true) process.exit(1)'
       - name: Exercise signed bundled Python (macOS)
         shell: bash
         run: |
@@ -314,6 +325,13 @@ jobs:
       - run: npm run package:ci:stable:win
       - name: Verify bundled Windows WeChat share target
         run: node scripts/windows-share-assets.mjs --verify "${{ github.workspace }}/dist/local/stable/win-unpacked/resources"
+      - name: Verify bundled Windows virtual desktop helpers
+        run: |
+          $resources = "${{ github.workspace }}/dist/local/stable/win-unpacked/resources"
+          node scripts/virtual-desktop-assets.mjs --verify "$resources" win32 x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $probe = & "$resources/virtual-desktop/csep-virtual-desktop.exe" --probe | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $probe.helperCompiled -ne $true) { throw 'Windows virtual desktop helper probe failed' }
       - name: Exercise bundled Python (Windows)
         env:
           SEP_PYTHON_DEV_RESOURCES: ${{ github.workspace }}/dist/local/stable/win-unpacked/resources
