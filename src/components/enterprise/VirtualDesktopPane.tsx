@@ -1,4 +1,4 @@
-import { Eye, EyeOff, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, Play, RefreshCw, RotateCcw, Send, ShieldCheck, Square, X } from 'lucide-react'
+import { Eye, EyeOff, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, RefreshCw, RotateCcw, Send, ShieldCheck, Square, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { VirtualDesktopAction, VirtualDesktopFrame, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
@@ -118,6 +118,13 @@ export function useVirtualDesktop(taskId?: string) {
     }
   }, [api, connected, open, state?.status, streamActive])
 
+  const hasActiveSession = Boolean(
+    taskId &&
+    state &&
+    state.activeTaskId === taskId &&
+    ['starting', 'running', 'takeover', 'handoff', 'ready'].includes(state.status),
+  )
+
   return {
     available,
     state,
@@ -126,6 +133,7 @@ export function useVirtualDesktop(taskId?: string) {
     expanded,
     busy,
     error,
+    hasActiveSession,
     waiting: state?.status === 'handoff' || state?.status === 'auth_required',
     setStreamActive,
     markInteractiveBurst,
@@ -705,19 +713,7 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
           )}
         </div>
         <div className="ent-vd-stage-bar-right">
-          {!connected ? (
-            state?.enabled ? (
-              <button
-                type="button"
-                className="ent-vd-takeover-btn primary"
-                disabled={busy || state.status === 'starting' || (state.diagnostics !== null && !envReady)}
-                onClick={() => void command({ action: 'start', ...(taskId ? { taskId } : {}) })}
-              >
-                <Play size={13} aria-hidden />
-                {state.status === 'starting' ? '启动中…' : '启动虚拟桌面'}
-              </button>
-            ) : null
-          ) : state?.status === 'takeover' ? (
+          {!connected ? null : state?.status === 'takeover' ? (
             <button
               type="button"
               className="ent-vd-takeover-btn active"

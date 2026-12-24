@@ -363,7 +363,7 @@ export function VirtualDesktopSettings() {
               {isMac && <span className="ent-vd-compat-badge">当前设备</span>}
             </div>
             <ul className="ent-vd-compat-list">
-              <li><strong>系统版本：</strong>macOS 12 及以上（兼容 macOS 11）</li>
+              <li><strong>系统版本：</strong>macOS 12 及以上</li>
               <li><strong>电脑配置：</strong>支持 Apple M 系列芯片与 Intel 芯片，建议 8 GB 及以上内存（16 GB 运行更流畅）</li>
               <li><strong>使用说明：</strong>首次使用需在「系统设置 → 隐私与安全性」中开启「屏幕录制」和「辅助功能」两项权限</li>
             </ul>
