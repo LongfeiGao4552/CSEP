@@ -249,6 +249,7 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
     const proc = spawn(bin, [
       '--width', String(options.width),
       '--height', String(options.height),
+      '--host-pid', String(process.pid),
     ], { stdio: ['pipe', 'pipe', 'pipe'] })
     this.swiftHost = proc
     this.activeMode = 'macos-virtual-display'
@@ -262,7 +263,7 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
         settled = true
         void this.stop()
         reject(new Error('启动 macOS 虚拟显示器超时。'))
-      }, 15_000)
+      }, 20_000)
 
       const onAbort = () => {
         if (settled) return
