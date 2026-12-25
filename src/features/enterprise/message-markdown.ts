@@ -4,6 +4,32 @@ import remarkGfm from 'remark-gfm'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
 import { isStepFile } from '../../shared/result-files'
+import { CLIENT_PRIVACY_ALIAS } from '../../shared/ipc'
+
+export function markPrivacyAliases() {
+  return (tree: Root) => {
+    const visit = (node: Nodes) => {
+      if (!('children' in node) || ['link', 'linkReference'].includes(node.type)) return
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        const child = node.children[i]!
+        if (child.type !== 'text') { visit(child); continue }
+        const parts: Array<{ type: 'text' | 'inlineCode'; value: string }> = []
+        let offset = 0
+        for (const match of child.value.matchAll(new RegExp(CLIENT_PRIVACY_ALIAS, 'g'))) {
+          if (offset < match.index) parts.push({ type: 'text', value: child.value.slice(offset, match.index) })
+          parts.push({ type: 'inlineCode', value: match[0] })
+          offset = match.index! + match[0].length
+        }
+        if (!offset) continue
+        if (offset < child.value.length) parts.push({ type: 'text', value: child.value.slice(offset) })
+        // A direct text child guarantees a phrasing-content parent.
+        const children = node.children as Nodes[]
+        children.splice(i, 1, ...parts)
+      }
+    }
+    visit(tree)
+  }
+}
 
 export const messageRemarkPlugins = [remarkGfm, remarkCjkFriendly]
 

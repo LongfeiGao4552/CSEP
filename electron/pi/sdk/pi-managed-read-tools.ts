@@ -29,7 +29,10 @@ export async function readManagedFileContents(path: string, limit: number, requi
 export function managedReadTools(sdk: PiReadSdk, config: PiAgentSessionConfig, resolveSkill?: ReturnType<typeof bindScheduledSkills>['resolve']) {
   const { createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, defineTool } = sdk
   const cwd = config.workspaceDir
-  const policy = config.toolPolicy!
+  const basePolicy = config.toolPolicy!
+  const policy = basePolicy.protectedAttachmentPaths?.length
+    ? { ...basePolicy, deniedPaths: [...basePolicy.deniedPaths, ...basePolicy.protectedAttachmentPaths] }
+    : basePolicy
   function checked(input: string) {
     const path = managedFilePath(input, policy)
     if (path) return path

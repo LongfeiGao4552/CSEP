@@ -380,6 +380,12 @@ const electronAPI = {
   setWindowTheme: theme => ipcRenderer.invoke(INVOKE_CHANNELS.WINDOW_SET_THEME, theme),
   reportRenderFailure: kind => ipcRenderer.invoke(INVOKE_CHANNELS.WINDOW_RENDER_FAILURE, kind),
   windowClose: command => ipcRenderer.invoke(INVOKE_CHANNELS.WINDOW_CLOSE, command),
+  clientPrivacy: command => ipcRenderer.invoke(INVOKE_CHANNELS.CLIENT_PRIVACY, command),
+  onClientPrivacyNotice: callback => {
+    const handler = (_event: IpcRendererEvent, notice: Parameters<typeof callback>[0]) => callback(notice);
+    ipcRenderer.on(EVENT_CHANNELS.CLIENT_PRIVACY_NOTICE, handler);
+    return () => ipcRenderer.removeListener(EVENT_CHANNELS.CLIENT_PRIVACY_NOTICE, handler);
+  },
   pasteIntoFocusedEditor: () => ipcRenderer.invoke(INVOKE_CHANNELS.WINDOW_PASTE_INTO_FOCUSED_EDITOR),
   onWindowCloseRequested: callback => {
     windowCloseListeners.add(callback);

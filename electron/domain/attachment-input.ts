@@ -41,8 +41,13 @@ export interface AttachmentInputPort {
   resolvePlannerMaterials(scope: TaskOwnerScope, refs: readonly AttachmentRef[]): Promise<PlannerAttachmentMaterial[]>
 }
 
+export interface ConversationAttachmentList {
+  files: ReadonlyArray<{ attachmentId: string; name: string; mediaType: string; messageNumber: number; imageNumber?: number; xlsxAnalysis?: true; pdfVisual?: true }>
+  nextOffset: number | null
+}
+
 export interface ConversationAttachmentReader {
-  list(offset: number): { files: ReadonlyArray<{ attachmentId: string; name: string; mediaType: string; messageNumber: number; imageNumber?: number; xlsxAnalysis?: true; pdfVisual?: true }>; nextOffset: number | null }
+  list(offset: number, signal?: AbortSignal): ConversationAttachmentList
   pdfPage?(attachmentId: string, page: number, signal?: AbortSignal): Promise<PdfPageResult>
   xlsx?(attachmentId: string, query: XlsxQuery, signal?: AbortSignal): Promise<XlsxResult>
   read(attachmentId: string, offset: number, signal?: AbortSignal): Promise<{

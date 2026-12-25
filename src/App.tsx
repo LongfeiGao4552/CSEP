@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { LoginPage } from './pages/LoginPage';
 import { ClientAppPage } from './pages/ClientAppPage';
 import { ToolApprovalDialog } from './components/ToolApprovalDialog';
+import { ClientPrivacyToast } from './components/feedback/ClientPrivacyDialog';
+import type { ClientPrivacyNotice } from './shared/ipc';
 import { InlineFileApprovals, isInlineFileApproval } from './components/enterprise/InlineFileApproval';
 import type { RememberedAccount, ToolAuthorizationRequest } from './shared/types';
 import { useWorkspaceEmployees } from './features/enterprise/use-workspace-employees';
@@ -45,6 +47,15 @@ function AppContent() {
   const logoutPending = useRef(false);
   const employees = useWorkspaceEmployees(authState);
   const [toolApprovalRequests, setToolApprovalRequests] = useState<ToolAuthorizationRequest[]>([]);
+  const [privacyNotice, setPrivacyNotice] = useState<ClientPrivacyNotice | null>(null);
+  useEffect(() => window.electronAPI.onClientPrivacyNotice?.(notice => {
+    if (currentAuth.current && !logoutPending.current) setPrivacyNotice(notice);
+  }), []);
+  useEffect(() => {
+    if (!privacyNotice) return;
+    const timer = window.setTimeout(() => setPrivacyNotice(null), 4200);
+    return () => window.clearTimeout(timer);
+  }, [privacyNotice]);
   const sessionStartedAt = useRef(Infinity);
   const [restoringAuth, setRestoringAuth] = useState(true);
   const [rememberedAccounts, setRememberedAccounts] = useState<RememberedAccount[]>([]);
@@ -85,6 +96,7 @@ function AppContent() {
 
   useEffect(() => window.electronAPI.onAuthenticationRequired(() => {
     if (!currentAuth.current) return;
+    setPrivacyNotice(null);
     currentAuth.current = null;
     feedback.clear();
     setAuthState(null);
@@ -102,6 +114,7 @@ function AppContent() {
   const handleLogout = async () => {
     if (logoutPending.current) return;
     logoutPending.current = true;
+    setPrivacyNotice(null);
     const session = currentAuth.current;
     try {
       const result = await window.electronAPI.logout();
@@ -142,6 +155,7 @@ function AppContent() {
       onRemoveRoot={id => { void skillImport.removeRoot(id); }} onCancel={() => { void skillImport.cancel(); }}
       onRevoke={(id, instanceId) => { void skillImport.revoke(id, instanceId); }} onCheckForUpdate={() => { void update.check(); }} />}
     {toolApprovalRequests.filter(request => !isInlineFileApproval(request.toolName) && !isEmbeddedBrowserHandoff(request)).map(request => <Approval key={request.requestId} request={request} onResolve={resolveApproval} />)}
+    {authState && <ClientPrivacyToast notice={privacyNotice} />}
   </>;
 }
 

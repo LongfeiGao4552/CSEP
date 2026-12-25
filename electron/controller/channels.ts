@@ -231,6 +231,7 @@ export const INVOKE_CHANNELS = {
   WINDOW_SET_THEME: 'window:set-theme',
   WINDOW_RENDER_FAILURE: 'window:render-failure',
   WINDOW_CLOSE: 'window:close-command',
+  CLIENT_PRIVACY: 'privacy:local-settings',
   WINDOW_PASTE_INTO_FOCUSED_EDITOR: 'window:paste-into-focused-editor',
 } as const
 
@@ -245,6 +246,7 @@ export const EVENT_CHANNELS = {
   BROWSER_WORKSPACE_CHANGED: 'browser-workspace:changed',
   WINDOW_EXPANDED_CHANGED: 'window:expanded-changed',
   WINDOW_CLOSE_REQUESTED: 'window:close-requested',
+  CLIENT_PRIVACY_NOTICE: 'privacy:notice',
   SKILL_IMPORT_STATE_CHANGED: 'skill-import:state-changed',
   WECHAT_SHARE_AVAILABLE: 'wechat-share:available',
   UPDATE_STATE_CHANGED: 'update:state-changed',

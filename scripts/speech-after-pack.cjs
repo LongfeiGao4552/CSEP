@@ -2,6 +2,7 @@ module.exports = async (context, env = process.env) => {
   await (await import('./mac-icon.mjs')).afterMacIconPack(context)
   await (await import('./connector-assets.mjs')).afterConnectorPack(context)
   await (await import('./speech-packaging.mjs')).afterPack(context)
+  await (await import('./privacy-ner-packaging.mjs')).afterPrivacyNerPack(context)
   await (await import('./office-assets.mjs')).afterOfficePack(context)
   await (await import('./local-media-assets.mjs')).afterLocalMediaPack(context)
   await (await import('./bash-runtime-packaging.mjs')).afterBashRuntimePack(context)

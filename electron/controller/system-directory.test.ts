@@ -1,4 +1,6 @@
 import { describe, it } from 'node:test'
+import { EventEmitter } from 'node:events'
+import { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias } from '../../src/shared/ipc'
 import * as assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
@@ -25,7 +27,7 @@ interface TestRoute {
 
 // Run the actual route with the native dialog replaced; Node cannot load Electron UI APIs.
 function harness(result = { canceled: false, filePaths: [join(process.cwd(), 'selected')] }, platform = 'win32',
-  saveResult: { canceled: boolean; filePath?: string } = { canceled: true }) {
+  saveResult: { canceled: boolean; filePath?: string } = { canceled: true }, overrides: Record<string, unknown> = {}) {
   const calls: Array<{ defaultPath?: string; properties: string[] }> = []
   const saveCalls: string[] = []
   const exports: { systemRoutes?: TestRoute[]; systemListeners?: Listener[] } = {}
@@ -47,6 +49,8 @@ function harness(result = { canceled: false, filePaths: [join(process.cwd(), 'se
     '../../../src/shared/file-storage': { fileStorageCommand },
     '../../../src/shared/windows-wechat-share-contracts': { windowsWechatShareStatusSchema },
     '../../common/window-layout': windowLayout,
+    '../../../src/shared/ipc': { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias },
+    '../../pi/sdk/client-privacy': {},
     '../channels': { INVOKE_CHANNELS, SEND_CHANNELS },
     '../router': {
       NO_INPUT: z.undefined(),
@@ -54,7 +58,8 @@ function harness(result = { canceled: false, filePaths: [join(process.cwd(), 'se
       listener: (channel: string, schema: z.ZodType, handle: Listener['handle'], options: { trustedMainFrame?: boolean }) => ({ channel, schema, handle, ...options }),
     },
   }
-  runInNewContext(compiled, { exports, process: { platform }, require: (name: string) => {
+  Object.assign(imports, overrides)
+  runInNewContext(compiled, { exports, process: { platform }, setTimeout, clearTimeout, require: (name: string) => {
     assert.ok(name in imports, 'unexpected route dependency: ' + name)
     return imports[name]
   } })
@@ -152,6 +157,119 @@ describe('native window theme IPC', () => {
       assert.equal(background, windowLayout.WINDOW_THEME_COLORS.dark.background)
     }
   })
+})
+
+for (const scenario of [
+  { name: 'parent center and login change', anchor: undefined, x: -560, y: 285 },
+  { name: 'chat center and close button', anchor: { x: 0.65, y: 0.55 }, x: -380, y: 315 },
+  { name: 'edge anchor clamped to the parent and viewer loses focus', anchor: { x: 1, y: 0 }, x: -160, y: 120 },
+]) it(`positions and closes the isolated credential viewer: ${scenario.name}`, async () => {
+  const fixture = 'synthetic-credential-fixture:' + 'x'.repeat(4096 - 'synthetic-credential-fixture:'.length)
+  const scripts: string[] = []
+  let active = true
+  let loginChanged = () => {}
+  let unsubscribed = false
+  let clickClose!: () => void
+  const valueNode = { textContent: '' }
+  const statusNode = { textContent: '', style: { display: '' } }
+  const panel = { style: { visibility: '' } }
+  const closingSteps: string[] = []
+  let viewer!: Viewer
+  let shown!: () => void
+  const ready = new Promise<void>(resolve => { shown = resolve })
+  class Viewer extends EventEmitter {
+    url = ''
+    destroyed = false
+    bounds?: Electron.Rectangle
+    webContents = Object.assign(new EventEmitter(), {
+      setWindowOpenHandler(handler: () => unknown) { assert.equal((handler() as { action: string }).action, 'deny') },
+      executeJavaScript(source: string): Promise<void> {
+        scripts.push(source)
+        const closeButton = { addEventListener(_type: string, click: () => void) { clickClose = click }, focus() {} }
+        runInNewContext(source, { document: {
+          getElementById: (id: string) => id === 'close' ? closeButton : id === 'value-status' ? statusNode : valueNode,
+          querySelector: () => panel,
+          set title(title: string) {
+            assert.equal(valueNode.textContent, '')
+            assert.equal(panel.style.visibility, 'hidden')
+            viewer.webContents.emit('page-title-updated', { preventDefault() { closingSteps.push('prevent-title') } }, title)
+          },
+        } })
+        return Promise.resolve()
+      },
+    })
+    constructor(readonly options: Electron.BrowserWindowConstructorOptions) { super(); viewer = this }
+    async loadURL(url: string) { this.url = url }
+    isDestroyed() { return this.destroyed }
+    setBounds(bounds: Electron.Rectangle) { this.bounds = bounds }
+    visible = false
+    isVisible() { return this.visible }
+    show() { this.visible = true; shown() }
+    hide() { this.visible = false; closingSteps.push('hide'); this.emit('blur') }
+    destroy() { closingSteps.push('destroy'); this.destroyed = true; this.emit('closed') }
+  }
+  const { routes } = harness(undefined, 'linux', undefined, {
+    electron: { BrowserWindow: Viewer, nativeTheme: { shouldUseDarkColors: false } },
+    '../../pi/sdk/client-privacy': {
+      async revealClientPrivacyMapping(_alias: string, show: (value: string, current: () => boolean) => Promise<void>) {
+        await show(fixture, () => active)
+        return { revealStatus: 'shown-locally' }
+      },
+    },
+  })
+  const parent = Object.assign(new EventEmitter(), { isDestroyed: () => false, isFocused: () => true,
+    getContentBounds: () => ({ x: -960, y: 120, width: 1200, height: 600 }), setBackgroundColor() {} })
+  const ctx = { window: () => parent, backend: { currentScope: () => ({}), authSession: {
+    subscribeAccessToken(callback: () => void) { loginChanged = callback; return () => { unsubscribed = true } },
+  } } }
+  const theme = routes.find(entry => entry.channel === INVOKE_CHANNELS.WINDOW_SET_THEME)!
+  await theme.handle(ctx, theme.schema.parse('dark'))
+  const route = routes.find(entry => entry.channel === INVOKE_CHANNELS.CLIENT_PRIVACY)!
+  const alias = '[[SEP_CREDENTIAL_0123456789abcdef_0123456789ab]]'
+  assert.equal(route.schema.safeParse({ type: 'reveal', alias, anchor: { x: 2, y: 0 } }).success, false)
+  const input = route.schema.parse({ type: 'reveal', alias, anchor: scenario.anchor })
+  const result = route.handle(ctx, input)
+  await Promise.race([ready, result.then(() => assert.fail('viewer did not open'))])
+  assert.equal(viewer.options.width, 400)
+  assert.equal(viewer.options.x, scenario.x)
+  assert.equal(viewer.options.y, scenario.y)
+  assert.equal(viewer.options.center, undefined)
+  assert.deepEqual({ ...viewer.bounds }, { x: scenario.x, y: scenario.y, width: 400, height: 270 })
+  assert.equal(viewer.options.frame, false)
+  assert.equal(viewer.options.modal, false)
+  assert.equal(viewer.options.webPreferences?.sandbox, true)
+  assert.equal(viewer.options.webPreferences?.nodeIntegration, false)
+  assert.equal(viewer.options.webPreferences?.preload, undefined)
+  const document = decodeURIComponent(viewer.url.slice(viewer.url.indexOf(',') + 1))
+  assert.match(document, /data-theme="dark"/)
+  assert.match(document, /default-src 'none'/)
+  assert.doesNotMatch(document, /aria-modal="true"/)
+  assert.ok(!document.includes(fixture))
+  assert.equal(scripts.length, 1)
+  assert.equal(valueNode.textContent, fixture)
+  assert.equal(statusNode.textContent, '')
+  assert.equal(statusNode.style.display, 'none')
+  viewer.webContents.emit('page-title-updated', { preventDefault() { assert.fail('ordinary title was intercepted') } }, '查看凭证原值')
+  assert.equal(viewer.visible, true)
+  await assert.rejects(() => route.handle(ctx, input), { code: 'INVALID_STATE' })
+  if (scenario.anchor?.x === 0.65) {
+    clickClose()
+    assert.equal(valueNode.textContent, '')
+    assert.equal(panel.style.visibility, 'hidden')
+    assert.deepEqual(closingSteps, ['prevent-title', 'hide', 'destroy'])
+    assert.equal(viewer.destroyed, true)
+  } else if (scenario.anchor) {
+    viewer.emit('blur')
+    assert.deepEqual(closingSteps, ['hide', 'destroy'])
+    assert.equal(viewer.destroyed, true)
+  } else {
+    active = false
+    loginChanged()
+  }
+  const response = await result
+  assert.equal(viewer.destroyed, true)
+  assert.equal(unsubscribed, true)
+  assert.equal(JSON.stringify(response), '{"success":true,"data":{"revealStatus":"shown-locally"}}')
 })
 
 describe('directory selection IPC', () => {

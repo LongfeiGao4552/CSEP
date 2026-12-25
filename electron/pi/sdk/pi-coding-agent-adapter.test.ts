@@ -438,6 +438,7 @@ async function mediaSession(
   continueSession?: (session: Awaited<ReturnType<PiCodingAgentAdapter['createSession']>>) => Promise<void>,
   includeImage = false,
   prompt = 'Run the requested operation.',
+  turnContext?: string,
 ) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'sep-pi-media-'))
   await prepare?.(root)
@@ -488,8 +489,9 @@ async function mediaSession(
       ...(overrides.toolPolicy ? { toolPolicy: { ...overrides.toolPolicy, workspaceDir: root } } : {}),
     })
     session.subscribe(event => events.push(event))
-    await session.prompt(prompt, includeImage ? {
-      images: [{ type: 'image', data: 'aW1hZ2UtZGF0YQ==', mimeType: 'image/png' }],
+    await session.prompt(prompt, includeImage || turnContext ? {
+      ...(includeImage ? { images: [{ type: 'image', data: 'aW1hZ2UtZGF0YQ==', mimeType: 'image/png' }] as const } : {}),
+      turnContext,
     } : undefined)
     await continueSession?.(session)
     return { bodies, executions, approvals, literalPrompt, events }
@@ -864,6 +866,32 @@ print('Report written')`
 })
 
 describe('conversation attachments through the real Pi SDK', () => {
+  it('sends only the protected text copy on initial dispatch and tool read', async () => {
+    const { createConversationAttachmentPrivacy, prepareConversationAttachments } = await import('../../runtime/conversation-attachments')
+    const body = '客户姓名：林小禾\n手机号：13900001234\n订单号：ORDER-001'
+    const file = { attachmentId: 'protected-attachment', sha256: 'a'.repeat(64), displayName: '林小禾.txt',
+      mediaType: 'text/plain', byteLength: Buffer.byteLength(body), extractionStatus: 'ready', extractedText: body, readPath: '/local/林小禾.txt',
+      originalFile: { path: '/source/林小禾.txt', identity: 'fixture-id' } }
+    const signal = new AbortController().signal
+    const privacy = createConversationAttachmentPrivacy(signal, async () => ({ enabled: true, nerEnabled: false,
+      types: ['person', 'phone'], nerStatus: 'missing', modelConfigured: false, mappingAvailable: false }))
+    const { reader } = await prepareConversationAttachments({ current: [file], messages: [], taskId: 'fixture',
+      scope: { memberId: 'member', enterpriseId: 'enterprise' }, canRead: () => true, assertActive: s => s?.throwIfAborted(), allowsImages: false, privacy,
+      store: { describeTaskInputs: async () => [], resolvePlannerMaterials: async () => [],
+        resolveTaskInputs: async () => ({ attachments: [file], images: [], digest: '' }) } })
+    const context = await privacy.inlineContext([file])
+    const call = { name: 'conversation_attachment', input: { operation: 'read', attachmentId: file.attachmentId } }
+    const { bodies } = await mediaSession({ conversationAttachments: reader, mediaTools: undefined }, call,
+      undefined, undefined, undefined, false, '请查看附件。', context)
+    assert.equal(bodies.length, 2)
+    for (const request of bodies) assert.doesNotMatch(JSON.stringify(request), /林小禾|13900001234/u)
+    assert.match(JSON.stringify(bodies[0]), /\[\[SEP_PERSON_[a-f0-9_]+\]\]/u)
+    const result = JSON.parse(messageText(bodies[1].messages.find(message => message.role === 'tool')!.content))
+    assert.equal(result.readOnlyPath, `@attachment/${file.attachmentId}`)
+    assert.match(result.text, /\[\[SEP_PHONE_[a-f0-9_]+\]\].*ORDER-001/su)
+    assert.equal(file.extractedText, body)
+  })
+
   it('advertises only the scoped reader and returns the selected document to the model', async () => {
     const conversationAttachments: NonNullable<PiAgentSessionConfig['conversationAttachments']> = {
       list: () => ({ files: [{ attachmentId: 'attachment-doc', name: 'notes.txt', mediaType: 'text/plain', messageNumber: 1 }], nextOffset: null }),

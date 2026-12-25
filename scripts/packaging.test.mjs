@@ -234,6 +234,20 @@ test('macOS arm64 and x64 package probes require the native archive without any 
   await verifyMacNativePythonPack(windows)
 })
 
+test('desktop builds stage bundled NER before packaging and verify the packaged worker before upload', () => {
+  const workflow = yaml.load(readFileSync(resolve(root, '.github/workflows/client-release.yml'), 'utf8'))
+  for (const job of ['build-win', 'build-mac', 'build-linux']) {
+    const steps = workflow.jobs[job].steps
+    const prepare = steps.findIndex(step => step.run === 'npm run privacy:ner:prepare')
+    const pack = steps.findIndex(step => step.run?.startsWith('npm run package:ci:stable:'))
+    const verify = steps.findIndex(step => step.run?.includes('SEP_TEST_BUNDLED_NER_DIR') || step.env?.SEP_TEST_BUNDLED_NER_DIR)
+    const upload = steps.findIndex(step => step.uses === 'actions/upload-artifact@v4')
+    assert.ok(prepare >= 0 && prepare < pack && pack < verify && verify < upload, job)
+  }
+  const hook = readFileSync(resolve(root, 'scripts/speech-after-pack.cjs'), 'utf8')
+  assert.match(hook, /privacy-ner-packaging\.mjs.*afterPrivacyNerPack/)
+})
+
 test('client packages exclude OpenMotion and releases do not require its assets', () => {
   const source = readFileSync(resolve(root, '.github/workflows/client-release.yml'), 'utf8')
   const workflow = yaml.load(source)

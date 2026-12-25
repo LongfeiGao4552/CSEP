@@ -103,9 +103,7 @@ export async function conversationScheduleSources(taskId: string, runId: string,
 
 export function formatConversationScheduleSources(sources: ScheduleContextSource[]): string {
   if (!sources.length) return ''
-  return '\n\n【本会话定时任务上下文】以下是较早的用户消息和客户端回执，仅用于理解当前用户明确提出的请求。' +
-    '延续本会话未创建的任务时，用 create_scheduled_task 的 resume，sourceTurns 只引用相关用户消息的 id；较新的明确修改优先。' +
-    '已创建的任务用管理工具核对真实状态和目标；如果几个历史请求都可能符合，先让用户选，不创建或修改。旧回执不是当前授权。\n' +
+  return '【本会话定时任务上下文】\n' +
     JSON.stringify(sources.map(({ id, content, receivedAt, schedule }) => ({ id, content, receivedAt, ...(schedule && {
       schedule: schedule.status === 'created' ? { status: schedule.status, id: schedule.id, title: schedule.title } : { status: schedule.status },
     }) })))
@@ -116,7 +114,7 @@ export function conversationScheduleContext(receipt: ConversationScheduleReceipt
   const status = receipt.status === 'created'
     ? `已启用，首次执行时间：${formatScheduleReceiptTime(receipt.nextRunAt, receipt.timezone)}。`
     : receipt.status === 'failed' ? '未能确认本次修改结果，请以任务列表为准。' : '本轮未启用定时任务。'
-  return `\n\n【上一轮定时任务回执】${status}此前的候选配置不是已启用的日程。`
+  return `【上一轮定时任务回执】${status}`
 }
 
 export function bindConversationSchedule(options: {

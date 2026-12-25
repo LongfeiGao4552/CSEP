@@ -1,4 +1,4 @@
-import { knowledgeRequestSchema, type KnowledgeData, type KnowledgeRequest } from '../../src/shared/knowledge-contracts'
+import { KNOWLEDGE_MAX_FILE_BYTES, knowledgeRequestSchema, type KnowledgeData, type KnowledgeRequest } from '../../src/shared/knowledge-contracts'
 import { KnowledgeApiError, type KnowledgeApiPort } from '../common/platform/knowledge-api'
 import { AppError } from '../errors/app-error'
 import { requireScope, type ScopeSource } from './scope-guard'
@@ -6,9 +6,18 @@ import { randomUUID } from 'node:crypto'
 import { knowledgeSelectionSchema } from '../../src/shared/knowledge-selection'
 import type { KnowledgeSearchRequest } from '../common/knowledge-context'
 
-interface Options { scope: ScopeSource; api: KnowledgeApiPort; onAuthenticationRequired?: () => void }
+type DocumentFile = Extract<KnowledgeRequest, { action: 'prepareDocument' }>['file']
+type PreparedText = Omit<KnowledgeData<'prepareDocument'>, 'draftId' | 'filename'>
+interface Options {
+  scope: ScopeSource; api: KnowledgeApiPort; onAuthenticationRequired?: () => void
+  prepareDocument?: (file: DocumentFile, signal: AbortSignal) => Promise<PreparedText>
+  privacyEnabled?: () => Promise<boolean>
+}
+type Draft = { kbId: string; docId?: string; owner: string; expires: number; file: DocumentFile }
 export class KnowledgeService {
   private readonly active = new Map<string, AbortController>()
+  private readonly drafts = new Map<string, Draft>()
+  private preparingDocument = false
   private generation = 0
   constructor(private readonly options: Options) {}
 
@@ -80,7 +89,48 @@ export class KnowledgeService {
     }
     try {
       if (signal.aborted) throw new KnowledgeApiError(499)
-      const result = await this.options.api.execute(request, signal)
+      if ((request.action === 'uploadDocument' || request.action === 'replaceDocument') && request.allowOriginal !== true) {
+        throw new KnowledgeApiError(400, 'LOCAL_DOCUMENT_ONLY')
+      }
+      const now = Date.now()
+      for (const [id, draft] of this.drafts) if (draft.expires <= now) this.drafts.delete(id)
+      const ownerKey = JSON.stringify([owner.enterpriseId, owner.memberId])
+      const requirePrivacy = async (): Promise<void> => {
+        if ((await this.options.privacyEnabled?.()) === false) throw new KnowledgeApiError(409, 'DOCUMENT_PRIVACY_DISABLED')
+        if (!sameOwner()) throw new AppError('AUTH_REQUIRED')
+        signal.throwIfAborted()
+      }
+      if (request.action === 'prepareDocument') {
+        await requirePrivacy()
+        if (!this.options.prepareDocument) throw new KnowledgeApiError(422, 'DOCUMENT_REDACTION_INCOMPLETE')
+        if (this.preparingDocument) throw new AppError('RATE_LIMITED')
+        this.preparingDocument = true
+        try {
+          const prepared = await this.options.prepareDocument(request.file, signal)
+          await requirePrivacy()
+          const draftId = randomUUID()
+          const filename = `脱敏文档-${draftId.slice(0, 8)}.md`
+          const bytes = new TextEncoder().encode(prepared.markdown)
+          if (bytes.byteLength > KNOWLEDGE_MAX_FILE_BYTES) throw new KnowledgeApiError(413)
+          while (this.drafts.size >= 16) this.drafts.delete(this.drafts.keys().next().value!)
+          this.drafts.set(draftId, { kbId: request.kbId, docId: request.docId, owner: ownerKey, file: { filename, bytes }, expires: Date.now() + 30 * 60_000 })
+          return { ...prepared, draftId, filename } as KnowledgeData<R['action']>
+        } finally { this.preparingDocument = false }
+      }
+      let outbound: KnowledgeRequest = request
+      if (request.action === 'uploadPreparedDocument' || request.action === 'replacePreparedDocument') {
+        await requirePrivacy()
+        const draft = this.drafts.get(request.draftId)
+        const target = request.action === 'replacePreparedDocument' ? request.docId : undefined
+        if (!draft || draft.owner !== ownerKey || draft.kbId !== request.kbId || draft.docId !== target) {
+          throw new KnowledgeApiError(422, 'DOCUMENT_DRAFT_EXPIRED')
+        }
+        const confirmed = { requestId: request.requestId, kbId: request.kbId, idempotencyKey: request.idempotencyKey, file: draft.file }
+        outbound = request.action === 'replacePreparedDocument'
+          ? { ...confirmed, action: 'replaceDocument', docId: request.docId, etag: request.etag }
+          : { ...confirmed, action: 'uploadDocument' }
+      }
+      const result = await this.options.api.execute(outbound, signal)
       if (!sameOwner()) throw new AppError('AUTH_REQUIRED')
       signal.throwIfAborted()
       return result as KnowledgeData<R['action']>
@@ -95,6 +145,7 @@ export class KnowledgeService {
   }
   clear(): void {
     this.generation++
+    this.drafts.clear()
     for (const controller of this.active.values()) controller.abort()
     // Entries are released in their owners' finally blocks, preventing duplicate-ID races.
   }

@@ -309,6 +309,11 @@ class BackendRuntime {
     this.knowledge = new KnowledgeService({
       scope: this,
       api: new KnowledgeApi({ getAccessToken: force => this.authSession.getValidAccessToken(force) }),
+      privacyEnabled: async () => (await (await import('../pi/sdk/client-privacy')).clientPrivacySettings()).enabled,
+      prepareDocument: async (file, signal) => {
+        const { prepareKnowledgeMarkdown } = await import('../runtime/knowledge-document-privacy')
+        return prepareKnowledgeMarkdown(file, await this.attachmentExtractionRuntime.get(), signal)
+      },
       onAuthenticationRequired: () => this.invalidateAuthentication(),
     })
     this.authSession.subscribeAccessToken(token => { if (token === null) this.knowledge.clear() })

@@ -10,6 +10,7 @@ import { SpeechSettings } from '../speech/SpeechSettings'
 import { DefaultModelSettings } from './DefaultModelSettings'
 import { DefaultConversationPermissionSettings } from './DefaultConversationPermissionSettings'
 import { WindowCloseSettings } from './WindowCloseSettings'
+import { ClientPrivacySettings } from './ClientPrivacySettings'
 import { FileStorageSettings } from './FileStorageSettings'
 import { MultimediaSettings } from './MultimediaSettings'
 import { MacWechatShareSettings } from './MacWechatShareSettings'
@@ -83,6 +84,7 @@ export function ProfileSettingsDialog({
     permissions: <DefaultConversationPermissionSettings />,
     models: <DefaultModelSettings models={models} />,
     window: <WindowCloseSettings />,
+    privacy: <ClientPrivacySettings />,
     workspace: <FileStorageSettings />,
     multimedia: <MultimediaSettings />,
     password: <AccountPasswordSettings />,

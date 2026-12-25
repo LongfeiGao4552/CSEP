@@ -108,8 +108,10 @@ for (const kind of ['general', 'employee'] as const) {
           return { generationStatus: 'SUCCEEDED', saveStatus: 'SAVED', assets: [{ localAssetId: 'saved-output', source: 'output', status: 'SAVED' }] }
         } } }, async waitForRun() { delivered = true }, async stopTask() { mediaStops++ } },
         createWorker: options => ({
-          async run(prompt) {
-            promptSeen = prompt
+          async run(userPrompt) {
+            promptSeen = userPrompt
+            assert.doesNotMatch(userPrompt, /【文件保存与交付】|【媒体成果交付】/)
+            const prompt = options.context.fixedSystemPrompt ?? ''
             const { taskId, toolPolicy, browserArtifactTaskId, browserProfileScopeDir } = options.context
             assert.equal(toolPolicy?.fileAccess, 'workspace')
             assert.equal(browserArtifactTaskId, directoryStatus === 'ready' ? taskId : undefined)
@@ -213,31 +215,29 @@ test('general chat preserves selected model, permissions and history across turn
       return videoTools
     }, async stopTask() {}, async waitForRun() { completedMedia.push('video') } },
     createWorker: options => ({
-      async run(prompt) {
+      async run(prompt, turnContext) {
         contexts.push(options.context)
-        assert.match(prompt, new RegExp(`成果/${options.context.taskId}`))
-        assert.match(prompt, /遵从用户指定的交付形式/)
-        assert.match(prompt, /用户明确只需对话回复时不生成文件/)
-        assert.match(prompt, /本轮形成包含多项建议、对比、测算或执行步骤的方案、分析、报告、清单等成体系内容时，必须保存为文件，无需用户另行要求/)
-        assert.match(prompt, /草案或信息待补充也应保存并注明/)
-        assert.match(prompt, /未指定格式的文本成果默认使用 Markdown/)
-        assert.match(prompt, /先保存完整内容，最终答复只给大致摘要和实际文件位置/)
-        assert.match(prompt, /简单问答、零散建议和状态反馈直接在对话中回答/)
-        assert.match(prompt, /检索或工具调用本身不触发文档生成/)
-        assert.match(prompt, /已有图片、视频或其他文件成果时直接交付，除非用户要求，不额外生成过程记录或说明文件/)
-        assert.match(prompt, /只报告实际保存成功的文件/)
-        assert.match(prompt, /保存失败时如实说明/)
+        const rules = options.context.fixedSystemPrompt ?? ''
+        assert.match(turnContext ?? '', new RegExp(`成果/${options.context.taskId}`))
+        assert.ok(!rules.includes(options.context.taskId))
+        assert.doesNotMatch(prompt, /【文件保存与交付】|【本会话成果目录】|【媒体成果交付】/)
+        assert.match(rules, /遵从用户指定的交付形式/)
+        assert.match(rules, /用户明确只需对话回复时不生成文件/)
+        assert.match(rules, /本轮形成包含多项建议、对比、测算或执行步骤的方案、分析、报告、清单等成体系内容时，必须保存为文件，无需用户另行要求/)
+        assert.match(rules, /草案或信息待补充也应保存并注明/)
+        assert.match(rules, /未指定格式的文本成果默认使用 Markdown/)
+        assert.match(rules, /先保存完整内容，最终答复只给大致摘要和实际文件位置/)
+        assert.match(rules, /简单问答、零散建议和状态反馈直接在对话中回答/)
+        assert.match(rules, /检索或工具调用本身不触发文档生成/)
+        assert.match(rules, /已有图片、视频或其他文件成果时直接交付，除非用户要求，不额外生成过程记录或说明文件/)
+        assert.match(rules, /只报告实际保存成功的文件/)
+        assert.match(rules, /保存失败时如实说明/)
         assert.doesNotMatch(prompt, /只要本轮进行了新闻或资料检索，也要保存检索结果 Markdown|形成了值得留存的方案、分析、总结、清单或说明/)
-        assert.ok(['first', 'second', 'third'].some(text => prompt.startsWith(`${text}\n\n`)))
-        assert.doesNotMatch(prompt, /当前通用助手没有账号主体的图片\/视频生成授权/)
-        assert.match(prompt, /优先使用当前会话已提供的图片\/视频工具/)
-        assert.match(prompt, /不能静默以脚本合成替代/)
-        assert.match(prompt, /未指定的常规规格由模型.*本轮直接执行/)
-        assert.match(prompt, /不要仅为确认.*追加一轮对话/)
-        assert.match(prompt, /分别判断提交、生成、平台文件、本地保存和费用/)
-        assert.match(prompt, /费用待核对不等于仍在生成，未知金额不等于免费/)
-        assert.match(prompt, /同一项提交异常后不得自行再次生成，先查询原 jobId；其他独立任务可以继续/)
-        assert.match(prompt, /不得用新 ID 绕过原任务的提交不明状态/)
+        assert.ok(['first', 'second', 'third'].includes(prompt))
+        assert.match(rules, /分别判断提交、生成、平台文件、本地保存和费用/)
+        assert.match(rules, /费用待核对不等于仍在生成，未知金额不等于免费/)
+        assert.match(rules, /同一项提交异常后不得自行再次生成，先查询原 jobId；其他独立任务可以继续/)
+        assert.match(rules, /不得用新 ID 绕过原任务的提交不明状态/)
         assert.equal(options.context.mediaTools, mediaTools)
         assert.equal(options.context.videoTools, videoTools)
         await options.context.mediaTools.execute('media_generate_image', {})
@@ -331,10 +331,13 @@ test('general chat passes a retryable artifact destination to the tool policy an
       async scan() { throw new Error('scan unavailable') },
     },
     createWorker: options => ({
-      async run(prompt) {
-        promptSeen = prompt
+      async run(userPrompt, turnContext) {
+        promptSeen = userPrompt
+        const prompt = options.context.fixedSystemPrompt ?? ''
+        assert.doesNotMatch(userPrompt, /【文件保存与交付】|【本会话成果目录】/)
+        assert.match(turnContext ?? '', /【本会话成果目录】/)
         assert.deepEqual(options.context.toolPolicy?.conversationOutput, { status: 'retryable', relativePath: `成果/${options.context.taskId}` })
-        assert.match(prompt, /用户明确指定位置时，传入指定路径/)
+        assert.match(prompt, /用户明确要求将新建文本文件保存到指定位置/)
         assert.doesNotMatch(prompt, /请尝试在工作目录下创建|只能使用这个固定路径|不要改用其他目录/)
         assert.match(prompt, /遵从用户指定的交付形式/)
         assert.match(prompt, /用户明确只需对话回复时不生成文件/)

@@ -284,7 +284,7 @@ for (const scenario of ['contextual-login', 'contextual-login-cancel', 'contextu
       } })
     let creations = createService()
     let sourceRunId: string | undefined
-    const workerPrompts: string[] = [], submissions: ScheduledCreationRequest[] = []
+    const workerPrompts: string[] = [], workerTurnContexts: string[] = [], submissions: ScheduledCreationRequest[] = []
     const schedulesReadyToEnable: ScheduleInput[] = []
     const approvals: Parameters<NonNullable<ConstructorParameters<typeof TaskRuntime>[0]['onApprovalRequest']>>[0][] = []
     const mutations: ScheduleManagementReceipt[] = []
@@ -331,8 +331,11 @@ for (const scenario of ['contextual-login', 'contextual-login-cancel', 'contextu
         contextScriptCalls++
         return { state: 'reaped', execution: { status: 'finished', exitCode: 0, stdout: '', stderr: '', truncated: false } }
       }) : undefined,
-      createWorker: options => ({ async run(prompt) {
+      createWorker: options => ({ async run(prompt, turnContext) {
         workerPrompts.push(prompt)
+        workerTurnContexts.push(turnContext ?? '')
+        assert.doesNotMatch(prompt + (turnContext ?? ''), /创建涉及网站后台的定时任务前/)
+        if (website) assert.match(options.context.fixedSystemPrompt ?? '', /创建涉及网站后台的定时任务前/)
         const userText = prompt.split('\n', 1)[0]
         const file = join(options.context.sessionDir, 'fixture.jsonl')
         await fs.mkdir(options.context.sessionDir, { recursive: true })
@@ -352,7 +355,7 @@ for (const scenario of ['contextual-login', 'contextual-login-cancel', 'contextu
               input: { target: { fromConversation: true }, time: { kind: 'cron', expression: userText.includes('19点') ? '0 19 * * *' : '0 20 * * *' } } }))
           } else if (noDraft && ['重启这个草稿，并把时间改为18:00', '按最初要求创建'].includes(userText)) {
             assert.ok(sourceRunId)
-            assert.ok(prompt.includes(original) && prompt.includes(sourceRunId), 'Model receives original user text and its source ID')
+            assert.ok(turnContext?.includes(original) && turnContext.includes(sourceRunId), 'Model receives original user text and its source ID in this turn only')
             if (userText.startsWith('重启')) {
               const { executePython, executePowerShell, scriptLifetime } = options.context
               assert.ok(executePython && scriptLifetime)
@@ -632,7 +635,8 @@ for (const scenario of ['contextual-login', 'contextual-login-cancel', 'contextu
       assert.equal(snapshot.definitions[0]!.enabled, true)
       assert.equal(snapshot.definitions[0]!.nextRunAt, now + 7200000)
       await reply('几点执行？'); await idle()
-      assert.match(workerPrompts.at(-1)!, /已启用，首次执行时间：.*10:00/)
+      assert.doesNotMatch(workerPrompts.at(-1)!, /已启用，首次执行时间/)
+      assert.match(workerTurnContexts.at(-1)!, /已启用，首次执行时间：.*10:00/)
     }
     const replay = await creations.submitConversation(submissions[1]!, { signal: new AbortController().signal, receivedAt: now, conversationId: chat.id, approve: forbidden })
     assert.equal(replay.status, scenario === 'deny' ? 'needs_confirmation' : 'created')

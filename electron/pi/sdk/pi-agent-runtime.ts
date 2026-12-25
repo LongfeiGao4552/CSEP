@@ -22,7 +22,8 @@ export interface PiAgentSession {
   getSettledResponse?(): { text: string; stopReason?: string }
   getContextCheckpoint?(): string | null
   restoreContextCheckpoint?(checkpoint: string | null): Promise<void>
-  prompt(text: string, options?: { images?: readonly { type: 'image'; data: string; mimeType: string }[]; scriptSummary?: { jobId: string } }): Promise<void>
+  /** turnContext enriches only the outgoing copy and is never appended to the Pi history. */
+  prompt(text: string, options?: { images?: readonly { type: 'image'; data: string; mimeType: string }[]; scriptSummary?: { jobId: string }; turnContext?: string }): Promise<void>
   abort(): Promise<void>
   subscribe(listener: (event: PiAgentEvent) => void): () => void
   dispose(): Promise<void>
@@ -71,6 +72,10 @@ export interface PiAgentSessionConfig {
   onPlanSubmission?: (submission: PlanSubmission) => void
   scheduledPlanSubmission?: boolean
   gatewayUrl: string
+  /** Task correlation for the personal SEP loopback gateway only. */
+  privacyTaskId?: string
+  /** Host-owned in-memory privacy state for a shared desktop conversation. */
+  prepareClientPrivacy?: ReturnType<typeof import('./client-privacy').createClientPrivacySession>
   workspaceDir: string
   agentDir: string
   sessionDir: string
@@ -87,6 +92,8 @@ export interface PiAgentSessionConfig {
   mediaTools?: import('../../domain/media-tools').MediaHostTools
   videoTools?: import('../../domain/video-tools').VideoHostTools
   conversationAttachments?: import('../../domain/attachment-input').ConversationAttachmentReader
+  /** Per-task reversible attachment aliases; never serialized to the model. */
+  conversationAttachmentAliasLookup?: import('./gateway-egress-privacy').PrivacyAliasLookup
   workspaceXlsx?: import('../../domain/xlsx-analysis').RunXlsxQuery
   convertSpreadsheet?: import('../../domain/xlsx-analysis').ConvertSpreadsheet
   sendWechatFile?: import('../../runtime/conversation-wechat-files').SendWechatFile

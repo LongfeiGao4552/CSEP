@@ -78,6 +78,49 @@ dialog[data-feedback-host]::backdrop { background: transparent !important; }
 .feedback-review .feedback-actions .feedback-cancel { border-color: transparent; background: transparent; color: var(--feedback-review-muted); }
 .feedback-review .feedback-actions .feedback-cancel:hover:not(:disabled) { background: var(--feedback-review-line); }
 
+.client-privacy-toast-slot {
+  position: fixed;
+  inset-block-start: calc(var(--window-chrome-height, 44px) + 14px);
+  inset-inline-end: 20px;
+  z-index: 1200;
+  max-inline-size: min(340px, calc(100vw - 40px));
+  pointer-events: none;
+}
+.client-privacy-toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px 10px 10px;
+  border: 1px solid var(--ent-line, #e9dfe1);
+  border-radius: 12px;
+  color: var(--ent-ink, #272329);
+  background: var(--ent-panel, #fff);
+  box-shadow: var(--ent-shadow-lift, 0 8px 24px #24191c24);
+  animation: client-privacy-toast-in 150ms ease-out both;
+}
+.client-privacy-toast-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 30px;
+  block-size: 30px;
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: #35765f;
+}
+.client-privacy-toast-copy { display: grid; gap: 2px; min-inline-size: 0; }
+.client-privacy-toast-copy strong { font-size: 13px; line-height: 1.35; font-weight: 650; }
+.client-privacy-toast-copy span { color: var(--ent-ink-2, #514d55); font-size: 12px; line-height: 1.45; }
+:is(:root[data-theme='dark'], :root:has(.ent-shell.dark), .dark) .client-privacy-toast {
+  --ent-line: #3b3e48;
+  --ent-ink: #f2f3f7;
+  --ent-ink-2: #c2c7d3;
+  --ent-panel: #20232c;
+  --ent-shadow-lift: 0 8px 24px #09090c66;
+}
+:is(:root[data-theme='dark'], :root:has(.ent-shell.dark), .dark) .client-privacy-toast-icon { color: #8fd5b8; }
+@keyframes client-privacy-toast-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) { .client-privacy-toast { animation: none; } }
+
 @media (max-width: 540px) {
   .feedback-dialog.feedback-review { --feedback-review-pad: 16px; }
   .feedback-review-body { display: block; overflow-y: auto; }

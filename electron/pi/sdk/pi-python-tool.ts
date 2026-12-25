@@ -174,7 +174,8 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
         if (!canRead || !canWrite || policy?.unattended) throw new Error('File access denied by task policy.')
         throw new Error('No original document is bound for replacement in this turn. Reselect or drop the target original in this conversation.')
       }
-      if (inputs.some(file => file.path.startsWith('@original/'))) throw new Error('Use conversation_attachment readOnlyPath for Python inputs. Attachment original identifiers are only for replaceOriginal.')
+      if (inputs.some(file => file.path.startsWith('@original/') && file.path.slice('@original/'.length) !== replaceOriginal?.path.slice('@original/'.length)))
+        throw new Error('An original attachment can be read only under its existing local file permission.')
       if ([output, outputDir, replaceOriginal].filter(Boolean).length > 1) throw new Error('Choose a directory output, a single output, or an original replacement.')
       if (resumeExport ? !output && !outputDir || code || inputs.length || inputDirs.length : !code) throw new Error(`Provide ${language} code, or a resume receipt and its destination without code.`)
       const inputNames = [...inputs, ...inputDirs].map(file => file.name).concat(replaceOriginal ? [replaceOriginal.name] : [])
@@ -239,9 +240,13 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
             continue
           }
           const activePolicy = policy!
-          let path = managedFilePath(file.path, activePolicy)
-          if (!path && isManagedReadException(file.path, activePolicy)) {
-            const candidate = resolve(cwd, file.path)
+          const inputRef = file.path.startsWith('@attachment/')
+          const inputPath = inputRef ? activePolicy.attachmentInputsByRef?.get(file.path)
+            : file.path.startsWith('@original/') ? activePolicy.originalFiles?.get(file.path)?.path : file.path
+          if (!inputPath || inputRef && !isManagedReadException(inputPath, activePolicy)) throw denied()
+          let path = managedFilePath(inputPath, activePolicy)
+          if (!path && isManagedReadException(inputPath, activePolicy)) {
+            const candidate = resolve(cwd, inputPath)
             const canonical = await realpath(candidate)
             if (isManagedReadException(canonical, activePolicy) && await realpath(candidate) === canonical) path = canonical
           }

@@ -14,7 +14,7 @@ import { ResultFileService } from './result-file-service'
 import { AppError } from '../errors/app-error'
 import { runtimeAttachmentReadScope, runtimeFileToolPolicy, runtimeOriginalFiles } from '../runtime/file-tool-policy'
 import { evaluateToolCall, managedFileWriteAccess } from '../../pi-extension/guard'
-import { prepareConversationAttachments } from '../runtime/conversation-attachments'
+import { createConversationAttachmentPrivacy, prepareConversationAttachments } from '../runtime/conversation-attachments'
 import { extractAttachment } from '../runtime/attachment-extractor'
 
 const ownerA: TaskOwnerScope = { memberId: 'member-a', enterpriseId: 'enterprise-a' }
@@ -405,6 +405,63 @@ test('dropping into a closed or non-composer import session cannot bind original
     const service = new AttachmentService({ get: async () => session, importPath: async () => assert.fail('must not import') } as never, () => ownerA)
     await assert.rejects(service.importDroppedFiles('session-a', 'drop', compose.composerId, ['unused.txt']), { code: 'INVALID_STATE' })
   }
+})
+
+test('conversation text attachments share a protected copy and never fall back to raw text on failure', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'csep-attachment-privacy-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const source = join(root, '林小禾-记录.txt')
+  const raw = '这位客户名叫林小禾。\n手机号：13900001234\n订单号：ORDER-001'
+  await writeFile(source, raw)
+  const store = new AttachmentStore(root, undefined, extractAttachment)
+  const service = new AttachmentService(store, () => ownerA)
+  const taskId = 'privacy-task'
+  const session = await service.beginSession({ kind: 'conversation', taskId })
+  const { item: { attachmentId, sha256 } } = (await service.importFiles(session.sessionId, 'privacy-pick', [source]))[0]
+  const ref = (await service.claimTask(session.sessionId, taskId, [{ attachmentId, sha256 }])).attachments[0]!
+  await service.storage({ action: 'pin', file: { taskId, ...ref } })
+  const { attachments: [file] } = await service.resolveTaskInputs(ownerA, taskId, [ref])
+  assert.equal(file.extractedText, raw)
+  const signal = new AbortController().signal
+  let calls = 0, fail = false, enabled = true
+  const settings = async () => ({ enabled, nerEnabled: true, types: ['person', 'phone'] as const, nerStatus: 'ready' as const, modelConfigured: true, mappingAvailable: false })
+  const privacy = createConversationAttachmentPrivacy(signal, async () => {
+    const prefs = await settings()
+    return { ...prefs, types: [...prefs.types] }
+  }, async text => {
+    calls++
+    if (fail) throw new Error('fixture timeout')
+    const start = text.indexOf('林小禾')
+    return start < 0 ? [] : [[start, start + 3, 'person']]
+  })
+  const inline = await privacy.inlineContext([file])
+  assert.match(inline, /\[\[SEP_PERSON_[a-f0-9_]+\]\]/u)
+  assert.match(inline, /\[\[SEP_PHONE_[a-f0-9_]+\]\]/u)
+  assert.doesNotMatch(inline, /林小禾|13900001234/u)
+  const { reader } = await prepareConversationAttachments({ store: service, scope: ownerA, taskId,
+    messages: [], current: [file], assertActive: s => s?.throwIfAborted(), canRead: () => true, allowsImages: false, privacy })
+  assert.ok(reader)
+  assert.doesNotMatch(JSON.stringify(reader.list(0)), /林小禾/u)
+  const read = JSON.parse((await reader.read(attachmentId, 0)).text)
+  assert.ok(inline.endsWith(read.text))
+  assert.equal(read.readOnlyPath, `@attachment/${attachmentId}`)
+  assert.equal(read.nextOffset, null)
+  assert.match(read.text, /ORDER-001/)
+  assert.equal(calls, 1, 'upload context and tool must reuse the same draft')
+  const large = { ...file, sha256: 'c'.repeat(64), extractedText: `${'x'.repeat(10_001)}\n${raw}` }
+  assert.match(await privacy.inlineContext([large]), /按需读取/u)
+  assert.equal(calls, 1)
+  const longDraft = await privacy.draft(large)
+  assert.ok(longDraft.protected && longDraft.text?.endsWith(read.text))
+  fail = true
+  const unavailable = await privacy.draft({ ...file, sha256: 'd'.repeat(64) })
+  assert.deepEqual(unavailable, { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' })
+  assert.deepEqual(await privacy.draft({ ...file, extractionStatus: 'partial' }), { protected: true, status: 'TEXT_ATTACHMENT_UNAVAILABLE' })
+  enabled = false
+  assert.deepEqual(await privacy.draft(file), { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' })
+  const disabled = createConversationAttachmentPrivacy(signal, async () => ({ ...await settings(), enabled: false, types: ['person', 'phone'] }))
+  assert.deepEqual(await disabled.draft(file), { protected: false, text: raw })
+  assert.equal(await readFile(source, 'utf8'), raw)
 })
 
 test('spreadsheet analysis uses only authorized frozen bytes and never returns results after cancellation or identity change', async t => {

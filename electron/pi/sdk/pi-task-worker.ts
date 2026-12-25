@@ -50,6 +50,7 @@ export interface PiTaskWorkerContext {
   mediaTools?: PiAgentSessionConfig['mediaTools']
   videoTools?: PiAgentSessionConfig['videoTools']
   conversationAttachments?: PiAgentSessionConfig['conversationAttachments']
+  conversationAttachmentAliasLookup?: PiAgentSessionConfig['conversationAttachmentAliasLookup']
   workspaceXlsx?: PiAgentSessionConfig['workspaceXlsx']
   convertSpreadsheet?: PiAgentSessionConfig['convertSpreadsheet']
   conversationSchedule?: PiAgentSessionConfig['conversationSchedule']
@@ -166,7 +167,7 @@ export class PiTaskWorker {
     })
   }
 
-  async run(prompt: string): Promise<void> {
+  async run(prompt: string, turnContext?: string): Promise<void> {
     if (this.active) throw new Error('Pi task worker is already active.')
     this.checkCancellation()
     this.active = true
@@ -195,6 +196,7 @@ export class PiTaskWorker {
         runtime: this.runtime.constructor?.name ?? 'unknown',
       })
       const sessionConfig: PiAgentSessionConfig = {
+        privacyTaskId: this.context.taskId,
         modelTrace: this.context.modelTrace,
         taskTitle: this.context.taskTitle,
         tracePhase: this.context.tracePhase,
@@ -225,6 +227,7 @@ export class PiTaskWorker {
         mediaTools: this.context.mediaTools,
         videoTools: this.context.videoTools,
         conversationAttachments: this.context.conversationAttachments,
+        conversationAttachmentAliasLookup: this.context.conversationAttachmentAliasLookup,
         workspaceXlsx: this.context.workspaceXlsx,
         convertSpreadsheet: this.context.convertSpreadsheet,
         conversationSchedule: this.context.conversationSchedule,
@@ -394,7 +397,8 @@ export class PiTaskWorker {
           const images = this.context.inputImages
             ? this.context.inputImages.map(image => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType }))
             : undefined
-          await session.prompt(nextPrompt, this.context.scriptSummary ? { scriptSummary: this.context.scriptSummary } : images?.length ? { images } : undefined)
+          await session.prompt(nextPrompt, this.context.scriptSummary ? { scriptSummary: this.context.scriptSummary }
+            : images?.length || turnContext ? { images, turnContext } : undefined)
         } catch (error) {
           const intentionalAbort = yielded && error instanceof Error && isHandoffAbort(error.message) &&
             (session.getSettledResponse?.().stopReason === 'aborted' || error.name === 'AbortError' && error.message === 'Gateway retry cancelled.')

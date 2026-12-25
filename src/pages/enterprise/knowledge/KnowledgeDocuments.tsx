@@ -1,7 +1,7 @@
 import { FileText, RefreshCw, Upload, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import type { KnowledgeBase, KnowledgeDocument } from '../../../shared/knowledge-contracts'
+import type { KnowledgeBase, KnowledgeData, KnowledgeDocument } from '../../../shared/knowledge-contracts'
 import { KNOWLEDGE_FILE_SIZE_ERROR, KNOWLEDGE_MAX_FILE_BYTES, KNOWLEDGE_MAX_FILE_MIB, knowledgeFileSchema } from '../../../shared/knowledge-contracts'
 import { canManageKnowledge, documentName, documentPresentation, isKnowledgeCancelled, KnowledgeClientError, type KnowledgeClient } from '../../../features/knowledge/knowledge-client'
 import { useKnowledgeMutation, useKnowledgeQuery } from '../../../features/knowledge/use-knowledge'
@@ -56,10 +56,26 @@ export function KnowledgeDocuments({ client, base }: { client: KnowledgeClient; 
   </section>
 }
 
-type UploadItem = { id: string; file: File; key: string; etag?: string; status: 'queued' | 'uploading' | 'accepted' | 'failed' | 'cancelled'; error?: unknown }
+type UploadItem = { id: string; file: File; key: string; etag?: string; draft?: KnowledgeData<'prepareDocument'>;
+  mode?: 'protected' | 'original'; status: 'queued' | 'preparing' | 'preview' | 'uploading' | 'accepted' | 'failed' | 'cancelled'; error?: unknown }
 function KnowledgeUploads({ client, kbId, replacement, onUploaded, onCloseReplacement }: { client: KnowledgeClient; kbId: string; replacement: KnowledgeDocument | null; onUploaded(): void; onCloseReplacement(): void }) {
   const [queue, setQueue] = useState<UploadItem[]>([])
   const [busy, setBusy] = useState(false)
+  const [previewId, setPreviewId] = useState<string>()
+  const [choiceId, setChoiceId] = useState<string>()
+  const [privacy, setPrivacy] = useState<{ id: string; enabled: boolean | null }>()
+  const canProtect = !!choiceId && privacy?.id === choiceId && privacy.enabled === true
+  useEffect(() => {
+    if (!choiceId) return
+    let active = true
+    void window.electronAPI.clientPrivacy({ type: 'get' }).then(result => {
+      const prefs = result.success ? result.data?.preferences : undefined
+      if (active) setPrivacy({ id: choiceId, enabled: prefs?.enabled ?? null })
+    }).catch(() => { if (active) setPrivacy({ id: choiceId, enabled: null }) })
+    return () => { active = false }
+  }, [choiceId])
+  const preview = queue.find(item => item.id === previewId && item.draft)
+  const choice = queue.find(item => item.id === choiceId && !item.mode)
   const mounted = useRef(true)
   const stopped = useRef(false)
   const working = useRef(false)
@@ -73,47 +89,87 @@ function KnowledgeUploads({ client, kbId, replacement, onUploaded, onCloseReplac
     try {
       for (const item of items) {
         if (stopped.current || !mounted.current) break
-        update(item.id, { status: 'uploading', error: undefined })
+        if (!item.mode) continue
+        update(item.id, { status: item.draft || item.mode === 'original' ? 'uploading' : 'preparing', error: undefined })
         try {
-          if (item.file.size === 0 || item.file.size > KNOWLEDGE_MAX_FILE_BYTES) throw new KnowledgeClientError({ message: KNOWLEDGE_FILE_SIZE_ERROR + '。' })
-          const file = { filename: item.file.name, bytes: new Uint8Array(await item.file.arrayBuffer()) }
-          if (!knowledgeFileSchema.safeParse(file).success) throw new KnowledgeClientError({ message: '文件格式或名称不受支持，仅支持 PDF、DOCX、TXT、MD。' })
-          if (stopped.current || !mounted.current) break
+          let original: { filename: string; bytes: Uint8Array<ArrayBuffer> } | undefined
+          if (!item.draft) {
+            if (item.file.size === 0 || item.file.size > KNOWLEDGE_MAX_FILE_BYTES) throw new KnowledgeClientError({ message: KNOWLEDGE_FILE_SIZE_ERROR + '。' })
+            const file = { filename: item.file.name, bytes: new Uint8Array(await item.file.arrayBuffer()) }
+            if (!knowledgeFileSchema.safeParse(file).success) throw new KnowledgeClientError({ message: '文件格式或名称不受支持，仅支持 PDF、DOCX、TXT、MD。' })
+            if (stopped.current || !mounted.current) break
+            if (item.mode === 'protected') {
+              const draft = await client.run({ action: 'prepareDocument', kbId, ...(replacement ? { docId: replacement.id } : {}), file }, group)
+              if (stopped.current || !mounted.current) break
+              update(item.id, { status: 'preview', draft }); continue
+            }
+            original = file
+          }
           if (replacement && !item.etag) {
             const latest = await client.run({ action: 'getDocument', kbId, docId: replacement.id }, group)
             if (!latest.etag) throw new KnowledgeClientError({ message: '缺少文档版本信息，请刷新后重试。' })
             item.etag = latest.etag; update(item.id, { etag: item.etag })
           }
           if (stopped.current || !mounted.current) break
-          await client.run(replacement ? { action: 'replaceDocument', kbId, docId: replacement.id, etag: item.etag!, idempotencyKey: item.key, file }
-            : { action: 'uploadDocument', kbId, idempotencyKey: item.key, file }, group)
-          update(item.id, { status: 'accepted' }); if (mounted.current) onUploaded()
+          const common = { kbId, idempotencyKey: item.key }
+          if (item.draft) {
+            await client.run(replacement ? { ...common, action: 'replacePreparedDocument', docId: replacement.id, etag: item.etag!, draftId: item.draft.draftId }
+              : { ...common, action: 'uploadPreparedDocument', draftId: item.draft.draftId }, group)
+          } else if (original && item.mode === 'original') {
+            await client.run(replacement ? { ...common, action: 'replaceDocument', docId: replacement.id, etag: item.etag!, file: original, allowOriginal: true }
+              : { ...common, action: 'uploadDocument', file: original, allowOriginal: true }, group)
+          } else return
+          update(item.id, { status: 'accepted', draft: undefined }); if (mounted.current) onUploaded()
         } catch (error) {
-          update(item.id, { status: isKnowledgeCancelled(error) ? 'cancelled' : 'failed', error })
+          const expired = error instanceof KnowledgeClientError && error.detail.platformCode === 'DOCUMENT_DRAFT_EXPIRED'
+          update(item.id, { status: isKnowledgeCancelled(error) ? 'cancelled' : 'failed', error,
+            ...(expired ? { draft: undefined, key: crypto.randomUUID(), etag: undefined } : {}) })
           if (isKnowledgeCancelled(error)) break
           if (error instanceof KnowledgeClientError && [401, 403, 404].includes(error.detail.statusCode ?? 0)) break
         }
       }
     } finally {
       working.current = false
-      if (mounted.current) { setBusy(false); setQueue(current => current.map(item => item.status === 'uploading' || item.status === 'queued' ? { ...item, status: 'cancelled' } : item)) }
+      if (mounted.current) { setBusy(false); setQueue(current => current.map(item => item.status === 'uploading' || item.status === 'preparing' ? { ...item, status: 'cancelled' } : item)) }
     }
   }
+  function chooseMode(mode: NonNullable<UploadItem['mode']>): void {
+    if (!choice || working.current || (mode === 'protected' && !canProtect)) return
+    const chosen = { ...choice, mode }
+    update(choice.id, { mode }); setChoiceId(undefined)
+    void upload([chosen])
+  }
   return <div className="kb-upload-panel">
-    <div className="kb-toolbar"><div><strong>{replacement ? `替换：${documentName(replacement)}` : '上传企业资料'}</strong><p>{replacement ? '提交前会读取最新版本信息；新版成功后生效，期间旧版本继续可用。' : '文件会上传到平台。多个文件按顺序逐个处理上传。'}</p></div><div className="kb-actions">
+    <div className="kb-toolbar"><div><strong>{replacement ? `替换：${documentName(replacement)}` : '上传企业资料'}</strong><p>{replacement ? '提交新版前请选择隐私保护方式；旧版不会自动清除。' : '每份文件都需选择是否启用隐私保护。未经选择，不会处理或上传。'}</p></div><div className="kb-actions">
       <input ref={input} type="file" accept=".pdf,.docx,.txt,.md" multiple={!replacement} hidden onChange={event => {
         const files = [...(event.target.files ?? [])]
         const items = files.map(file => ({ id: crypto.randomUUID(), key: crypto.randomUUID(), file, status: 'queued' as const }))
-        setQueue(items); event.target.value = ''; void upload(items)
+        if (!files.length) return
+        setQueue(items); setChoiceId(items[0]?.id); event.target.value = ''
       }} />
       <button className="ent-btn primary" disabled={busy} onClick={() => input.current?.click()}><Upload size={15} />{replacement ? '选择新版本文件' : '选择文件上传'}</button>
       {busy ? <button className="ent-btn" onClick={() => { stopped.current = true; client.cancelGroup(group) }}>停止上传</button> : replacement ? <button className="ent-btn" onClick={onCloseReplacement}>返回上传</button> : null}
     </div></div>
-    {queue.length ? <p className="kb-caption">停止请求不代表平台停止处理。结果未确认时，使用下方重试按钮可复用原操作标识。</p> : null}
+    {queue.length ? <p className="kb-caption">请逐份选择上传方式。启用隐私保护只处理文字，不保留原值映射。</p> : null}
+    {choice ? <KnowledgeDialog title="选择文档隐私保护方式" description={choice.file.name} onClose={() => setChoiceId(undefined)}>
+      <p>脱敏上传会先在本机生成 Markdown，确认后才上传。不脱敏会把原文件和原文件名发送给 SEP。</p>
+      {!canProtect && <p role="status">{privacy?.id !== choiceId ? '正在读取隐私保护状态…' : privacy?.enabled === false ? '隐私保护总开关已关闭。如需脱敏上传，请先在设置中开启。' : '无法读取隐私保护状态，暂不可脱敏上传。'}</p>}
+      <footer><button className="ent-btn" onClick={() => setChoiceId(undefined)}>取消</button>
+        <button className="ent-btn" onClick={() => chooseMode('original')}>不脱敏，上传原件</button>
+        <button className="ent-btn" disabled={!canProtect} onClick={() => chooseMode('protected')}>脱敏并预览</button></footer>
+    </KnowledgeDialog> : null}
+    {preview?.draft ? <KnowledgeDialog title="核对脱敏 Markdown" description={`上传文件名：${preview.draft.filename}`} onClose={() => setPreviewId(undefined)}>
+      <p>已替换 {preview.draft.replacements} 处。自动识别可能漏检，请检查副本。</p>
+      <ul>{preview.draft.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
+      <textarea aria-label="待上传的 Markdown 正文" className="ent-input" readOnly rows={12} value={preview.draft.markdown} />
+      <footer><button className="ent-btn" onClick={() => setPreviewId(undefined)}>暂不上传</button><button className="ent-btn primary" disabled={busy} onClick={() => { setPreviewId(undefined); void upload([preview]) }}>{replacement ? '确认替换版本' : '确认上传副本'}</button></footer>
+    </KnowledgeDialog> : null}
     {queue.map(item => {
       const conflict = item.error instanceof KnowledgeClientError && [409, 412, 428].includes(item.error.detail.statusCode ?? 0)
-      return <div key={item.id} className="kb-upload-item"><div><strong>{item.file.name}</strong><span>{({ queued: '等待上传', uploading: '正在上传或等待平台响应', accepted: '已接收，等待平台处理', failed: '上传结果未确认或失败', cancelled: '已停止，请刷新确认是否接收' })[item.status]}</span><KnowledgeErrorNotice error={item.error} />
+      return <div key={item.id} className="kb-upload-item"><div><strong>{item.file.name}</strong><span>{({ queued: '等待本机处理', preparing: '正在本机提取和脱敏', preview: '待核对，尚未上传', uploading: '正在上传或等待平台响应', accepted: '已接收，等待平台处理', failed: '上传结果未确认或失败', cancelled: '已停止，请刷新确认是否接收' })[item.status]}</span><KnowledgeErrorNotice error={item.error} />
         {conflict ? <p className="kb-caption">{replacement ? '文档状态已变化。重新提交会按最新版本信息发起一次新替换。' : '原上传请求发生冲突。重新提交会发起一次新上传。'}</p> : null}</div>
+      {item.status === 'queued' && !item.mode ? <button className="ent-btn sm" disabled={busy} onClick={() => setChoiceId(item.id)}>选择上传方式</button> : null}
+      {item.status === 'preview' ? <button className="ent-btn sm" disabled={busy} onClick={() => setPreviewId(item.id)}>预览并确认</button> : null}
       {(item.status === 'failed' || item.status === 'cancelled') ? <button className="ent-btn sm" disabled={busy} onClick={() => {
         if (conflict) {
           item.key = crypto.randomUUID(); item.etag = undefined
