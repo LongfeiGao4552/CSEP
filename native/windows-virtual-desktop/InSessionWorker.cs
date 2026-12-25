@@ -153,6 +153,9 @@ namespace CsepVirtualDesktop
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
@@ -436,7 +439,19 @@ namespace CsepVirtualDesktop
                                     int targetH = JsonWire.GetInt(req, "height", screenBounds.Height);
                                     long quality = Clamp(JsonWire.GetInt(req, "quality", 78), 35, 95);
                                     string knownHash = JsonWire.GetString(req, "knownHash", "");
-                                    writer.WriteLine(CaptureScreenJson(rpcScratch, id, screenBounds, targetW, targetH, quality, knownHash));
+                                    var cropObj = req.ContainsKey("crop") ? req["crop"] as Dictionary<string, object> : null;
+                                    writer.WriteLine(CaptureScreenJson(rpcScratch, id, screenBounds, targetW, targetH, quality, knownHash, cropObj));
+                                }
+                                else if (cmd == "ui_tree")
+                                {
+                                    var screenBounds = GetPrimaryBounds();
+                                    var snapshot = InspectForegroundUiTreeTimed(screenBounds, 450);
+                                    writer.WriteLine(JsonWire.Serialize(new Dictionary<string, object>
+                                    {
+                                        { "id", id },
+                                        { "ok", true },
+                                        { "data", snapshot }
+                                    }));
                                 }
                                 else if (cmd == "action")
                                 {
@@ -947,7 +962,7 @@ namespace CsepVirtualDesktop
             return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
         }
 
-        private static Bitmap CaptureToBitmap(CaptureScratch scratch, Rectangle bounds, int targetW, int targetH)
+        private static Bitmap CaptureToBitmap(CaptureScratch scratch, Rectangle bounds, int targetW, int targetH, bool highQualityResize = false)
         {
             int w = Math.Max(1, bounds.Width);
             int h = Math.Max(1, bounds.Height);
@@ -963,13 +978,37 @@ namespace CsepVirtualDesktop
                 var resized = scratch.EnsureResize(targetW, targetH);
                 using (var rg = Graphics.FromImage(resized))
                 {
-                    rg.InterpolationMode = InterpolationMode.Bilinear;
-                    rg.CompositingQuality = CompositingQuality.HighSpeed;
+                    rg.InterpolationMode = highQualityResize ? InterpolationMode.HighQualityBilinear : InterpolationMode.Bilinear;
+                    rg.CompositingQuality = highQualityResize ? CompositingQuality.HighQuality : CompositingQuality.HighSpeed;
                     rg.DrawImage(raw, 0, 0, targetW, targetH);
                 }
                 return resized;
             }
             return raw;
+        }
+
+        private static Bitmap CaptureCroppedBitmap(Rectangle bounds, Dictionary<string, object> cropObj)
+        {
+            int cx = Clamp(JsonWire.GetInt(cropObj, "x", 0), 0, Math.Max(0, bounds.Width - 32));
+            int cy = Clamp(JsonWire.GetInt(cropObj, "y", 0), 0, Math.Max(0, bounds.Height - 32));
+            int cw = Clamp(JsonWire.GetInt(cropObj, "width", 320), 32, Math.Max(32, bounds.Width - cx));
+            int ch = Clamp(JsonWire.GetInt(cropObj, "height", 240), 32, Math.Max(32, bounds.Height - cy));
+            var region = new Rectangle(bounds.Left + cx, bounds.Top + cy, cw, ch);
+            var bmp = new Bitmap(cw, ch, PixelFormat.Format24bppRgb);
+            try
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.CopyFromScreen(region.Left, region.Top, 0, 0, new Size(cw, ch), CopyPixelOperation.SourceCopy);
+                    DrawNativeOrFallbackCursor(g, region);
+                }
+                return bmp;
+            }
+            catch
+            {
+                bmp.Dispose();
+                throw;
+            }
         }
 
         private static void DrawNativeOrFallbackCursor(Graphics g, Rectangle bounds)
@@ -1007,18 +1046,69 @@ namespace CsepVirtualDesktop
             }
             catch { }
 
-            DrawCursor(g, _lastCursorX, _lastCursorY);
+            int fallbackX = _lastCursorX - bounds.Left;
+            int fallbackY = _lastCursorY - bounds.Top;
+            if (fallbackX >= 0 && fallbackX < bounds.Width && fallbackY >= 0 && fallbackY < bounds.Height)
+            {
+                DrawCursor(g, fallbackX, fallbackY);
+            }
         }
 
-        private static string CaptureScreenJson(CaptureScratch scratch, string id, Rectangle bounds, int targetW, int targetH, long quality, string knownHash)
+        private static string CaptureScreenJson(
+            CaptureScratch scratch,
+            string id,
+            Rectangle bounds,
+            int targetW,
+            int targetH,
+            long quality,
+            string knownHash,
+            Dictionary<string, object> cropObj = null)
         {
+            if (cropObj != null)
+            {
+                Bitmap cropped = null;
+                Exception cropEx = null;
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        cropped = CaptureCroppedBitmap(bounds, cropObj);
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        cropEx = ex;
+                        Thread.Sleep(100);
+                    }
+                }
+                if (cropped == null) throw cropEx ?? new InvalidOperationException("无法截取指定区域画面。");
+                try
+                {
+                    long cropCapturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    int cropJpegLen = EncodeJpegIntoStream(cropped, quality, scratch.JpegStream);
+                    string cropBase64 = Convert.ToBase64String(scratch.JpegStream.GetBuffer(), 0, cropJpegLen);
+                    var csb = new StringBuilder(cropBase64.Length + 180);
+                    csb.Append("{\"id\":\"").Append(EscapeJson(id))
+                       .Append("\",\"ok\":true,\"data\":{\"unchanged\":false,\"width\":").Append(cropped.Width)
+                       .Append(",\"height\":").Append(cropped.Height)
+                       .Append(",\"mimeType\":\"image/jpeg\",\"data\":\"").Append(cropBase64)
+                       .Append("\",\"capturedAt\":").Append(cropCapturedAt)
+                       .Append("}}");
+                    return csb.ToString();
+                }
+                finally
+                {
+                    cropped.Dispose();
+                }
+            }
+
             Bitmap output = null;
             Exception lastEx = null;
             for (int attempt = 0; attempt < 5; attempt++)
             {
                 try
                 {
-                    output = CaptureToBitmap(scratch, bounds, targetW, targetH);
+                    output = CaptureToBitmap(scratch, bounds, targetW, targetH, true);
                     break;
                 }
                 catch (Exception ex)
@@ -1047,6 +1137,212 @@ namespace CsepVirtualDesktop
               .Append("\",\"capturedAt\":").Append(capturedAt)
               .Append("}}");
             return sb.ToString();
+        }
+
+        private static string GetWindowTitleSafe(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return "";
+            try
+            {
+                var sb = new StringBuilder(256);
+                int len = GetWindowText(hWnd, sb, sb.Capacity);
+                return len > 0 ? sb.ToString().Trim() : "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string NormalizeUiaRole(ControlType ct)
+        {
+            if (ct == null) return "";
+            if (ct == ControlType.Button) return "button";
+            if (ct == ControlType.Edit) return "edit";
+            if (ct == ControlType.ComboBox) return "combobox";
+            if (ct == ControlType.CheckBox) return "checkbox";
+            if (ct == ControlType.RadioButton) return "radio";
+            if (ct == ControlType.MenuItem) return "menuitem";
+            if (ct == ControlType.TabItem) return "tab";
+            if (ct == ControlType.Hyperlink) return "link";
+            if (ct == ControlType.ListItem) return "listitem";
+            if (ct == ControlType.TreeItem) return "treeitem";
+            if (ct == ControlType.DataItem) return "cell";
+            if (ct == ControlType.Document) return "document";
+            return "";
+        }
+
+        private static Dictionary<string, object> InspectForegroundUiTreeTimed(Rectangle screenBounds, int timeoutMs)
+        {
+            Dictionary<string, object> result = null;
+            var done = new ManualResetEventSlim(false);
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    result = InspectForegroundUiTree(screenBounds, Math.Max(150, timeoutMs - 80));
+                }
+                catch
+                {
+                    result = null;
+                }
+                finally
+                {
+                    done.Set();
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "CsepUiTreeInspector"
+            };
+            try { thread.SetApartmentState(ApartmentState.STA); } catch { }
+            thread.Start();
+            if (done.Wait(timeoutMs) && result != null) return result;
+            return new Dictionary<string, object>
+            {
+                { "elements", new List<object>() },
+                { "truncated", false }
+            };
+        }
+
+        private static Dictionary<string, object> InspectForegroundUiTree(Rectangle screenBounds, int budgetMs)
+        {
+            var elements = new List<object>();
+            bool truncated = false;
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "elements", elements },
+                    { "truncated", false }
+                };
+            }
+
+            string windowTitle = GetWindowTitleSafe(fg);
+            string processName = GetProcessNameForHwnd(fg);
+            var sw = Stopwatch.StartNew();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(fg);
+                if (root != null)
+                {
+                    var walker = TreeWalker.ControlViewWalker;
+                    var queue = new Queue<KeyValuePair<AutomationElement, int>>();
+                    queue.Enqueue(new KeyValuePair<AutomationElement, int>(root, 0));
+                    int visited = 0;
+                    const int maxVisited = 550;
+                    const int maxDepth = 10;
+                    const int maxElements = 50;
+
+                    while (queue.Count > 0)
+                    {
+                        if (sw.ElapsedMilliseconds >= budgetMs || visited >= maxVisited || elements.Count >= maxElements)
+                        {
+                            truncated = true;
+                            break;
+                        }
+
+                        var pair = queue.Dequeue();
+                        AutomationElement node = pair.Key;
+                        int depth = pair.Value;
+                        visited++;
+
+                        try
+                        {
+                            if (depth > 0)
+                            {
+                                ControlType ct = node.Current.ControlType;
+                                string role = NormalizeUiaRole(ct);
+                                if (!string.IsNullOrEmpty(role))
+                                {
+                                    bool isOffscreen = node.Current.IsOffscreen;
+                                    if (!isOffscreen)
+                                    {
+                                        var rect = node.Current.BoundingRectangle;
+                                        if (!rect.IsEmpty && !double.IsInfinity(rect.Width) && !double.IsInfinity(rect.Height) &&
+                                            rect.Width >= 8 && rect.Height >= 8)
+                                        {
+                                            int left = Clamp((int)Math.Round(rect.Left) - screenBounds.Left, 0, screenBounds.Width);
+                                            int top = Clamp((int)Math.Round(rect.Top) - screenBounds.Top, 0, screenBounds.Height);
+                                            int right = Clamp((int)Math.Round(rect.Right) - screenBounds.Left, 0, screenBounds.Width);
+                                            int bottom = Clamp((int)Math.Round(rect.Bottom) - screenBounds.Top, 0, screenBounds.Height);
+                                            int w = right - left;
+                                            int h = bottom - top;
+                                            if (w >= 8 && h >= 8 && !(role == "document" && w > screenBounds.Width * 0.85 && h > screenBounds.Height * 0.75))
+                                            {
+                                                string name = (node.Current.Name ?? "").Trim();
+                                                if (name.Length > 100) name = name.Substring(0, 100);
+                                                bool isInput = role == "edit" || role == "combobox";
+                                                if (!string.IsNullOrEmpty(name) || isInput)
+                                                {
+                                                    int cx = Clamp(left + w / 2, 0, Math.Max(0, screenBounds.Width - 1));
+                                                    int cy = Clamp(top + h / 2, 0, Math.Max(0, screenBounds.Height - 1));
+                                                    string dedupeKey = role + "|" + name + "|" + (cx / 8) + "|" + (cy / 8);
+                                                    if (seen.Add(dedupeKey))
+                                                    {
+                                                        var item = new Dictionary<string, object>
+                                                        {
+                                                            { "role", role },
+                                                            { "name", name },
+                                                            { "x", cx },
+                                                            { "y", cy },
+                                                            { "width", w },
+                                                            { "height", h },
+                                                            { "enabled", node.Current.IsEnabled }
+                                                        };
+                                                        // Never extract values from password fields.
+                                                        if (isInput && !node.Current.IsPassword)
+                                                        {
+                                                            object patObj;
+                                                            if (node.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                                                            {
+                                                                var vp = patObj as ValuePattern;
+                                                                if (vp != null)
+                                                                {
+                                                                    string val = (vp.Current.Value ?? "").Trim();
+                                                                    if (val.Length > 100) val = val.Substring(0, 100);
+                                                                    if (!string.IsNullOrEmpty(val)) item["value"] = val;
+                                                                }
+                                                            }
+                                                        }
+                                                        elements.Add(item);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (depth < maxDepth && sw.ElapsedMilliseconds < budgetMs)
+                            {
+                                AutomationElement child = walker.GetFirstChild(node);
+                                int siblingCount = 0;
+                                while (child != null && siblingCount < 45 && sw.ElapsedMilliseconds < budgetMs)
+                                {
+                                    queue.Enqueue(new KeyValuePair<AutomationElement, int>(child, depth + 1));
+                                    siblingCount++;
+                                    child = walker.GetNextSibling(child);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+
+            var payload = new Dictionary<string, object>
+            {
+                { "elements", elements },
+                { "truncated", truncated }
+            };
+            if (!string.IsNullOrEmpty(windowTitle)) payload["windowTitle"] = windowTitle;
+            if (!string.IsNullOrEmpty(processName)) payload["processName"] = processName;
+            return payload;
         }
 
         private static string ComputeFastBitmapHash(Bitmap bitmap, CaptureScratch scratch)

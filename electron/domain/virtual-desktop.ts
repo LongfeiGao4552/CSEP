@@ -4,10 +4,14 @@ import type {
   VirtualDesktopCommand,
   VirtualDesktopCommandResponse,
   VirtualDesktopConfig,
+  VirtualDesktopCropRect,
   VirtualDesktopDiagnostics,
   VirtualDesktopFrame,
   VirtualDesktopPlatform,
+  VirtualDesktopScreenshotDetail,
+  VirtualDesktopScreenshotOptions,
   VirtualDesktopState,
+  VirtualDesktopUiSnapshot,
 } from '../../src/shared/virtual-desktop'
 
 export class VirtualDesktopStopped extends Error {
@@ -56,6 +60,9 @@ export interface VirtualDesktopDriverStartOptions {
 export interface VirtualDesktopCaptureOptions {
   quality?: number
   knownHash?: string
+  targetWidth?: number
+  targetHeight?: number
+  crop?: VirtualDesktopCropRect
 }
 
 export type VirtualDesktopCapturedFrame =
@@ -84,6 +91,8 @@ export interface VirtualDesktopDriver {
   start(options: VirtualDesktopDriverStartOptions, signal?: AbortSignal): Promise<{ width: number; height: number; transport: string }>
   captureFrame(signal?: AbortSignal, options?: VirtualDesktopCaptureOptions): Promise<VirtualDesktopCapturedFrame>
   performAction(action: VirtualDesktopAction, signal?: AbortSignal): Promise<void>
+  /** Inspects visible interactive UI controls of the active window (Windows UIA / macOS AX). */
+  inspectUiElements?(signal?: AbortSignal): Promise<VirtualDesktopUiSnapshot | null>
   /** Non-blocking low-latency input dispatch for human takeover (bypasses screenshot serialization). */
   sendFastInput?(action: VirtualDesktopAction): Promise<void> | void
   /** Starts continuous binary frame pushing for interactive preview. */
@@ -107,12 +116,34 @@ export interface VirtualDesktopSettingsPort {
   clearCredential(): Promise<void>
 }
 
+export interface VirtualDesktopObservation {
+  frame: VirtualDesktopFrame
+  state: VirtualDesktopState
+  detail: VirtualDesktopScreenshotDetail
+  desktopWidth: number
+  desktopHeight: number
+  coordWidth: number
+  coordHeight: number
+  crop?: VirtualDesktopCropRect
+  ui?: VirtualDesktopUiSnapshot | null
+}
+
+export interface VirtualDesktopSequenceResult extends VirtualDesktopObservation {
+  completedSteps: number
+  totalSteps: number
+}
+
 export interface VirtualDesktopAgent {
   readonly width: number
   readonly height: number
-  screenshot(signal?: AbortSignal): Promise<{ frame: VirtualDesktopFrame; state: VirtualDesktopState }>
-  act(action: VirtualDesktopAction, signal?: AbortSignal): Promise<{ frame: VirtualDesktopFrame; state: VirtualDesktopState }>
-  requestHandoff(reason: string, signal?: AbortSignal): Promise<{ resumed: boolean; frame?: VirtualDesktopFrame; note: string }>
+  screenshot(signal?: AbortSignal, options?: VirtualDesktopScreenshotOptions): Promise<VirtualDesktopObservation>
+  act(action: VirtualDesktopAction, signal?: AbortSignal, options?: VirtualDesktopScreenshotOptions): Promise<VirtualDesktopObservation>
+  actSequence(
+    steps: readonly VirtualDesktopAction[],
+    signal?: AbortSignal,
+    options?: VirtualDesktopScreenshotOptions,
+  ): Promise<VirtualDesktopSequenceResult>
+  requestHandoff(reason: string, signal?: AbortSignal): Promise<{ resumed: boolean; frame?: VirtualDesktopFrame; note: string; ui?: VirtualDesktopUiSnapshot | null }>
 }
 
 export interface VirtualDesktopRuntimePort {

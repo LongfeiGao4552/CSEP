@@ -142,13 +142,14 @@ private func resizeIfNeeded(_ image: CGImage, width: Int, height: Int) -> CGImag
     return ctx.makeImage() ?? image
 }
 
-private func encodeJpeg(_ cgImage: CGImage, width: Int, height: Int) throws -> String {
+private func encodeJpeg(_ cgImage: CGImage, width: Int, height: Int, quality: Double = 0.8) throws -> String {
     let finalImage = resizeIfNeeded(cgImage, width: width, height: height)
     let mutableData = NSMutableData()
     guard let destination = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
         throw NSError(domain: "CsepVirtualDesktop", code: 2, userInfo: [NSLocalizedDescriptionKey: "JPEG 编码器初始化失败。"])
     }
-    let options = [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary
+    let clampedQuality = max(0.35, min(0.95, quality))
+    let options = [kCGImageDestinationLossyCompressionQuality: clampedQuality] as CFDictionary
     CGImageDestinationAddImage(destination, finalImage, options)
     guard CGImageDestinationFinalize(destination) else {
         throw NSError(domain: "CsepVirtualDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: "截图编码失败。"])
@@ -327,10 +328,9 @@ private func stopActiveCapturer() {
     }
 }
 
-private func captureDisplayJpeg(displayId: CGDirectDisplayID, width: Int, height: Int) throws -> String {
+private func captureDisplayImage(displayId: CGDirectDisplayID, width: Int, height: Int) throws -> CGImage {
     if #available(macOS 14.0, *) {
-        let image = try captureDisplayViaScreenshotManager(displayId: displayId, width: width, height: height)
-        return try encodeJpeg(image, width: width, height: height)
+        return try captureDisplayViaScreenshotManager(displayId: displayId, width: width, height: height)
     }
     if #available(macOS 12.3, *) {
         let capturer: PersistentSCStreamCapturer
@@ -342,21 +342,215 @@ private func captureDisplayJpeg(displayId: CGDirectDisplayID, width: Int, height
             capturer = created
         }
         do {
-            let image = try capturer.captureImage(displayId: displayId, width: width, height: height)
-            return try encodeJpeg(image, width: width, height: height)
+            return try capturer.captureImage(displayId: displayId, width: width, height: height)
         } catch {
             capturer.stop()
             streamCapturerStorage = nil
             if let fallback = captureLegacyDisplayImage(displayId: displayId) {
-                return try encodeJpeg(fallback, width: width, height: height)
+                return fallback
             }
             throw error
         }
     }
     if let legacyImage = captureLegacyDisplayImage(displayId: displayId) {
-        return try encodeJpeg(legacyImage, width: width, height: height)
+        return legacyImage
     }
     throw NSError(domain: "CsepVirtualDesktop", code: 9, userInfo: [NSLocalizedDescriptionKey: "无法截取当前 macOS 虚拟显示器画面，请检查「屏幕录制」权限。"])
+}
+
+private func captureDisplayJpeg(
+    displayId: CGDirectDisplayID,
+    logicalWidth: Int,
+    logicalHeight: Int,
+    targetWidth: Int,
+    targetHeight: Int,
+    quality: Double,
+    crop: [String: Any]?
+) throws -> (base64: String, width: Int, height: Int) {
+    let rawImage = try captureDisplayImage(displayId: displayId, width: logicalWidth, height: logicalHeight)
+    if let crop = crop {
+        let cx = max(0, min(logicalWidth - 32, crop["x"] as? Int ?? 0))
+        let cy = max(0, min(logicalHeight - 32, crop["y"] as? Int ?? 0))
+        let cw = max(32, min(logicalWidth - cx, crop["width"] as? Int ?? 320))
+        let ch = max(32, min(logicalHeight - cy, crop["height"] as? Int ?? 240))
+        let scaleX = Double(rawImage.width) / Double(max(1, logicalWidth))
+        let scaleY = Double(rawImage.height) / Double(max(1, logicalHeight))
+        let cropRect = CGRect(
+            x: Double(cx) * scaleX,
+            y: Double(cy) * scaleY,
+            width: Double(cw) * scaleX,
+            height: Double(ch) * scaleY
+        ).integral
+        let cropped = rawImage.cropping(to: cropRect) ?? rawImage
+        let outW = max(32, cw)
+        let outH = max(32, ch)
+        let b64 = try encodeJpeg(cropped, width: outW, height: outH, quality: quality)
+        return (b64, outW, outH)
+    }
+    let outW = max(64, targetWidth)
+    let outH = max(64, targetHeight)
+    let b64 = try encodeJpeg(rawImage, width: outW, height: outH, quality: quality)
+    return (b64, outW, outH)
+}
+
+private func normalizeAxRole(_ role: String) -> String {
+    switch role {
+    case "AXButton": return "button"
+    case "AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField": return "edit"
+    case "AXComboBox", "AXPopUpButton": return "combobox"
+    case "AXCheckBox": return "checkbox"
+    case "AXRadioButton": return "radio"
+    case "AXMenuItem": return "menuitem"
+    case "AXTabButton", "AXTab": return "tab"
+    case "AXLink": return "link"
+    case "AXRow": return "listitem"
+    case "AXCell": return "cell"
+    default: return ""
+    }
+}
+
+private func axStringAttr(_ el: AXUIElement, _ attr: String) -> String {
+    var val: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success,
+          let str = val as? String
+    else { return "" }
+    return str.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func axRect(_ el: AXUIElement) -> CGRect? {
+    var posVal: CFTypeRef?
+    var sizeVal: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
+          AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeVal) == .success,
+          let posRef = posVal,
+          let sizeRef = sizeVal,
+          CFGetTypeID(posRef) == AXValueGetTypeID(),
+          CFGetTypeID(sizeRef) == AXValueGetTypeID()
+    else { return nil }
+    var pos = CGPoint.zero
+    var size = CGSize.zero
+    guard AXValueGetValue(posRef as! AXValue, .cgPoint, &pos),
+          AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+    else { return nil }
+    return CGRect(origin: pos, size: size)
+}
+
+private func inspectVirtualDisplayUiTree(bounds: CGRect) -> [String: Any] {
+    var targetApp: NSRunningApplication?
+    var targetWindow: AXUIElement?
+    var windowTitle = ""
+    let regularApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier != getpid() }
+    let orderedApps = regularApps.sorted { ($0.isActive ? 0 : 1) < ($1.isActive ? 0 : 1) }
+
+    for app in orderedApps {
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        var winsVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsVal) == .success,
+              let wins = winsVal as? [AXUIElement]
+        else { continue }
+        for win in wins {
+            guard let rect = axRect(win) else { continue }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            if bounds.contains(center) {
+                targetApp = app
+                targetWindow = win
+                windowTitle = axStringAttr(win, kAXTitleAttribute)
+                break
+            }
+        }
+        if targetWindow != nil { break }
+    }
+
+    guard let rootWin = targetWindow else {
+        return ["elements": [], "truncated": false]
+    }
+
+    var elements: [[String: Any]] = []
+    var seen = Set<String>()
+    var truncated = false
+    let deadline = Date().addingTimeInterval(0.35)
+    var queue: [(AXUIElement, Int)] = [(rootWin, 0)]
+    var cursor = 0
+    var visited = 0
+    let maxVisited = 400
+    let maxDepth = 8
+    let maxElements = 50
+    let bw = max(1, Int(bounds.width))
+    let bh = max(1, Int(bounds.height))
+
+    while cursor < queue.count {
+        if Date() >= deadline || visited >= maxVisited || elements.count >= maxElements {
+            truncated = true
+            break
+        }
+        let (node, depth) = queue[cursor]
+        cursor += 1
+        visited += 1
+
+        if depth > 0 {
+            let rawRole = axStringAttr(node, kAXRoleAttribute)
+            let role = normalizeAxRole(rawRole)
+            if !role.isEmpty, let rect = axRect(node), rect.width >= 8, rect.height >= 8 {
+                let left = max(0, min(bw, Int(round(rect.minX - bounds.origin.x))))
+                let top = max(0, min(bh, Int(round(rect.minY - bounds.origin.y))))
+                let right = max(0, min(bw, Int(round(rect.maxX - bounds.origin.x))))
+                let bottom = max(0, min(bh, Int(round(rect.maxY - bounds.origin.y))))
+                let w = right - left
+                let h = bottom - top
+                if w >= 8 && h >= 8 {
+                    var name = axStringAttr(node, kAXTitleAttribute)
+                    if name.isEmpty { name = axStringAttr(node, kAXDescriptionAttribute) }
+                    if name.isEmpty { name = axStringAttr(node, "AXPlaceholderValue") }
+                    if name.count > 100 { name = String(name.prefix(100)) }
+                    let isInput = role == "edit" || role == "combobox"
+                    if !name.isEmpty || isInput {
+                        let cx = max(0, min(bw - 1, left + w / 2))
+                        let cy = max(0, min(bh - 1, top + h / 2))
+                        let dedupeKey = "\(role)|\(name)|\(cx / 8)|\(cy / 8)"
+                        if seen.insert(dedupeKey).inserted {
+                            var enabledVal: CFTypeRef?
+                            let enabled = (AXUIElementCopyAttributeValue(node, kAXEnabledAttribute as CFString, &enabledVal) == .success)
+                                ? ((enabledVal as? Bool) ?? true) : true
+                            var entry: [String: Any] = [
+                                "role": role,
+                                "name": name,
+                                "x": cx,
+                                "y": cy,
+                                "width": w,
+                                "height": h,
+                                "enabled": enabled,
+                            ]
+                            let subrole = axStringAttr(node, kAXSubroleAttribute)
+                            if isInput && rawRole != "AXSecureTextField" && subrole != "AXSecureTextField" {
+                                var val = axStringAttr(node, kAXValueAttribute)
+                                if val.count > 100 { val = String(val.prefix(100)) }
+                                if !val.isEmpty { entry["value"] = val }
+                            }
+                            elements.append(entry)
+                        }
+                    }
+                }
+            }
+        }
+
+        if depth < maxDepth && Date() < deadline {
+            var childrenVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenVal) == .success,
+               let children = childrenVal as? [AXUIElement] {
+                for child in children.prefix(40) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+    }
+
+    var payload: [String: Any] = [
+        "elements": elements,
+        "truncated": truncated,
+    ]
+    if !windowTitle.isEmpty { payload["windowTitle"] = windowTitle }
+    if let appName = targetApp?.localizedName, !appName.isEmpty { payload["processName"] = appName }
+    return payload
 }
 
 private func keyCodeFor(_ raw: String) -> CGKeyCode? {
@@ -820,21 +1014,36 @@ while let line = readLine() {
     }
     if cmd == "screenshot" {
         do {
-            let b64 = try captureDisplayJpeg(displayId: bridge.displayId, width: width, height: height)
+            let targetW = req["width"] as? Int ?? width
+            let targetH = req["height"] as? Int ?? height
+            let qualityInt = req["quality"] as? Int ?? 80
+            let cropObj = req["crop"] as? [String: Any]
+            let captured = try captureDisplayJpeg(
+                displayId: bridge.displayId,
+                logicalWidth: width,
+                logicalHeight: height,
+                targetWidth: targetW,
+                targetHeight: targetH,
+                quality: Double(qualityInt) / 100.0,
+                crop: cropObj
+            )
             writeJson([
                 "id": id,
                 "ok": true,
                 "data": [
-                    "width": width,
-                    "height": height,
+                    "width": captured.width,
+                    "height": captured.height,
                     "mimeType": "image/jpeg",
-                    "data": b64,
+                    "data": captured.base64,
                     "capturedAt": Int64(Date().timeIntervalSince1970 * 1000),
                 ],
             ])
         } catch {
             writeJson(["id": id, "ok": false, "error": error.localizedDescription])
         }
+    } else if cmd == "ui_tree" {
+        let snapshot = inspectVirtualDisplayUiTree(bounds: bridge.bounds())
+        writeJson(["id": id, "ok": true, "data": snapshot])
     } else if cmd == "action", let action = req["action"] as? [String: Any] {
         performAction(action, bounds: bridge.bounds())
         writeJson(["id": id, "ok": true, "data": [:]])

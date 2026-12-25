@@ -11,7 +11,10 @@ import { describeError } from '../../common/redact'
 import type {
   VirtualDesktopAction,
   VirtualDesktopConfig,
+  VirtualDesktopCropRect,
   VirtualDesktopDiagnostics,
+  VirtualDesktopUiElement,
+  VirtualDesktopUiSnapshot,
 } from '../../../src/shared/virtual-desktop'
 import {
   VirtualDesktopCredentialRequiredError,
@@ -37,7 +40,14 @@ export interface MacVirtualDesktopDriverOptions {
   resourcesPath: string
   userDataDir: string
   isPackaged: boolean
-  encodeRgbaToJpeg: (rgba: Buffer, srcWidth: number, srcHeight: number, targetWidth: number, targetHeight: number) => Promise<Buffer>
+  encodeRgbaToJpeg: (
+    rgba: Buffer,
+    srcWidth: number,
+    srcHeight: number,
+    targetWidth: number,
+    targetHeight: number,
+    options?: { quality?: number; crop?: VirtualDesktopCropRect },
+  ) => Promise<Buffer>
   openExternalUrl?: (url: string) => Promise<void>
 }
 
@@ -347,35 +357,86 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
     })
   }
 
-  async captureFrame(signal?: AbortSignal, _options?: VirtualDesktopCaptureOptions): Promise<VirtualDesktopCapturedFrame> {
+  async captureFrame(signal?: AbortSignal, options?: VirtualDesktopCaptureOptions): Promise<VirtualDesktopCapturedFrame> {
+    const targetW = options?.crop ? options.crop.width : (options?.targetWidth ?? this.dimensions.width)
+    const targetH = options?.crop ? options.crop.height : (options?.targetHeight ?? this.dimensions.height)
     if (this.activeMode === 'macos-vnc' && this.rfb) {
       const snapshot = await this.rfb.captureFramebuffer(false, signal)
       const jpeg = await this.options.encodeRgbaToJpeg(
         snapshot.rgba,
         snapshot.width,
         snapshot.height,
-        this.dimensions.width,
-        this.dimensions.height,
+        targetW,
+        targetH,
+        {
+          ...(typeof options?.quality === 'number' ? { quality: options.quality } : {}),
+          ...(options?.crop ? { crop: options.crop } : {}),
+        },
       )
       return {
-        width: this.dimensions.width,
-        height: this.dimensions.height,
+        width: targetW,
+        height: targetH,
         mimeType: 'image/jpeg',
         data: jpeg.toString('base64'),
         capturedAt: Date.now(),
       }
     }
     if (this.activeMode === 'macos-virtual-display') {
-      const raw = await this.swiftRpc({ cmd: 'screenshot' }, 10_000, signal) as Record<string, unknown>
+      const raw = await this.swiftRpc({
+        cmd: 'screenshot',
+        width: targetW,
+        height: targetH,
+        ...(typeof options?.quality === 'number' ? { quality: options.quality } : {}),
+        ...(options?.crop ? { crop: options.crop } : {}),
+      }, 10_000, signal) as Record<string, unknown>
       return {
-        width: typeof raw?.width === 'number' ? raw.width : this.dimensions.width,
-        height: typeof raw?.height === 'number' ? raw.height : this.dimensions.height,
+        width: typeof raw?.width === 'number' ? raw.width : targetW,
+        height: typeof raw?.height === 'number' ? raw.height : targetH,
         mimeType: 'image/jpeg',
         data: typeof raw?.data === 'string' ? raw.data : '',
         capturedAt: typeof raw?.capturedAt === 'number' ? raw.capturedAt : Date.now(),
       }
     }
     throw new Error('macOS 虚拟桌面尚未连接。')
+  }
+
+  async inspectUiElements(signal?: AbortSignal): Promise<VirtualDesktopUiSnapshot | null> {
+    if (this.activeMode !== 'macos-virtual-display') return null
+    try {
+      const raw = await this.swiftRpc({ cmd: 'ui_tree' }, 2500, signal) as Record<string, unknown>
+      if (!raw || !Array.isArray(raw.elements)) return null
+      const elements: VirtualDesktopUiElement[] = []
+      for (const item of raw.elements) {
+        if (!item || typeof item !== 'object') continue
+        const rec = item as Record<string, unknown>
+        const role = typeof rec.role === 'string' ? rec.role.trim() : ''
+        const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+        const x = typeof rec.x === 'number' ? Math.round(rec.x) : -1
+        const y = typeof rec.y === 'number' ? Math.round(rec.y) : -1
+        const width = typeof rec.width === 'number' ? Math.max(1, Math.round(rec.width)) : 0
+        const height = typeof rec.height === 'number' ? Math.max(1, Math.round(rec.height)) : 0
+        if (!role || x < 0 || y < 0 || width <= 0 || height <= 0) continue
+        elements.push({
+          id: `e${elements.length + 1}`,
+          role,
+          name,
+          x,
+          y,
+          width,
+          height,
+          ...(typeof rec.value === 'string' && rec.value ? { value: rec.value } : {}),
+          ...(typeof rec.enabled === 'boolean' ? { enabled: rec.enabled } : {}),
+        })
+      }
+      return {
+        ...(typeof raw.windowTitle === 'string' && raw.windowTitle ? { windowTitle: raw.windowTitle } : {}),
+        ...(typeof raw.processName === 'string' && raw.processName ? { processName: raw.processName } : {}),
+        elements,
+        ...(raw.truncated === true ? { truncated: true } : {}),
+      }
+    } catch {
+      return null
+    }
   }
 
   async performAction(action: VirtualDesktopAction, signal?: AbortSignal): Promise<void> {

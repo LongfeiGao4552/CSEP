@@ -1,12 +1,15 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import {
+  VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL,
   VIRTUAL_DESKTOP_ACTION_TOOL,
   VIRTUAL_DESKTOP_HANDOFF_TOOL,
   VIRTUAL_DESKTOP_SCREENSHOT_TOOL,
   defaultVirtualDesktopConfig,
+  type VirtualDesktopAction,
+  type VirtualDesktopScreenshotOptions,
 } from '../../../src/shared/virtual-desktop'
-import type { VirtualDesktopAgent } from '../../domain/virtual-desktop'
+import type { VirtualDesktopAgent, VirtualDesktopObservation } from '../../domain/virtual-desktop'
 import type { PiMessage } from './pi-coding-agent-adapter'
 import {
   VIRTUAL_DESKTOP_DISABLED_GUIDELINES,
@@ -16,7 +19,7 @@ import {
 } from './pi-virtual-desktop-tools'
 
 describe('pi-virtual-desktop-tools', () => {
-  it('executes screenshot, action, and handoff tools with image + text outputs', async () => {
+  it('executes screenshot, action, action_sequence, and handoff tools with UI elements and image outputs', async () => {
     const state = {
       supported: true,
       platform: 'win32' as const,
@@ -35,37 +38,95 @@ describe('pi-virtual-desktop-tools', () => {
       config: { ...defaultVirtualDesktopConfig(), enabled: true },
       diagnostics: null,
     }
-    const frame = { sequence: 1, width: 1280, height: 800, mimeType: 'image/jpeg' as const, data: 'AAAA', capturedAt: 100 }
+    const ui = {
+      windowTitle: 'Chrome',
+      elements: [{ id: 'e1', role: 'edit', name: '搜索', x: 400, y: 80, width: 300, height: 32, enabled: true }],
+    }
+    const baseFrame = { sequence: 1, width: 1024, height: 640, mimeType: 'image/jpeg' as const, data: 'AAAA', capturedAt: 100 }
+    const recordedShotOpts: Array<VirtualDesktopScreenshotOptions | undefined> = []
+    const recordedActCalls: Array<{ action: VirtualDesktopAction; options?: VirtualDesktopScreenshotOptions }> = []
+    const recordedSeqCalls: Array<{ steps: readonly VirtualDesktopAction[]; options?: VirtualDesktopScreenshotOptions }> = []
+
+    const makeObs = (seq: number, opts?: VirtualDesktopScreenshotOptions): VirtualDesktopObservation => ({
+      frame: { ...baseFrame, sequence: seq, width: opts?.detail === 'high' ? 1280 : 1024, height: opts?.detail === 'high' ? 800 : 640 },
+      state,
+      detail: opts?.crop ? 'high' : (opts?.detail ?? 'standard'),
+      desktopWidth: 1280,
+      desktopHeight: 800,
+      coordWidth: opts?.detail === 'high' ? 1280 : 1024,
+      coordHeight: opts?.detail === 'high' ? 800 : 640,
+      ...(opts?.crop ? { crop: opts.crop } : {}),
+      ui,
+    })
+
     const agent: VirtualDesktopAgent = {
       width: 1280,
       height: 800,
-      async screenshot() { return { frame, state } },
-      async act() { return { frame: { ...frame, sequence: 2 }, state } },
-      async requestHandoff() { return { resumed: true, frame: { ...frame, sequence: 3 }, note: 'ok' } },
+      async screenshot(_signal, opts) {
+        recordedShotOpts.push(opts)
+        return makeObs(1, opts)
+      },
+      async act(action, _signal, opts) {
+        recordedActCalls.push({ action, options: opts })
+        return makeObs(2, opts)
+      },
+      async actSequence(steps, _signal, opts) {
+        recordedSeqCalls.push({ steps, options: opts })
+        return { ...makeObs(3, opts), completedSteps: steps.length, totalSteps: steps.length }
+      },
+      async requestHandoff() {
+        return { resumed: true, frame: { ...baseFrame, sequence: 4 }, ui, note: 'ok' }
+      },
     }
+
     const defs = virtualDesktopToolDefinitions(agent)
     assert.deepEqual(defs.map(d => d.name), [
       VIRTUAL_DESKTOP_SCREENSHOT_TOOL,
       VIRTUAL_DESKTOP_ACTION_TOOL,
+      VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL,
       VIRTUAL_DESKTOP_HANDOFF_TOOL,
     ])
 
-    const shotRes = await defs[0].execute('c1', {}, undefined, undefined, undefined as never)
+    const shotRes = await defs[0].execute('c1', { detail: 'high', crop: { x: 100, y: 100, width: 200, height: 120 } }, undefined, undefined, undefined as never)
     assert.equal(shotRes.content.length, 2)
     assert.equal(shotRes.content[1].type, 'image')
+    const shotJson = JSON.parse((shotRes.content[0] as { type: 'text'; text: string }).text)
+    assert.equal(shotJson.detail, 'high')
+    assert.deepEqual(shotJson.crop, { x: 100, y: 100, width: 200, height: 120 })
+    assert.equal(shotJson.ui.elements[0].id, 'e1')
+    assert.equal(recordedShotOpts[0]?.crop?.width, 200)
 
-    const actRes = await defs[1].execute('c2', { action: 'click', x: 10, y: 20 }, undefined, undefined, undefined as never)
+    const actRes = await defs[1].execute('c2', { action: 'click_element', elementId: 'e1', detail: 'high' }, undefined, undefined, undefined as never)
     assert.equal(actRes.content.length, 2)
+    assert.equal(recordedActCalls[0]?.action.action, 'click_element')
+    assert.equal(recordedActCalls[0]?.options?.detail, 'high')
 
-    const handoffRes = await defs[2].execute('c3', { reason: '请扫码登录' }, undefined, undefined, undefined as never)
+    const seqRes = await defs[2].execute('c3', {
+      steps: [
+        { action: 'fill_element', elementId: 'e1', text: '通勤双肩包', submit: true },
+        { action: 'wait', ms: 500 },
+      ],
+      detail: 'standard',
+    }, undefined, undefined, undefined as never)
+    assert.equal(seqRes.content.length, 2)
+    assert.equal(seqRes.content[1].type, 'image')
+    const seqJson = JSON.parse((seqRes.content[0] as { type: 'text'; text: string }).text)
+    assert.equal(seqJson.completedSteps, 2)
+    assert.equal(seqJson.totalSteps, 2)
+    assert.equal(seqJson.ui.elements[0].name, '搜索')
+    assert.equal(recordedSeqCalls[0]?.steps.length, 2)
+
+    const handoffRes = await defs[3].execute('c4', { reason: '请扫码登录' }, undefined, undefined, undefined as never)
     assert.equal(handoffRes.content.length, 2)
+    const handoffJson = JSON.parse((handoffRes.content[0] as { type: 'text'; text: string }).text)
+    assert.equal(handoffJson.ui.elements[0].id, 'e1')
   })
 
-  it('compacts older virtual desktop screenshots while retaining the latest N frames', () => {
-    const makeResult = (idx: number): PiMessage => ({
+  it('compacts older virtual desktop screenshots across single and batched tools while retaining the latest N frames', () => {
+    const makeResult = (idx: number, toolName: string): PiMessage => ({
       role: 'toolResult',
       toolCallId: `id-${idx}`,
-      toolName: VIRTUAL_DESKTOP_ACTION_TOOL,
+      toolName,
       isError: false,
       timestamp: idx,
       content: [
@@ -73,7 +134,13 @@ describe('pi-virtual-desktop-tools', () => {
         { type: 'image', mimeType: 'image/jpeg', data: `IMG_${idx}` },
       ],
     })
-    const history = [makeResult(1), makeResult(2), makeResult(3), makeResult(4), makeResult(5)]
+    const history = [
+      makeResult(1, VIRTUAL_DESKTOP_SCREENSHOT_TOOL),
+      makeResult(2, VIRTUAL_DESKTOP_ACTION_TOOL),
+      makeResult(3, VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL),
+      makeResult(4, VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL),
+      makeResult(5, VIRTUAL_DESKTOP_ACTION_TOOL),
+    ]
     const compacted = compactVirtualDesktopHistory(history, 2)
     assert.equal(compacted[0].role === 'toolResult' && compacted[0].content.some(p => p.type === 'image'), false)
     assert.equal(compacted[2].role === 'toolResult' && compacted[2].content.some(p => p.type === 'image'), false)
@@ -87,9 +154,14 @@ describe('pi-virtual-desktop-tools', () => {
     assert.match(prompt, /电脑应用操控/u)
   })
 
-  it('instructs the model not to retry or hijack the main desktop when virtual desktop is busy or stopped', () => {
+  it('instructs the model to use UI elements, batching, crop zoom, and respect busy/stopped states', () => {
     const prompt = VIRTUAL_DESKTOP_GUIDELINES.join('\n')
     assert.match(prompt, /正被其他任务使用/u)
     assert.match(prompt, /虚拟桌面操控已停止/u)
+    assert.match(prompt, /virtual_desktop_action_sequence/u)
+    assert.match(prompt, /click_element/u)
+    assert.match(prompt, /fill_element/u)
+    assert.match(prompt, /crop/u)
+    assert.match(prompt, /ui\.elements/u)
   })
 })

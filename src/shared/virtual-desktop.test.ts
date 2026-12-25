@@ -2,12 +2,16 @@ import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import {
   DEFAULT_BLOCKED_APPS,
+  VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL,
   describeVirtualDesktopAction,
   findBlockedLaunchArg,
   findUnsafeLaunchReason,
   isBlockedAppTarget,
+  isVirtualDesktopTool,
   virtualDesktopActionSchema,
+  virtualDesktopActionSequenceSchema,
   virtualDesktopCommandSchema,
+  virtualDesktopScreenshotOptionsSchema,
   virtualDesktopStreamSchema,
 } from './virtual-desktop'
 
@@ -65,5 +69,44 @@ describe('shared virtual-desktop contracts', () => {
       config: { enabled: true, width: 1280, height: 800, macosMode: 'macos-vnc', vncPort: 5900 },
     })
     assert.equal(cfg.action, 'configure')
+  })
+
+  it('validates element actions, action sequences, and screenshot detail/crop options cleanly', () => {
+    assert.equal(isVirtualDesktopTool(VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL), true)
+
+    const clickEl = virtualDesktopActionSchema.parse({ action: 'click_element', elementId: 'e3', doubleClick: true })
+    assert.equal(describeVirtualDesktopAction(clickEl), '正在双击控件')
+    assert.doesNotMatch(describeVirtualDesktopAction(clickEl), /e3/u)
+
+    const rightClickEl = virtualDesktopActionSchema.parse({ action: 'click_element', name: '提交订单', button: 'right' })
+    assert.equal(describeVirtualDesktopAction(rightClickEl), '正在右键点击控件')
+    assert.doesNotMatch(describeVirtualDesktopAction(rightClickEl), /提交订单/u)
+
+    const fillEl = virtualDesktopActionSchema.parse({ action: 'fill_element', name: '搜索框', text: 'secret-query', submit: true })
+    assert.equal(describeVirtualDesktopAction(fillEl), '正在填写输入框')
+    assert.doesNotMatch(describeVirtualDesktopAction(fillEl), /secret-query|搜索框/u)
+
+    const seq = virtualDesktopActionSequenceSchema.parse({
+      steps: [
+        { action: 'fill_element', elementId: 'e1', text: '书包', submit: true },
+        { action: 'wait', ms: 600 },
+      ],
+      detail: 'standard',
+    })
+    assert.equal(seq.steps.length, 2)
+    assert.throws(() => virtualDesktopActionSequenceSchema.parse({ steps: [] }))
+    assert.throws(() => virtualDesktopActionSequenceSchema.parse({
+      steps: Array.from({ length: 13 }, () => ({ action: 'wait', ms: 100 })),
+    }))
+
+    const shotOpts = virtualDesktopScreenshotOptionsSchema.parse({
+      detail: 'high',
+      crop: { x: 100, y: 120, width: 320, height: 240 },
+      includeElements: true,
+    })
+    assert.equal(shotOpts.crop?.width, 320)
+    assert.throws(() => virtualDesktopScreenshotOptionsSchema.parse({
+      crop: { x: 0, y: 0, width: 16, height: 16 },
+    }))
   })
 })
