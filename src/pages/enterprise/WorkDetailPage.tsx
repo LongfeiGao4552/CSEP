@@ -278,7 +278,10 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
           </div>}
           {isConversation ? <section className="ent-chat-panel" aria-label="工作对话">
             <WorkConversation key={`${workspace.attachmentScopeKey}:${work.id}`} openScriptPanel={setPanel} rerunDisabled={rerunDisabled} followupPermission={followupPermission} work={work} workspace={workspace} mediaRetryState={mediaSummary.retryState} onSkippedChange={setConversationSkipped} addFileRef={addToConversation}
-              beforeComposer={<VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />} />
+              beforeComposer={<>
+                {!origin && <InlineFileApproval taskId={work.id} />}
+                <VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />
+              </>} />
           </section> : !origin ? (work.isActive ? transcript : <ArrangementDiscussion work={work} workspace={workspace} execution={transcript} />)
             : canDiscussResult ? <section className="ent-chat-panel ent-execution-chat ent-scheduled-chat" aria-label="本次定时执行的对话">
             {followup ? <WorkConversation key={followup.id} rerunDisabled={rerunDisabled} followupPermission={followupPermission} work={followup} workspace={workspace} addFileRef={addToConversation}
@@ -298,7 +301,6 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
               </div>
             </>}
           </section> : transcript}
-          {isConversation && !origin && <InlineFileApproval taskId={work.id} />}
         </div>
         {browserTaskId && browserOpen && <BrowserWorkspacePanel taskId={browserTaskId} browser={browser}
           obscured={panel !== null || (virtualDesktopOpen && virtualDesktop.expanded)} onClosed={() => browserToggle.current?.focus()} />}
