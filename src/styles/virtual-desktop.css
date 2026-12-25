@@ -1151,6 +1151,64 @@
   cursor: not-allowed;
 }
 
+.ent-vd-wb-probe-feedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.55;
+  animation: ent-vd-feedback-in 180ms ease;
+}
+
+.ent-vd-wb-probe-feedback svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.ent-vd-wb-probe-feedback.warn {
+  border: 1px solid color-mix(in srgb, var(--ent-warn, #a15c07) 26%, var(--ent-line));
+  background: color-mix(in srgb, var(--ent-warn, #a15c07) 7%, var(--ent-panel));
+  color: var(--ent-warn, #a15c07);
+}
+
+.ent-vd-wb-probe-feedback.ok {
+  border: 1px solid color-mix(in srgb, #00b578 30%, var(--ent-line));
+  background: color-mix(in srgb, #00b578 8%, var(--ent-panel));
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-wb-probe-feedback.ok svg {
+  color: #00b578;
+}
+
+.ent-vd-wb-probe-time {
+  margin-left: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+}
+
+@keyframes ent-vd-feedback-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ent-vd-settings .ent-spin,
+  .ent-vd-wb-probe-feedback {
+    animation: none;
+  }
+}
+
 .ent-vd-toggle {
   position: relative;
   display: inline-flex;

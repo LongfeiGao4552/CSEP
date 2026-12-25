@@ -1,7 +1,14 @@
-import { CheckCircle2, KeyRound, Laptop, Monitor, Play, Plus, RefreshCw, Square, Wrench, X } from 'lucide-react'
+import { CheckCircle2, Info, KeyRound, Laptop, Monitor, Play, Plus, RefreshCw, Square, Wrench, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  describeVirtualDesktopProbeFeedback,
+  formatProbeTime,
+  type VirtualDesktopProbeFeedback,
+} from '../../features/enterprise/virtual-desktop-probe-feedback'
 import type { VirtualDesktopMacMode, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
+
+const MIN_PROBE_FEEDBACK_MS = 300
 
 const RESOLUTION_PRESETS = [
   { label: '1280 × 800（推荐）', width: 1280, height: 800 },
@@ -36,6 +43,8 @@ export function VirtualDesktopSettings() {
   const api = typeof window !== 'undefined' ? window.electronAPI : undefined
   const [state, setState] = useState<VirtualDesktopState | null>(null)
   const [busy, setBusy] = useState(false)
+  const [probing, setProbing] = useState(false)
+  const [probeFeedback, setProbeFeedback] = useState<(VirtualDesktopProbeFeedback & { seq: number; time: string }) | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [credentialInput, setCredentialInput] = useState('')
   const [vncUsername, setVncUsername] = useState('')
@@ -44,6 +53,14 @@ export function VirtualDesktopSettings() {
   const [newAppInput, setNewAppInput] = useState('')
   const addAppInputRef = useRef<HTMLInputElement | null>(null)
   const pendingSettingsReturnRef = useRef(false)
+  const probingRef = useRef(false)
+  const probeSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const syncFields = useCallback((next: VirtualDesktopState) => {
     setState(next)
@@ -76,6 +93,37 @@ export function VirtualDesktopSettings() {
     }
   }, [api, syncFields])
 
+  const handleProbe = useCallback(async () => {
+    if (!api?.virtualDesktopCommand || probingRef.current) return
+    probingRef.current = true
+    setProbing(true)
+    setError(null)
+    try {
+      const [res] = await Promise.all([
+        api.virtualDesktopCommand({ action: 'probe' }),
+        new Promise<void>(resolve => { setTimeout(resolve, MIN_PROBE_FEEDBACK_MS) }),
+      ])
+      if (!mountedRef.current) return
+      if (res.success && res.data?.state) {
+        syncFields(res.data.state)
+        const feedback = describeVirtualDesktopProbeFeedback(res.data.state)
+        probeSeqRef.current += 1
+        setProbeFeedback({
+          ...feedback,
+          seq: probeSeqRef.current,
+          time: formatProbeTime(new Date()),
+        })
+      } else {
+        setError(res.error?.message || '环境检测失败，请重试。')
+      }
+    } catch {
+      if (mountedRef.current) setError('无法连接本地虚拟桌面服务，请重试。')
+    } finally {
+      probingRef.current = false
+      if (mountedRef.current) setProbing(false)
+    }
+  }, [api, syncFields])
+
   useEffect(() => {
     if (!api?.virtualDesktopCommand) return
     void runCommand({ action: 'state' }).then(loaded => {
@@ -92,11 +140,11 @@ export function VirtualDesktopSettings() {
     const onFocus = () => {
       if (!pendingSettingsReturnRef.current) return
       pendingSettingsReturnRef.current = false
-      void runCommand({ action: 'probe' }, true)
+      void handleProbe()
     }
     window.addEventListener('focus', onFocus)
     return () => { window.removeEventListener('focus', onFocus) }
-  }, [runCommand])
+  }, [handleProbe])
 
   useEffect(() => {
     if (addingApp) {
@@ -122,6 +170,7 @@ export function VirtualDesktopSettings() {
   }
 
   const handleToggleEnabled = async (nextEnabled: boolean) => {
+    if (!nextEnabled) setProbeFeedback(null)
     const updated = await runCommand({ action: 'configure', config: { enabled: nextEnabled } })
     if (updated && nextEnabled && !updated.diagnostics) {
       await runCommand({ action: 'probe' }, true)
@@ -172,6 +221,7 @@ export function VirtualDesktopSettings() {
       },
     })
     if (updated && nextMacMode) {
+      setProbeFeedback(null)
       await runCommand({ action: 'probe' }, true)
     }
   }
@@ -179,6 +229,10 @@ export function VirtualDesktopSettings() {
   const remainingSuggestions = QUICK_BLOCK_SUGGESTIONS.filter(
     name => !blockedApps.some(existing => existing.toLowerCase() === name.toLowerCase()),
   )
+  const visibleProbeFeedback =
+    probeFeedback && !(probeFeedback.tone === 'warn' && envReady)
+      ? probeFeedback
+      : null
 
   return (
     <div className="ent-vd-settings">
@@ -223,27 +277,65 @@ export function VirtualDesktopSettings() {
               {state?.enabled && isMac && macMode === 'macos-virtual-display' && state.diagnostics && !envReady && (
                 <>
                   {!state.diagnostics.screenRecordingGranted && (
-                    <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacSettings('screen-recording')}>
+                    <button type="button" className="ent-vd-inline-action" disabled={busy || probing} onClick={() => openMacSettings('screen-recording')}>
                       授权屏幕录制
                     </button>
                   )}
                   {!state.diagnostics.accessibilityGranted && (
-                    <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacSettings('accessibility')}>
+                    <button type="button" className="ent-vd-inline-action" disabled={busy || probing} onClick={() => openMacSettings('accessibility')}>
                       授权辅助功能
                     </button>
                   )}
-                  <button type="button" className="ent-vd-inline-action ghost" disabled={busy} onClick={() => void runCommand({ action: 'probe' })}>
-                    重新检测
+                  <button
+                    type="button"
+                    className="ent-vd-inline-action ghost"
+                    disabled={busy || probing}
+                    aria-busy={probing || undefined}
+                    onClick={() => void handleProbe()}
+                  >
+                    <RefreshCw size={12} className={probing ? 'ent-spin' : undefined} aria-hidden />
+                    {probing ? '检测中…' : '重新检测'}
                   </button>
                 </>
               )}
 
               {state?.enabled && isMac && macMode === 'macos-vnc' && state.diagnostics && !envReady && (
-                <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacSettings('screen-sharing')}>
-                  打开屏幕共享设置
-                </button>
+                <>
+                  <button type="button" className="ent-vd-inline-action" disabled={busy || probing} onClick={() => openMacSettings('screen-sharing')}>
+                    打开屏幕共享设置
+                  </button>
+                  <button
+                    type="button"
+                    className="ent-vd-inline-action ghost"
+                    disabled={busy || probing}
+                    aria-busy={probing || undefined}
+                    onClick={() => void handleProbe()}
+                  >
+                    <RefreshCw size={12} className={probing ? 'ent-spin' : undefined} aria-hidden />
+                    {probing ? '检测中…' : '重新检测'}
+                  </button>
+                </>
               )}
             </div>
+
+            {visibleProbeFeedback && (
+              <div
+                key={visibleProbeFeedback.seq}
+                className={`ent-vd-wb-probe-feedback ${visibleProbeFeedback.tone}`}
+                role="status"
+                aria-live="polite"
+              >
+                {visibleProbeFeedback.tone === 'ok' ? (
+                  <CheckCircle2 size={14} aria-hidden />
+                ) : (
+                  <Info size={14} aria-hidden />
+                )}
+                <span>
+                  {visibleProbeFeedback.message}
+                  <time className="ent-vd-wb-probe-time">{visibleProbeFeedback.time}</time>
+                </span>
+              </div>
+            )}
           </div>
 
           <label className="ent-vd-toggle" aria-label="开启或关闭电脑应用操控">
@@ -389,9 +481,9 @@ export function VirtualDesktopSettings() {
                   {statusText(state)}
                 </span>
               )}
-              <button type="button" className="ent-btn sm" disabled={busy || !supported} onClick={() => void runCommand({ action: 'probe' })}>
-                <RefreshCw size={13} className={busy ? 'ent-spin' : undefined} aria-hidden />
-                检测环境
+              <button type="button" className="ent-btn sm" disabled={busy || probing || !supported} aria-busy={probing || undefined} onClick={() => void handleProbe()}>
+                <RefreshCw size={13} className={probing ? 'ent-spin' : undefined} aria-hidden />
+                {probing ? '检测中…' : '检测环境'}
               </button>
               {connected ? (
                 <button type="button" className="ent-btn danger sm" disabled={busy} onClick={() => void runCommand({ action: 'stop' })}>
