@@ -50,21 +50,31 @@ export function useVirtualDesktop(taskId?: string) {
 
   useEffect(() => {
     if (!available) return
+    let cancelled = false
     const isTaskActiveStatus = (s: VirtualDesktopState['status']) =>
       s === 'starting' || s === 'running' || s === 'handoff' || s === 'takeover'
     void command({ action: 'state' }, true).then(data => {
+      if (cancelled) return
       const current = data?.state
       if (!current) return
       setState(current)
       if (taskId && current.activeTaskId === taskId && isTaskActiveStatus(current.status)) {
         setOpen(true)
+      } else {
+        setOpen(false)
+        setExpanded(false)
       }
     })
     const off = api?.onVirtualDesktopChanged?.(next => {
+      if (cancelled) return
       setState(next)
       if (taskId && next.activeTaskId === taskId && isTaskActiveStatus(next.status)) {
         setOpen(true)
-      } else if (next.status === 'idle' || next.status === 'disabled') {
+      } else if (
+        next.status === 'idle' ||
+        next.status === 'disabled' ||
+        (taskId && next.activeTaskId && next.activeTaskId !== taskId)
+      ) {
         lastFrameHashRef.current = undefined
         setFrame(null)
         setStreamActive(false)
@@ -72,7 +82,10 @@ export function useVirtualDesktop(taskId?: string) {
         setExpanded(false)
       }
     })
-    return () => { off?.() }
+    return () => {
+      cancelled = true
+      off?.()
+    }
   }, [api, available, command, taskId])
 
   const connected = Boolean(state && ['ready', 'running', 'takeover', 'handoff'].includes(state.status))
@@ -118,6 +131,7 @@ export function useVirtualDesktop(taskId?: string) {
     }
   }, [api, connected, open, state?.status, streamActive])
 
+  const isSessionOwner = Boolean(!state?.activeTaskId || !taskId || state.activeTaskId === taskId)
   const hasActiveSession = Boolean(
     taskId &&
     state &&
@@ -134,7 +148,7 @@ export function useVirtualDesktop(taskId?: string) {
     busy,
     error,
     hasActiveSession,
-    waiting: state?.status === 'handoff' || state?.status === 'auth_required',
+    waiting: Boolean(isSessionOwner && (state?.status === 'handoff' || state?.status === 'auth_required')),
     setStreamActive,
     markInteractiveBurst,
     toggle: () => {
@@ -165,7 +179,8 @@ interface PanelProps {
 /** 对话框内联本机账户验证卡片：简洁单行密码输入，本机加密保存后继续虚拟桌面任务。 */
 export function VirtualDesktopAuthCard({ taskId, desktop }: { taskId?: string; desktop: ReturnType<typeof useVirtualDesktop> }) {
   const { state, busy, command } = desktop
-  const authPrompt = state?.status === 'auth_required' ? state.authPrompt : null
+  const isOwner = Boolean(!state?.activeTaskId || !taskId || state.activeTaskId === taskId)
+  const authPrompt = isOwner && state?.status === 'auth_required' ? state.authPrompt : null
   const [account, setAccount] = useState('')
   const [editingAccount, setEditingAccount] = useState(false)
   const [password, setPassword] = useState('')
@@ -174,7 +189,7 @@ export function VirtualDesktopAuthCard({ taskId, desktop }: { taskId?: string; d
   const [localError, setLocalError] = useState<string | null>(null)
   const passwordInputRef = useRef<HTMLInputElement | null>(null)
 
-  const isAuthRequired = state?.status === 'auth_required' && Boolean(authPrompt)
+  const isAuthRequired = isOwner && state?.status === 'auth_required' && Boolean(authPrompt)
   const promptAccountName = authPrompt?.accountName ?? ''
   const savedUsername = state?.config.vncUsername ?? ''
 

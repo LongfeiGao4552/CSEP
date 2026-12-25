@@ -24,6 +24,13 @@ export class VirtualDesktopBlockedError extends Error {
   }
 }
 
+export class VirtualDesktopBusyError extends Error {
+  constructor(readonly activeTaskId: string) {
+    super('当前虚拟桌面正被其他任务使用，请等待该任务完成后重试，或先暂停该任务的虚拟桌面操作。')
+    this.name = 'VirtualDesktopBusyError'
+  }
+}
+
 export class VirtualDesktopCredentialRequiredError extends Error {
   readonly accountName: string
   readonly isMicrosoftAccount: boolean

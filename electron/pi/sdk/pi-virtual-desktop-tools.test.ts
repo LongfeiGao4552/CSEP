@@ -8,7 +8,12 @@ import {
 } from '../../../src/shared/virtual-desktop'
 import type { VirtualDesktopAgent } from '../../domain/virtual-desktop'
 import type { PiMessage } from './pi-coding-agent-adapter'
-import { VIRTUAL_DESKTOP_DISABLED_GUIDELINES, compactVirtualDesktopHistory, virtualDesktopToolDefinitions } from './pi-virtual-desktop-tools'
+import {
+  VIRTUAL_DESKTOP_DISABLED_GUIDELINES,
+  VIRTUAL_DESKTOP_GUIDELINES,
+  compactVirtualDesktopHistory,
+  virtualDesktopToolDefinitions,
+} from './pi-virtual-desktop-tools'
 
 describe('pi-virtual-desktop-tools', () => {
   it('executes screenshot, action, and handoff tools with image + text outputs', async () => {
@@ -80,5 +85,10 @@ describe('pi-virtual-desktop-tools', () => {
     const prompt = VIRTUAL_DESKTOP_DISABLED_GUIDELINES.join('\n')
     assert.match(prompt, /设置 → 电脑操控/u)
     assert.match(prompt, /电脑应用操控/u)
+  })
+
+  it('instructs the model not to retry or hijack the main desktop when virtual desktop is busy', () => {
+    const prompt = VIRTUAL_DESKTOP_GUIDELINES.join('\n')
+    assert.match(prompt, /正被其他任务使用/u)
   })
 })

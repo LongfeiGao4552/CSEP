@@ -18,6 +18,7 @@ import {
 } from '../../../src/shared/virtual-desktop'
 import {
   VirtualDesktopBlockedError,
+  VirtualDesktopBusyError,
   VirtualDesktopCredentialRequiredError,
   VirtualDesktopStopped,
   type VirtualDesktopAgent,
@@ -74,7 +75,6 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   private pauseBarrier: PauseBarrier | null = null
   private authBarrier: PauseBarrier | null = null
   private activeTurnAbort: AbortController | null = null
-  private detachParentAbort: (() => void) | null = null
   private sessionGeneration = 0
   private opChain: Promise<unknown> = Promise.resolve()
   private previewCaptureInFlight = false
@@ -191,6 +191,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         if (!this.config.enabled) {
           throw new Error('请先在设置中开启「虚拟桌面电脑操控」。')
         }
+        if (input.taskId && this.activeTaskId && this.activeTaskId !== input.taskId) {
+          throw new VirtualDesktopBusyError(this.activeTaskId)
+        }
         try {
           await this.ensureConnected(input.taskId ?? this.activeTaskId ?? undefined, undefined, false)
         } catch (error) {
@@ -206,6 +209,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       case 'submitCredential': {
         if (!this.config.enabled) {
           throw new Error('请先在设置中开启「虚拟桌面电脑操控」。')
+        }
+        if (input.taskId && this.activeTaskId && this.activeTaskId !== input.taskId) {
+          throw new VirtualDesktopBusyError(this.activeTaskId)
         }
         if (typeof input.username === 'string' && input.username.trim() !== this.config.vncUsername) {
           const nextConfig: VirtualDesktopConfig = {
@@ -331,6 +337,25 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     }
   }
 
+  private claimTask(taskId: string, turnAbort: AbortController): void {
+    if (this.options.driver.platform === 'unsupported' || !this.config.enabled) {
+      throw new VirtualDesktopStopped('虚拟桌面电脑操控未开启。')
+    }
+    if (this.activeTaskId && this.activeTaskId !== taskId) {
+      throw new VirtualDesktopBusyError(this.activeTaskId)
+    }
+    if (
+      this.activeTaskId === taskId &&
+      this.activeTurnAbort &&
+      this.activeTurnAbort !== turnAbort &&
+      !this.activeTurnAbort.signal.aborted
+    ) {
+      throw new VirtualDesktopBusyError(this.activeTaskId)
+    }
+    this.activeTaskId = taskId
+    this.activeTurnAbort = turnAbort
+  }
+
   async acquireAgent(taskId: string, signal: AbortSignal): Promise<VirtualDesktopAgent | undefined> {
     await this.ensureSettingsLoaded()
     if (this.options.driver.platform === 'unsupported' || !this.config.enabled) {
@@ -338,22 +363,13 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     }
     if (signal.aborted) return undefined
 
+    // Lazy, non-preemptive binding: ordinary conversations that never invoke virtual
+    // desktop tools never claim activeTaskId or interrupt another active desktop task.
     const turnAbort = new AbortController()
-    const onParentAbort = () => turnAbort.abort(signal.reason ?? new VirtualDesktopStopped())
-    signal.addEventListener('abort', onParentAbort, { once: true })
-
-    // Preempt any stale task slot cleanly.
-    this.detachParentAbort?.()
-    this.detachParentAbort = () => signal.removeEventListener('abort', onParentAbort)
-    if (this.activeTurnAbort && !this.activeTurnAbort.signal.aborted) {
-      this.activeTurnAbort.abort(new VirtualDesktopStopped('新的虚拟桌面任务已接管会话。'))
-    }
-    this.activeTurnAbort = turnAbort
-    this.activeTaskId = taskId
-    this.notify()
-
     const combinedSignal = (callSignal?: AbortSignal): AbortSignal =>
-      callSignal ? AbortSignal.any([callSignal, turnAbort.signal]) : turnAbort.signal
+      callSignal
+        ? AbortSignal.any([signal, turnAbort.signal, callSignal])
+        : AbortSignal.any([signal, turnAbort.signal])
 
     const waitIfPaused = async (opSignal: AbortSignal): Promise<void> => {
       while (this.pauseBarrier) {
@@ -379,6 +395,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       screenshot: async (callSignal?: AbortSignal) => {
         const opSignal = combinedSignal(callSignal)
         opSignal.throwIfAborted()
+        this.claimTask(taskId, turnAbort)
         await waitIfPaused(opSignal)
         await this.ensureConnected(taskId, opSignal)
         opSignal.throwIfAborted()
@@ -391,8 +408,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       act: async (action: VirtualDesktopAction, callSignal?: AbortSignal) => {
         const opSignal = combinedSignal(callSignal)
         opSignal.throwIfAborted()
-        await waitIfPaused(opSignal)
+        this.claimTask(taskId, turnAbort)
         this.assertActionAllowed(action)
+        await waitIfPaused(opSignal)
         await this.ensureConnected(taskId, opSignal)
         opSignal.throwIfAborted()
         this.status = 'running'
@@ -412,6 +430,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       requestHandoff: async (reason: string, callSignal?: AbortSignal) => {
         const opSignal = combinedSignal(callSignal)
         opSignal.throwIfAborted()
+        this.claimTask(taskId, turnAbort)
         await this.ensureConnected(taskId, opSignal)
         opSignal.throwIfAborted()
         const safeReason = redactText(reason.trim() || '请人工完成登录、验证或敏感确认。', 360)
@@ -462,8 +481,6 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       await this.stopSession(new VirtualDesktopStopped('任务已结束，已自动关闭虚拟桌面。'))
       return
     }
-    this.detachParentAbort?.()
-    this.detachParentAbort = null
     this.activeTaskId = null
     this.activeTurnAbort = null
     this.handoffReason = null
@@ -632,8 +649,6 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
 
   private async stopSession(reason?: Error): Promise<void> {
     this.sessionGeneration++
-    this.detachParentAbort?.()
-    this.detachParentAbort = null
     const turnAbort = this.activeTurnAbort
     this.activeTurnAbort = null
     this.activeTaskId = null

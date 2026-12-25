@@ -3,7 +3,9 @@ import * as assert from 'node:assert/strict'
 import { defaultVirtualDesktopConfig, type VirtualDesktopAction, type VirtualDesktopConfig, type VirtualDesktopState } from '../../../src/shared/virtual-desktop'
 import {
   VirtualDesktopBlockedError,
+  VirtualDesktopBusyError,
   VirtualDesktopCredentialRequiredError,
+  VirtualDesktopStopped,
   type VirtualDesktopDriver,
   type VirtualDesktopSettingsPort,
 } from '../../domain/virtual-desktop'
@@ -425,5 +427,107 @@ describe('VirtualDesktopManager', () => {
     assert.equal(finalState.status, 'idle')
     assert.equal(finalState.activeTaskId, null)
     assert.ok(stops >= 2)
+  })
+
+  it('does not let concurrent ordinary chats interrupt or close an active virtual desktop task', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const { driver, actions, getStats } = createFakeDriver()
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+
+    const abortA = new AbortController()
+    const agentA = await manager.acquireAgent('task-a', abortA.signal)
+    assert.ok(agentA)
+    await agentA.screenshot()
+    assert.equal((await manager.getState()).activeTaskId, 'task-a')
+
+    // Task B starts and finishes an ordinary text-only turn without touching virtual desktop tools
+    const abortB = new AbortController()
+    const agentB = await manager.acquireAgent('task-chat-only', abortB.signal)
+    assert.ok(agentB)
+    assert.equal((await manager.getState()).activeTaskId, 'task-a')
+    await manager.releaseTask('task-chat-only')
+
+    // Task A must remain completely unaffected and continue operating
+    assert.equal(getStats().stopped, 0)
+    assert.equal((await manager.getState()).activeTaskId, 'task-a')
+    assert.equal((await manager.getState()).status, 'running')
+    const actRes = await agentA.act({ action: 'click', x: 100, y: 200 })
+    assert.equal(actRes.state.activeTaskId, 'task-a')
+    assert.equal(actions.length, 1)
+
+    await manager.releaseTask('task-a')
+    assert.equal(getStats().stopped, 1)
+    assert.equal((await manager.getState()).activeTaskId, null)
+  })
+
+  it('rejects a second task with VirtualDesktopBusyError without preempting the active owner, then allows it after release or stop', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const { driver, actions, getStats } = createFakeDriver()
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+
+    const abortA = new AbortController()
+    const abortB = new AbortController()
+    const agentA = await manager.acquireAgent('task-a', abortA.signal)
+    const agentB = await manager.acquireAgent('task-b', abortB.signal)
+    assert.ok(agentA && agentB)
+
+    // Task A claims the virtual desktop on first real use
+    await agentA.screenshot()
+    assert.equal((await manager.getState()).activeTaskId, 'task-a')
+
+    // Task B is immediately rejected across all entrypoints without disturbing Task A
+    await assert.rejects(() => agentB.screenshot(), (err: unknown) => {
+      assert.ok(err instanceof VirtualDesktopBusyError)
+      assert.equal(err.activeTaskId, 'task-a')
+      assert.match(err.message, /当前虚拟桌面正被其他任务使用/u)
+      return true
+    })
+    await assert.rejects(() => agentB.act({ action: 'click', x: 10, y: 10 }), VirtualDesktopBusyError)
+    await assert.rejects(() => agentB.requestHandoff('请登录'), VirtualDesktopBusyError)
+    await assert.rejects(() => manager.command({ action: 'start', taskId: 'task-b' }), VirtualDesktopBusyError)
+
+    // Even when Task A is paused in manual takeover, Task B rejects immediately rather than blocking on Task A's barrier
+    await manager.command({ action: 'takeover' })
+    await assert.rejects(() => agentB.screenshot(), VirtualDesktopBusyError)
+    await manager.command({ action: 'resume' })
+
+    // Task A still owns the session and can continue without interruption
+    const continued = await agentA.act({ action: 'click', x: 240, y: 180 })
+    assert.equal(continued.state.activeTaskId, 'task-a')
+    assert.equal(actions.length, 1)
+
+    // User clicks stop on Task A: Task A's same turn stays stopped, while Task B can now cleanly claim the desktop
+    await manager.command({ action: 'stop' })
+    assert.equal(getStats().stopped, 1)
+    await assert.rejects(() => agentA.screenshot(), VirtualDesktopStopped)
+
+    const shotB = await agentB.screenshot()
+    assert.equal(shotB.state.activeTaskId, 'task-b')
+    assert.equal(shotB.state.status, 'running')
+    assert.equal(getStats().started, 2)
+
+    await manager.releaseTask('task-b')
+    assert.equal((await manager.getState()).activeTaskId, null)
+  })
+
+  it('allows only one winner when two tasks invoke virtual desktop concurrently on the same tick', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const { driver, getStats } = createFakeDriver()
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+
+    const abortA = new AbortController()
+    const abortB = new AbortController()
+    const agentA = await manager.acquireAgent('task-race-a', abortA.signal)
+    const agentB = await manager.acquireAgent('task-race-b', abortB.signal)
+    assert.ok(agentA && agentB)
+
+    const [resA, resB] = await Promise.allSettled([agentA.screenshot(), agentB.screenshot()])
+    assert.equal(resA.status, 'fulfilled')
+    assert.equal(resB.status, 'rejected')
+    assert.ok(resB.reason instanceof VirtualDesktopBusyError)
+    assert.equal(getStats().started, 1)
+    assert.equal((await manager.getState()).activeTaskId, 'task-race-a')
+
+    await manager.releaseTask('task-race-a')
   })
 })
