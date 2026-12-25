@@ -257,7 +257,16 @@ test('macOS helper shutdown avoids confirmation dialogs and keeps isolated clean
   assert.doesNotMatch(cleanupCode, /\.terminate\(\)/)
   assert.doesNotMatch(swiftCode, /kAXCloseButtonAttribute/)
   assert.doesNotMatch(swiftCode, /kAXPressAction/)
-  // Must force-terminate session-spawned instances and minimize shared app windows on the virtual display.
+  // Must protect host client (parent Electron app) and never scan arbitrary main-screen apps.
+  assert.match(swiftCode, /protectedHostPids/)
+  assert.match(swiftCode, /getppid\(\)/)
+  assert.match(swiftCode, /--host-pid/)
+  assert.match(swiftCode, /cn\.longdao\.longsilicon/)
+  assert.doesNotMatch(cleanupCode, /CGWindowListCopyWindowInfo/)
+  assert.match(cleanupCode, /CGMainDisplayID\(\)/)
+  assert.match(cleanupCode, /!bounds\.intersects\(mainBounds\)/)
+  assert.match(swiftCode, /!mainBounds\.contains\(center\)/)
+  // Must force-terminate session-spawned instances and minimize only touched shared app windows on the virtual display.
   assert.match(cleanupCode, /\.forceTerminate\(\)/)
   assert.match(cleanupCode, /minimizeAppWindowsOnDisplay/)
   assert.match(swiftCode, /kAXMinimizedAttribute/)

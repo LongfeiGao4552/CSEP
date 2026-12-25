@@ -475,32 +475,61 @@ private func clearChromiumCrashFlag(profileDir: URL) {
     }
 }
 
-private func windowOwnerPidsOnDisplay(bounds: CGRect, excluding excludedPids: Set<pid_t>) -> Set<pid_t> {
-    var pids: Set<pid_t> = []
-    guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-        return pids
+private func parsedHostPid() -> pid_t {
+    let argv = CommandLine.arguments
+    if let idx = argv.firstIndex(of: "--host-pid"), idx + 1 < argv.count,
+       let parsed = Int32(argv[idx + 1]), parsed > 0 {
+        return pid_t(parsed)
     }
-    for info in rawList {
-        let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-        if layer != 0 { continue }
-        guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber,
-              let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-              let bx = (boundsDict["X"] as? NSNumber)?.doubleValue,
-              let by = (boundsDict["Y"] as? NSNumber)?.doubleValue,
-              let bw = (boundsDict["Width"] as? NSNumber)?.doubleValue,
-              let bh = (boundsDict["Height"] as? NSNumber)?.doubleValue
-        else { continue }
-        let pid = pid_t(pidNum.int32Value)
-        if pid <= 0 || excludedPids.contains(pid) { continue }
-        let center = CGPoint(x: bx + bw / 2.0, y: by + bh / 2.0)
-        if bounds.contains(center) {
-            pids.insert(pid)
-        }
-    }
-    return pids
+    return 0
 }
 
-private func minimizeAppWindowsOnDisplay(pid: pid_t, bounds: CGRect) {
+private func hostAppBundleUrl() -> URL? {
+    guard let execPath = CommandLine.arguments.first, !execPath.isEmpty else { return nil }
+    var url = URL(fileURLWithPath: execPath).standardizedFileURL
+    for _ in 0..<8 {
+        if url.pathExtension.lowercased() == "app" {
+            return url
+        }
+        let parent = url.deletingLastPathComponent()
+        if parent.path == url.path { break }
+        url = parent
+    }
+    return nil
+}
+
+private func protectedHostPids() -> Set<pid_t> {
+    var protected: Set<pid_t> = [getpid(), getppid()]
+    let explicitHostPid = parsedHostPid()
+    if explicitHostPid > 0 {
+        protected.insert(explicitHostPid)
+    }
+    var hostBundleIds: Set<String> = ["cn.longdao.longsilicon"]
+    let hostBundlePath = hostAppBundleUrl()?.path
+    for pid in protected where pid > 0 {
+        if let app = NSRunningApplication(processIdentifier: pid),
+           let bundleId = app.bundleIdentifier,
+           !bundleId.isEmpty {
+            hostBundleIds.insert(bundleId)
+        }
+    }
+    for app in NSWorkspace.shared.runningApplications {
+        let pid = app.processIdentifier
+        if pid <= 0 { continue }
+        if let bundleId = app.bundleIdentifier, hostBundleIds.contains(bundleId) {
+            protected.insert(pid)
+            continue
+        }
+        if let expectedPath = hostBundlePath,
+           let appPath = app.bundleURL?.standardizedFileURL.path,
+           appPath == expectedPath {
+            protected.insert(pid)
+        }
+    }
+    return protected
+}
+
+private func minimizeAppWindowsOnDisplay(pid: pid_t, bounds: CGRect, mainBounds: CGRect) {
     let appElement = AXUIElementCreateApplication(pid)
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value) == .success,
@@ -522,30 +551,29 @@ private func minimizeAppWindowsOnDisplay(pid: pid_t, bounds: CGRect) {
               AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
         else { continue }
         let center = CGPoint(x: pos.x + size.width / 2.0, y: pos.y + size.height / 2.0)
-        if bounds.contains(center) {
+        if bounds.contains(center) && !mainBounds.contains(center) {
             _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, NSNumber(value: true))
         }
     }
 }
 
-private func cleanupVirtualDisplayApps(bounds: CGRect) {
+private func cleanupVirtualDisplayApps(displayId: CGDirectDisplayID, bounds: CGRect) {
     guard !cleanedUpVirtualDisplayApps else { return }
     cleanedUpVirtualDisplayApps = true
 
-    let selfPid = getpid()
-    let ownedPids = launchedInstancePids
+    let protectedPids = protectedHostPids()
+    let ownedPids = launchedInstancePids.subtracting(protectedPids)
     launchedInstancePids.removeAll()
     let profileDirs = launchedProfileDirs
     launchedProfileDirs.removeAll()
-    let touchedPids = touchedSharedAppPids
+    let touchedPids = touchedSharedAppPids.subtracting(protectedPids).subtracting(ownedPids)
     touchedSharedAppPids.removeAll()
 
     // 1. Force-terminate apps spawned specifically for this virtual desktop session directly
-    // (skipping NSRunningApplication.terminate()) so browsers/editors never pop up blocking
-    // quit, save, or beforeunload confirmation dialogs that would spill onto the main screen.
+    // so browsers/editors never pop up blocking quit, save, or beforeunload confirmation dialogs.
     var activeOwnedPids: Set<pid_t> = []
     for pid in ownedPids {
-        if pid == selfPid || pid <= 0 { continue }
+        if pid <= 0 { continue }
         if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
             _ = app.forceTerminate()
             activeOwnedPids.insert(pid)
@@ -578,18 +606,19 @@ private func cleanupVirtualDisplayApps(bounds: CGRect) {
         clearChromiumCrashFlag(profileDir: dir)
     }
 
-    // 4. For pre-existing shared user apps with windows on the virtual display, minimize
-    // those windows instead of pressing their close button so no confirmation dialogs pop up
-    // and no stray windows spill onto the user's primary display when the virtual display ends.
-    var excludedPids = ownedPids
-    excludedPids.insert(selfPid)
-    let sharedPidsOnDisplay = windowOwnerPidsOnDisplay(bounds: bounds, excluding: excludedPids)
-    let candidateSharedPids = touchedPids.union(sharedPidsOnDisplay).subtracting(excludedPids)
-    for pid in candidateSharedPids {
+    // 4. Only for pre-existing shared apps explicitly touched by this session—and ONLY when
+    // the virtual display is genuinely disjoint from the primary display—minimize windows
+    // strictly inside the virtual display so we never touch the host client or main-screen apps.
+    let mainDisplayId = CGMainDisplayID()
+    let mainBounds = CGDisplayBounds(mainDisplayId)
+    let isIsolatedDisplay = displayId != 0 && displayId != mainDisplayId && !bounds.intersects(mainBounds)
+    guard isIsolatedDisplay, !touchedPids.isEmpty else { return }
+
+    for pid in touchedPids {
         if let app = NSRunningApplication(processIdentifier: pid),
            !app.isTerminated,
            app.activationPolicy == .regular {
-            minimizeAppWindowsOnDisplay(pid: pid, bounds: bounds)
+            minimizeAppWindowsOnDisplay(pid: pid, bounds: bounds, mainBounds: mainBounds)
         }
     }
 }
@@ -762,6 +791,7 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
             }
 
             let beforePids = Set(NSWorkspace.shared.runningApplications.map { $0.processIdentifier })
+            let protectedPids = protectedHostPids()
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             var openArgs: [String] = useNewInstance ? ["-na", appName] : ["-a", appName]
@@ -775,7 +805,9 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
                 usleep(attempt == 0 ? 450_000 : 350_000)
                 let targetLower = appName.lowercased()
                 let spawnedRegularApps = NSWorkspace.shared.runningApplications.filter {
-                    !beforePids.contains($0.processIdentifier) && $0.activationPolicy == .regular
+                    !beforePids.contains($0.processIdentifier) &&
+                    !protectedPids.contains($0.processIdentifier) &&
+                    $0.activationPolicy == .regular
                 }
                 for spawned in spawnedRegularApps {
                     launchedInstancePids.insert(spawned.processIdentifier)
@@ -786,6 +818,7 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
                 } ?? spawnedRegularApps.first
                 let existingOwned = NSWorkspace.shared.runningApplications.first {
                     launchedInstancePids.contains($0.processIdentifier) &&
+                    !protectedPids.contains($0.processIdentifier) &&
                     (($0.localizedName ?? "").lowercased().contains(targetLower) ||
                      ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false))
                 }
@@ -794,10 +827,11 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
                     running = newlySpawned ?? existingOwned
                 } else {
                     running = newlySpawned ?? existingOwned ?? NSWorkspace.shared.runningApplications.first {
+                        !protectedPids.contains($0.processIdentifier) &&
                         ($0.localizedName ?? "").lowercased().contains(targetLower)
                     }
                 }
-                if let app = running {
+                if let app = running, !protectedPids.contains(app.processIdentifier) {
                     if !launchedInstancePids.contains(app.processIdentifier) {
                         touchedSharedAppPids.insert(app.processIdentifier)
                     }
@@ -892,7 +926,7 @@ while let line = readLine() {
     let cmd = req["cmd"] as? String ?? ""
     if cmd == "shutdown" {
         stopActiveCapturer()
-        cleanupVirtualDisplayApps(bounds: bridge.bounds())
+        cleanupVirtualDisplayApps(displayId: bridge.displayId, bounds: bridge.bounds())
         writeJson(["id": id, "ok": true])
         break
     }
@@ -922,7 +956,7 @@ while let line = readLine() {
 }
 
 stopActiveCapturer()
-cleanupVirtualDisplayApps(bounds: bridge.bounds())
+cleanupVirtualDisplayApps(displayId: bridge.displayId, bounds: bridge.bounds())
 bridge.destroy()
 
 private extension Array {

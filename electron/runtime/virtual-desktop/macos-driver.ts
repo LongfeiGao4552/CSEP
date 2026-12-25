@@ -239,6 +239,7 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
     const proc = spawn(bin, [
       '--width', String(options.width),
       '--height', String(options.height),
+      '--host-pid', String(process.pid),
     ], { stdio: ['pipe', 'pipe', 'pipe'] })
     this.swiftHost = proc
     this.activeMode = 'macos-virtual-display'
