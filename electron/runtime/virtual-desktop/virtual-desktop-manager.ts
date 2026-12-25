@@ -733,9 +733,10 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       ...(raw.hash ? { hash: raw.hash } : {}),
       sequence: ++this.frameSequence,
     }
-    if (!options?.crop) {
+    const isNativeFullFrame = !options?.crop && frame.width === this.width && frame.height === this.height
+    if (isNativeFullFrame) {
       this.lastFrame = frame
-      if (this.streamServer && frame.mimeType === 'image/jpeg' && frame.data) {
+      if (!this.driverStreamActive && this.streamServer && frame.mimeType === 'image/jpeg' && frame.data) {
         this.streamServer.pushFrame(frame.width, frame.height, Buffer.from(frame.data, 'base64'))
       }
     }

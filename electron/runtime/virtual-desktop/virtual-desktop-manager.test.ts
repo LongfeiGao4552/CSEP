@@ -668,6 +668,13 @@ describe('VirtualDesktopManager', () => {
     await agent.act({ action: 'click', x: 640, y: 400 })
     assert.deepEqual(performedActions[1], { action: 'click', x: 640, y: 400 })
 
+    // Downscaled standard (1024x640) and cropped AI screenshots must never replace the native preview frame
+    await agent.screenshot(undefined, { detail: 'standard' })
+    const takeoverAfterStandard = await manager.command({ action: 'takeover' })
+    assert.equal(takeoverAfterStandard.frame?.width, 1280)
+    assert.equal(takeoverAfterStandard.frame?.height, 800)
+    await manager.command({ action: 'resume' })
+
     // Silence unused-assignment lint
     uiSnapshot = { elements: [] }
     assert.equal(uiSnapshot.elements.length, 0)

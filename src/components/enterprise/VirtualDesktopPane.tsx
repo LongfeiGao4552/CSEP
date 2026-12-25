@@ -433,13 +433,12 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
   })
   const [textInput, setTextInput] = useState('')
   const [hasPaintedFrame, setHasPaintedFrame] = useState(false)
-  const [streamDimensions, setStreamDimensions] = useState<{ width: number; height: number } | null>(null)
   const [showGuide, setShowGuide] = useState(false)
   const [takeoverHintVisible, setTakeoverHintVisible] = useState(false)
   const takeoverHintTimerRef = useRef<number | null>(null)
 
-  const width = streamDimensions?.width ?? frame?.width ?? state?.width ?? 1280
-  const height = streamDimensions?.height ?? frame?.height ?? state?.height ?? 800
+  const width = state?.width ?? 1280
+  const height = state?.height ?? 800
   const connected = Boolean(state && ['ready', 'running', 'takeover', 'handoff'].includes(state.status))
   const interactive = Boolean(state && (state.status === 'takeover' || state.status === 'handoff'))
   const streamUrl = state?.stream?.url
@@ -476,7 +475,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
   useEffect(() => {
     if (!connected) {
       setHasPaintedFrame(false)
-      setStreamDimensions(null)
     }
   }, [connected])
 
@@ -516,7 +514,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
                 if (canvas.width !== next.width || canvas.height !== next.height) {
                   canvas.width = next.width
                   canvas.height = next.height
-                  setStreamDimensions({ width: next.width, height: next.height })
                 }
                 const ctx = canvas.getContext('2d')
                 if (ctx) {
@@ -543,7 +540,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
               if (canvas.width !== next.width || canvas.height !== next.height) {
                 canvas.width = next.width
                 canvas.height = next.height
-                setStreamDimensions({ width: next.width, height: next.height })
               }
               const ctx = canvas.getContext('2d')
               if (ctx) {
@@ -1095,8 +1091,6 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
           >
             <canvas
               ref={canvasRef}
-              width={width}
-              height={height}
               aria-label="本地虚拟桌面实时画面"
               style={{ display: hasPaintedFrame ? 'block' : 'none', width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none' }}
             />
