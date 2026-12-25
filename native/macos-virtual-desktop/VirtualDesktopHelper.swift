@@ -636,9 +636,22 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
         }
     case "launch_app":
         let rawTarget = (action["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        var launchArgs = action["args"] as? [String] ?? []
-        if !rawTarget.isEmpty {
+        let rawLaunchArgs = action["args"] as? [String] ?? []
+        let dangerousArgPrefixes = [
+            "--user-data-dir", "--profile-directory", "--no-sandbox", "--disable-web-security",
+            "--remote-debugging-port", "--remote-debugging-pipe", "--gpu-launcher",
+            "--renderer-cmd-prefix", "--utility-cmd-prefix", "--ppapi-plugin-launcher",
+            "--load-extension", "--disable-extensions-except", "--proxy-server", "--proxy-pac-url",
+        ]
+        var launchArgs = rawLaunchArgs.filter { arg in
+            let lowerArg = arg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !dangerousArgPrefixes.contains { lowerArg == $0 || lowerArg.hasPrefix("\($0)=") }
+        }
+        if !rawTarget.isEmpty && !rawTarget.hasPrefix("-") && !rawTarget.hasPrefix("//") && !rawTarget.hasPrefix("\\\\") {
             let lower = rawTarget.lowercased()
+            if lower.contains(":"), !lower.hasPrefix("http://"), !lower.hasPrefix("https://") {
+                break
+            }
             var appName = rawTarget
             var profileName: String? = nil
             var useNewInstance = false

@@ -1,6 +1,15 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
-import { defaultVirtualDesktopConfig, type VirtualDesktopAction, type VirtualDesktopConfig, type VirtualDesktopState } from '../../../src/shared/virtual-desktop'
+import {
+  VIRTUAL_DESKTOP_ACTION_TOOL,
+  VIRTUAL_DESKTOP_HANDOFF_TOOL,
+  VIRTUAL_DESKTOP_SCREENSHOT_TOOL,
+  defaultVirtualDesktopConfig,
+  type VirtualDesktopAction,
+  type VirtualDesktopConfig,
+  type VirtualDesktopState,
+} from '../../../src/shared/virtual-desktop'
+import { trackToolProgress } from '../arrangement-tool-progress'
 import {
   VirtualDesktopBlockedError,
   VirtualDesktopBusyError,
@@ -93,6 +102,18 @@ describe('VirtualDesktopManager', () => {
     await assert.rejects(
       () => agent.act({ action: 'launch_app', target: '1Password.exe' }),
       VirtualDesktopBlockedError,
+    )
+    await assert.rejects(
+      () => agent.act({ action: 'launch_app', target: 'cmd', args: ['/c', 'regedit.exe'] }),
+      VirtualDesktopBlockedError,
+    )
+    await assert.rejects(
+      () => agent.act({ action: 'launch_app', target: '\\\\attacker\\share\\evil.exe' }),
+      /网络共享路径/u,
+    )
+    await assert.rejects(
+      () => agent.act({ action: 'launch_app', target: 'chrome', args: ['--gpu-launcher=calc'] }),
+      /受限制的浏览器或调试选项/u,
     )
     assert.equal(actions.length, 1)
 
@@ -529,5 +550,28 @@ describe('VirtualDesktopManager', () => {
     assert.equal((await manager.getState()).activeTaskId, 'task-race-a')
 
     await manager.releaseTask('task-race-a')
+  })
+
+  it('projects specific user-facing tool timeline labels without exposing coordinates, text, or delays', () => {
+    const project = trackToolProgress()
+    const start = (toolId: string, toolName: string, input: Record<string, unknown>, toolSummary?: string) =>
+      project({
+        taskId: 't1',
+        runId: 'r1',
+        subscriptionId: 's1',
+        sequence: 1,
+        occurredAt: 1,
+        type: 'tool_execution_start',
+        data: { toolId, toolName, input, ...(toolSummary ? { toolSummary } : {}) },
+      }).data as { toolDetail?: { label?: string; summary?: string } }
+
+    assert.deepEqual(start('1', VIRTUAL_DESKTOP_SCREENSHOT_TOOL, {}).toolDetail, { label: '查看虚拟桌面画面' })
+    assert.deepEqual(start('2', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'click', x: 1231, y: 718 }).toolDetail, { label: '点击虚拟桌面页面' })
+    assert.deepEqual(start('3', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'wait', ms: 2000 }).toolDetail, { label: '等待虚拟桌面响应' })
+    assert.deepEqual(start('4', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'type_text', text: 'secret-123' }).toolDetail, { label: '向虚拟桌面输入文字' })
+    assert.deepEqual(start('5', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'scroll', x: 500, y: 400, deltaY: 300 }).toolDetail, { label: '向下滚动虚拟桌面' })
+    assert.deepEqual(start('6', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'launch_app', target: 'https://www.taobao.com/item?token=secret' }).toolDetail, { label: '打开虚拟桌面网页 www.taobao.com' })
+    assert.deepEqual(start('7', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'launch_app', target: 'chrome' }, '打开浏览器搜索选品').toolDetail, { summary: '打开浏览器搜索选品', label: '打开虚拟桌面应用' })
+    assert.deepEqual(start('8', VIRTUAL_DESKTOP_HANDOFF_TOOL, { reason: '请扫码' }).toolDetail, { label: '等待你接管虚拟桌面' })
   })
 })

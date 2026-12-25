@@ -25,7 +25,7 @@ function encodeMaskedClientText(text: string): Buffer {
   return frame
 }
 
-function connectRawWs(port: number, pathAndQuery: string): Promise<{ socket: Socket; head: string; remainder: Buffer }> {
+function connectRawWs(port: number, pathAndQuery: string, extraHeaders = ''): Promise<{ socket: Socket; head: string; remainder: Buffer }> {
   return new Promise((resolve, reject) => {
     const socket = createConnection({ host: '127.0.0.1', port })
     socket.once('error', reject)
@@ -34,6 +34,7 @@ function connectRawWs(port: number, pathAndQuery: string): Promise<{ socket: Soc
       socket.write(
         `GET ${pathAndQuery} HTTP/1.1\r\n` +
         `Host: 127.0.0.1:${port}\r\n` +
+        extraHeaders +
         'Upgrade: websocket\r\n' +
         'Connection: Upgrade\r\n' +
         `Sec-WebSocket-Key: ${key}\r\n` +
@@ -111,10 +112,18 @@ describe('LocalVirtualDesktopStreamServer', () => {
     if (!endpoint || !ingest) throw new Error('expected stream endpoint and ingest info')
     const wsPort = Number(new URL(endpoint.url).port)
 
-    // 1. Rejects unauthorized token
+    // 1. Rejects unauthorized token and remote web origins
     const bad = await connectRawWs(wsPort, '/stream?token=wrong-token')
     assert.match(bad.head, /^HTTP\/1\.1 401/u)
     bad.socket.destroy()
+
+    const evilOrigin = await connectRawWs(
+      wsPort,
+      `/stream?token=${encodeURIComponent(endpoint.token)}`,
+      'Origin: https://evil.example.com\r\n',
+    )
+    assert.match(evilOrigin.head, /^HTTP\/1\.1 403/u)
+    evilOrigin.socket.destroy()
 
     // 2. Accepts valid WebSocket upgrade
     const good = await connectRawWs(wsPort, `/stream?token=${encodeURIComponent(endpoint.token)}`)

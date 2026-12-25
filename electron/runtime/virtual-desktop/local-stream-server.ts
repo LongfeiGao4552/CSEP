@@ -11,8 +11,22 @@ import {
 const log = logger.child('virtual-desktop-stream')
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const MAX_WS_INBOUND_BYTES = 64 * 1024
+const MAX_WS_CLIENTS = 4
 const MAX_INGEST_FRAME_BYTES = 8 * 1024 * 1024
 const MAX_CLIENT_BACKPRESSURE_BYTES = 128 * 1024
+const INGEST_AUTH_TIMEOUT_MS = 5_000
+
+function isAllowedLoopbackOrigin(origin: string | undefined): boolean {
+  if (!origin || origin === 'null') return true
+  if (origin.startsWith('file://') || origin.startsWith('app://')) return true
+  try {
+    const parsed = new URL(origin)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+  } catch {
+    return false
+  }
+}
 
 function safeTokenEquals(actual: string, expected: string): boolean {
   const a = Buffer.from(actual, 'utf8')
@@ -198,6 +212,14 @@ export class LocalVirtualDesktopStreamServer {
       rejectUpgrade(404, 'Not Found')
       return
     }
+    if (!isAllowedLoopbackOrigin(req.headers.origin)) {
+      rejectUpgrade(403, 'Forbidden')
+      return
+    }
+    if (this.clients.size >= MAX_WS_CLIENTS) {
+      rejectUpgrade(503, 'Service Unavailable')
+      return
+    }
     const token = parsedUrl.searchParams.get('token') ?? ''
     if (!safeTokenEquals(token, this.wsToken)) {
       rejectUpgrade(401, 'Unauthorized')
@@ -240,6 +262,10 @@ export class LocalVirtualDesktopStreamServer {
     socket.on('error', cleanup)
     socket.on('data', (chunk: Buffer) => {
       buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk])
+      if (buffer.length > MAX_WS_INBOUND_BYTES * 2) {
+        socket.destroy()
+        return
+      }
       while (buffer.length >= 2) {
         const b0 = buffer[0]
         const b1 = buffer[1]
@@ -330,6 +356,9 @@ export class LocalVirtualDesktopStreamServer {
     socket.setNoDelay(true)
     let authenticated = false
     let buffer: Buffer = Buffer.alloc(0)
+    socket.setTimeout(INGEST_AUTH_TIMEOUT_MS, () => {
+      if (!authenticated) socket.destroy()
+    })
 
     const cleanup = () => {
       if (this.ingestSocket === socket) this.ingestSocket = null
@@ -356,6 +385,7 @@ export class LocalVirtualDesktopStreamServer {
           return
         }
         authenticated = true
+        socket.setTimeout(0)
         if (this.ingestSocket && this.ingestSocket !== socket) {
           try { this.ingestSocket.destroy() } catch { /* ignore */ }
         }

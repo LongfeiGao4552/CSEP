@@ -43,6 +43,7 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
   private hostProc: ChildProcessWithoutNullStreams | null = null
   private pending = new Map<string, PendingRpc>()
   private dimensions = { width: 1280, height: 800 }
+  private blockedApps: string[] = []
   private buildPromise: Promise<string> | null = null
 
   constructor(private readonly options: WindowsVirtualDesktopDriverOptions) {}
@@ -184,6 +185,7 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
 
     this.hostProc = proc
     this.dimensions = { width: options.width, height: options.height }
+    this.blockedApps = [...options.blockedApps]
 
     const rl = createInterface({ input: proc.stdout })
     let settled = false
@@ -348,7 +350,11 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
   }
 
   async performAction(action: VirtualDesktopAction, signal?: AbortSignal): Promise<void> {
-    await this.rpc({ cmd: 'action', action }, 15_000, signal)
+    await this.rpc({
+      cmd: 'action',
+      action,
+      ...(action.action === 'launch_app' ? { blockedApps: this.blockedApps } : {}),
+    }, 15_000, signal)
   }
 
   sendFastInput(action: VirtualDesktopAction): void {

@@ -4,6 +4,8 @@ import { describeError, redactText } from '../../common/redact'
 import {
   defaultVirtualDesktopConfig,
   describeVirtualDesktopAction,
+  findBlockedLaunchArg,
+  findUnsafeLaunchReason,
   isBlockedAppTarget,
   type VirtualDesktopAction,
   type VirtualDesktopAuthPrompt,
@@ -748,7 +750,11 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
 
   private assertActionAllowed(action: VirtualDesktopAction): void {
     if (action.action !== 'launch_app') return
-    const blocked = isBlockedAppTarget(action.target, this.config.blockedApps)
+    const unsafeReason = findUnsafeLaunchReason(action.target, action.args)
+    if (unsafeReason) throw new Error(unsafeReason)
+    const blocked =
+      isBlockedAppTarget(action.target, this.config.blockedApps) ??
+      findBlockedLaunchArg(action.args, this.config.blockedApps)
     if (blocked) throw new VirtualDesktopBlockedError(blocked)
   }
 

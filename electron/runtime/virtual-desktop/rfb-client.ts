@@ -292,6 +292,10 @@ class SocketByteReader {
   }
 }
 
+const MAX_RFB_DIM = 8192
+const MAX_RFB_RECT_BYTES = 32 * 1024 * 1024
+const MAX_RFB_CUT_TEXT_BYTES = 1024 * 1024
+
 export class RfbClient {
   private socket: Socket | null = null
   private reader: SocketByteReader | null = null
@@ -468,12 +472,19 @@ export class RfbClient {
 
           if (encoding === -223) {
             // DesktopSize pseudo-encoding
+            if (rw <= 0 || rh <= 0 || rw > MAX_RFB_DIM || rh > MAX_RFB_DIM) {
+              throw new Error('本地 VNC 桌面分辨率超出允许范围。')
+            }
             this.fbWidth = rw
             this.fbHeight = rh
             this.framebuffer = Buffer.alloc(rw * rh * 4)
           } else if (encoding === 0) {
             // Raw 32-bit RGBA
-            const bytes = await reader.readExact(rw * rh * 4, combined)
+            const byteLen = rw * rh * 4
+            if (byteLen > MAX_RFB_RECT_BYTES) {
+              throw new Error('本地 VNC 画面区块超出允许大小。')
+            }
+            const bytes = await reader.readExact(byteLen, combined)
             for (let row = 0; row < rh; row++) {
               const dstY = ry + row
               if (dstY >= this.fbHeight) break
@@ -492,7 +503,11 @@ export class RfbClient {
             const srcPos = await reader.readExact(4, combined)
             const sx = srcPos.readUInt16BE(0)
             const sy = srcPos.readUInt16BE(2)
-            const temp = Buffer.alloc(rw * rh * 4)
+            const byteLen = rw * rh * 4
+            if (byteLen > MAX_RFB_RECT_BYTES) {
+              throw new Error('本地 VNC 复制区块超出允许大小。')
+            }
+            const temp = Buffer.alloc(byteLen)
             for (let row = 0; row < rh; row++) {
               if (sy + row >= this.fbHeight) break
               const copyPixels = Math.min(rw, this.fbWidth - sx)
@@ -528,6 +543,9 @@ export class RfbClient {
         // ServerCutText
         const header = await reader.readExact(7, combined)
         const len = header.readUInt32BE(3)
+        if (len > MAX_RFB_CUT_TEXT_BYTES) {
+          throw new Error('本地 VNC 剪贴板数据超出允许大小。')
+        }
         if (len > 0) await reader.readExact(len, combined)
         continue
       }

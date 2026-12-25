@@ -233,6 +233,24 @@ export interface VirtualDesktopCommandResponse {
   unchanged?: boolean
 }
 
+const DANGEROUS_LAUNCH_EXTENSIONS = /\.(?:hta|vbs|vbe|js|jse|wsf|wsh|scr|pif|cpl|msc|reg|msi)$/iu
+const DANGEROUS_LAUNCH_ARG_PREFIXES = [
+  '--user-data-dir',
+  '--profile-directory',
+  '--no-sandbox',
+  '--disable-web-security',
+  '--remote-debugging-port',
+  '--remote-debugging-pipe',
+  '--gpu-launcher',
+  '--renderer-cmd-prefix',
+  '--utility-cmd-prefix',
+  '--ppapi-plugin-launcher',
+  '--load-extension',
+  '--disable-extensions-except',
+  '--proxy-server',
+  '--proxy-pac-url',
+] as const
+
 export function normalizeAppIdentifier(value: string): string {
   return value.normalize('NFKC').trim().toLowerCase().replace(/\.(?:exe|app|lnk|bat|cmd)$/u, '')
 }
@@ -250,33 +268,77 @@ export function isBlockedAppTarget(target: string, blockedApps: readonly string[
   return undefined
 }
 
+export function findBlockedLaunchArg(args: readonly string[] | undefined, blockedApps: readonly string[]): string | undefined {
+  if (!args || args.length === 0) return undefined
+  for (const rawArg of args) {
+    const tokens = rawArg.split(/[\s;&|]+/u).filter(Boolean)
+    for (const token of tokens) {
+      const cleaned = token.replace(/^["']+|["']+$/gu, '')
+      const matched = isBlockedAppTarget(cleaned, blockedApps)
+      if (matched) return matched
+    }
+  }
+  return undefined
+}
+
+export function findUnsafeLaunchReason(target: string, args?: readonly string[]): string | undefined {
+  const trimmed = target.trim().replace(/^"+|"+$/gu, '')
+  if (!trimmed) return '应用目标不能为空。'
+  if (/[\0\r\n]/u.test(trimmed)) return '应用目标包含非法控制字符，已阻止启动。'
+  if (trimmed.startsWith('-')) return '应用目标不能以连字符开头，已阻止启动。'
+  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
+    return '为保障安全，禁止在虚拟桌面中启动网络共享路径。'
+  }
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(trimmed)
+  const isWindowsDrive = /^[a-zA-Z]:[\\/]/u.test(trimmed)
+  if (hasScheme && !isWindowsDrive) {
+    if (!/^https?:\/\//iu.test(trimmed)) {
+      return '仅允许打开 http/https 网址或本机已安装应用，已阻止高风险协议。'
+    }
+  } else if (DANGEROUS_LAUNCH_EXTENSIONS.test(trimmed)) {
+    return '为保障安全，禁止直接执行脚本或系统控制类文件。'
+  }
+  if (args) {
+    for (const arg of args) {
+      if (/[\0\r\n]/u.test(arg)) return '启动参数包含非法控制字符，已阻止启动。'
+      const lowerArg = arg.trim().toLowerCase()
+      for (const prefix of DANGEROUS_LAUNCH_ARG_PREFIXES) {
+        if (lowerArg === prefix || lowerArg.startsWith(`${prefix}=`)) {
+          return '启动参数包含受限制的浏览器或调试选项，已阻止启动。'
+        }
+      }
+    }
+  }
+  return undefined
+}
+
 export function describeVirtualDesktopAction(action: VirtualDesktopAction): string {
   switch (action.action) {
     case 'click':
-      return action.button === 'right' ? `右键点击 (${action.x}, ${action.y})` : `点击 (${action.x}, ${action.y})`
+      return action.button === 'right' ? '正在右键点击' : '正在点击页面'
     case 'double_click':
-      return `双击 (${action.x}, ${action.y})`
+      return '正在双击操作'
     case 'right_click':
-      return `右键点击 (${action.x}, ${action.y})`
+      return '正在右键点击'
     case 'move':
-      return `移动光标 (${action.x}, ${action.y})`
+      return '正在移动鼠标'
     case 'mouse_down':
-      return `按下鼠标 (${action.x}, ${action.y})`
+      return '正在按住鼠标'
     case 'mouse_up':
-      return `释放鼠标 (${action.x}, ${action.y})`
+      return '正在释放鼠标'
     case 'drag':
-      return `拖拽 (${action.fromX}, ${action.fromY}) → (${action.toX}, ${action.toY})`
+      return '正在拖拽内容'
     case 'scroll':
-      return `滚动页面 (${action.deltaY >= 0 ? '向下' : '向上'})`
+      return action.deltaY >= 0 ? '正在向下滚动页面' : '正在向上滚动页面'
     case 'type_text':
-      return `输入文字（${action.text.length} 字符）`
+      return '正在输入文字'
     case 'press_key':
-      return `按键 ${action.key}`
+      return '正在执行键盘操作'
     case 'hotkey':
-      return `组合键 ${action.keys.join('+')}`
+      return '正在执行快捷键'
     case 'launch_app':
-      return `打开应用 ${action.target}`
+      return '正在打开应用'
     case 'wait':
-      return `等待 ${action.ms}ms`
+      return '正在等待页面响应'
   }
 }

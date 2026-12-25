@@ -443,9 +443,10 @@ namespace CsepVirtualDesktop
                                     var screenBounds = GetPrimaryBounds();
                                     var actionObj = req.ContainsKey("action") ? req["action"] as Dictionary<string, object> : null;
                                     if (actionObj == null) throw new InvalidOperationException("Missing action payload.");
+                                    var blockedApps = JsonWire.GetStringList(req, "blockedApps");
                                     lock (InputExecLock)
                                     {
-                                        ExecuteAction(actionObj, screenBounds);
+                                        ExecuteAction(actionObj, screenBounds, blockedApps);
                                     }
                                     StreamWakeEvent.Set();
                                     writer.WriteLine("{\"id\":\"" + EscapeJson(id) + "\",\"ok\":true,\"data\":{\"cursorX\":" + _lastCursorX + ",\"cursorY\":" + _lastCursorY + "}}");
@@ -758,7 +759,7 @@ namespace CsepVirtualDesktop
                                     var bounds = GetPrimaryBounds();
                                     lock (InputExecLock)
                                     {
-                                        ExecuteAction(actionObj, bounds);
+                                        ExecuteAction(actionObj, bounds, null);
                                     }
                                     StreamWakeEvent.Set();
                                 }
@@ -1129,7 +1130,7 @@ namespace CsepVirtualDesktop
             }
         }
 
-        private static void ExecuteAction(Dictionary<string, object> action, Rectangle bounds)
+        private static void ExecuteAction(Dictionary<string, object> action, Rectangle bounds, List<string> blockedApps)
         {
             string kind = JsonWire.GetString(action, "action");
             switch (kind)
@@ -1277,7 +1278,7 @@ namespace CsepVirtualDesktop
                 {
                     string target = JsonWire.GetString(action, "target");
                     var args = JsonWire.GetStringList(action, "args");
-                    LaunchApp(target, args);
+                    LaunchApp(target, args, blockedApps);
                     break;
                 }
                 case "wait":
@@ -2487,10 +2488,78 @@ namespace CsepVirtualDesktop
             }, null, 380, Timeout.Infinite);
         }
 
-        private static void LaunchApp(string target, List<string> args)
+        private static bool IsBlockedAppMatch(string candidate, List<string> blockedApps)
+        {
+            if (string.IsNullOrWhiteSpace(candidate) || blockedApps == null || blockedApps.Count == 0) return false;
+            string norm = candidate.Trim().Trim('"').ToLowerInvariant();
+            string baseName = norm;
+            int sep = Math.Max(norm.LastIndexOf('\\'), norm.LastIndexOf('/'));
+            if (sep >= 0 && sep + 1 < norm.Length) baseName = norm.Substring(sep + 1);
+            string[] exts = { ".exe", ".app", ".lnk", ".bat", ".cmd" };
+            foreach (string ext in exts)
+            {
+                if (norm.EndsWith(ext, StringComparison.Ordinal)) norm = norm.Substring(0, norm.Length - ext.Length);
+                if (baseName.EndsWith(ext, StringComparison.Ordinal)) baseName = baseName.Substring(0, baseName.Length - ext.Length);
+            }
+            foreach (string rawEntry in blockedApps)
+            {
+                if (string.IsNullOrWhiteSpace(rawEntry)) continue;
+                string blocked = rawEntry.Trim().ToLowerInvariant();
+                foreach (string ext in exts)
+                {
+                    if (blocked.EndsWith(ext, StringComparison.Ordinal)) blocked = blocked.Substring(0, blocked.Length - ext.Length);
+                }
+                if (string.IsNullOrEmpty(blocked)) continue;
+                if (norm == blocked || baseName == blocked || baseName.IndexOf(blocked, StringComparison.Ordinal) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsDangerousLaunchTarget(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return true;
+            if (value.StartsWith("-", StringComparison.Ordinal)) return true;
+            if (value.StartsWith("\\\\", StringComparison.Ordinal) || value.StartsWith("//", StringComparison.Ordinal)) return true;
+            string lower = value.ToLowerInvariant();
+            int colon = lower.IndexOf(':');
+            if (colon > 1 && !lower.StartsWith("http://", StringComparison.Ordinal) && !lower.StartsWith("https://", StringComparison.Ordinal))
+            {
+                // Reject non-http(s) URI protocols such as file://, ms-msdt:, search-ms:, javascript:
+                bool validScheme = true;
+                for (int i = 0; i < colon; i++)
+                {
+                    char c = lower[i];
+                    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+                    {
+                        validScheme = false;
+                        break;
+                    }
+                }
+                if (validScheme) return true;
+            }
+            string[] dangerousExts = { ".hta", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".scr", ".pif", ".cpl", ".msc", ".reg", ".msi" };
+            foreach (string ext in dangerousExts)
+            {
+                if (lower.EndsWith(ext, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        private static void LaunchApp(string target, List<string> args, List<string> blockedApps = null)
         {
             string normalized = (target ?? "").Trim().Trim('"');
             if (string.IsNullOrEmpty(normalized)) throw new InvalidOperationException("请指定要打开的应用名称或网址。");
+            if (IsDangerousLaunchTarget(normalized))
+            {
+                throw new InvalidOperationException("为保障安全，已阻止启动高风险协议、网络共享路径或脚本文件。");
+            }
+            if (IsBlockedAppMatch(normalized, blockedApps))
+            {
+                throw new InvalidOperationException("目标应用位于虚拟桌面禁止操作名单中，已阻止启动。");
+            }
             string lower = normalized.ToLowerInvariant();
             string fileName = normalized;
             var argList = new List<string>(args ?? new List<string>());
@@ -2627,6 +2696,16 @@ namespace CsepVirtualDesktop
                         }
                     }
                 }
+            }
+
+            // Defense-in-depth: re-verify resolved executable (e.g. after .lnk or App Paths lookup) against blockedApps and safety rules.
+            if (IsDangerousLaunchTarget(fileName))
+            {
+                throw new InvalidOperationException("解析后的启动目标为高风险路径或脚本文件，已阻止启动。");
+            }
+            if (IsBlockedAppMatch(fileName, blockedApps))
+            {
+                throw new InvalidOperationException("解析后的应用位于虚拟桌面禁止操作名单中，已阻止启动。");
             }
 
             int currentSessionId = Process.GetCurrentProcess().SessionId;

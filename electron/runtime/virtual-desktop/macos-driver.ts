@@ -182,14 +182,19 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
   private async startLocalVnc(options: VirtualDesktopDriverStartOptions, signal?: AbortSignal): Promise<{ width: number; height: number; transport: string }> {
     let connectPort = options.vncPort ?? 5900
     if (options.useSshTunnel) {
-      if (!options.vncUsername) {
+      const sshUser = options.vncUsername?.trim() ?? ''
+      if (!sshUser) {
         throw new Error('开启本机 SSH 环回隧道需要填写 macOS 副账户用户名。')
+      }
+      if (!/^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,63}$/u.test(sshUser)) {
+        throw new Error('macOS 副账户用户名包含非法字符，仅支持字母、数字、下划线、点或连字符。')
       }
       const localPort = await allocateLoopbackPort()
       const tunnel = spawn('/usr/bin/ssh', [
         '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'BatchMode=yes',
         '-L', `127.0.0.1:${localPort}:127.0.0.1:${connectPort}`,
-        `${options.vncUsername}@127.0.0.1`,
+        '--',
+        `${sshUser}@127.0.0.1`,
       ], { stdio: ['ignore', 'ignore', 'pipe'] })
       this.sshTunnel = tunnel
       await new Promise<void>((resolve, reject) => {
