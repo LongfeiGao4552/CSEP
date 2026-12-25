@@ -87,8 +87,9 @@ describe('pi-virtual-desktop-tools', () => {
     assert.match(prompt, /电脑应用操控/u)
   })
 
-  it('instructs the model not to retry or hijack the main desktop when virtual desktop is busy', () => {
+  it('instructs the model not to retry or hijack the main desktop when virtual desktop is busy or stopped', () => {
     const prompt = VIRTUAL_DESKTOP_GUIDELINES.join('\n')
     assert.match(prompt, /正被其他任务使用/u)
+    assert.match(prompt, /虚拟桌面操控已停止/u)
   })
 })

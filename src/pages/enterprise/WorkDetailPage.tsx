@@ -303,6 +303,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
         {browserTaskId && browserOpen && <BrowserWorkspacePanel taskId={browserTaskId} browser={browser}
           obscured={panel !== null || (virtualDesktopOpen && virtualDesktop.expanded)} onClosed={() => browserToggle.current?.focus()} />}
         {browserTaskId && virtualDesktopOpen && <VirtualDesktopPanel taskId={browserTaskId} desktop={virtualDesktop}
+          onStopTask={conversationWork?.isActive ? () => workspace.stopWork(browserTaskId, '用户在虚拟桌面暂停了操作') : undefined}
           onClosed={() => virtualDesktopToggle.current?.focus()} />}
 
         {/* 原生模态面板悬浮在工作空间上方，查询组件在关闭时仍保持挂载。 */}

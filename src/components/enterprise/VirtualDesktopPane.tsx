@@ -173,6 +173,7 @@ function mapMouseButton(button: number): 'left' | 'middle' | 'right' {
 interface PanelProps {
   taskId?: string
   desktop: ReturnType<typeof useVirtualDesktop>
+  onStopTask?: () => Promise<boolean>
   onClosed?: () => void
 }
 
@@ -414,10 +415,11 @@ function useVirtualDesktopSplit(expanded: boolean) {
   }
 }
 
-export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
+export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: PanelProps) {
   const { state, frame, expanded, busy, error, command, markInteractiveBurst, setStreamActive } = desktop
   const split = useVirtualDesktopSplit(expanded)
   const panelId = useId()
+  const [stopping, setStopping] = useState(false)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
@@ -745,6 +747,20 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
     sendInput({ action: 'type_text', text: value })
   }
 
+  const handlePauseOperation = async () => {
+    if (stopping) return
+    setStopping(true)
+    try {
+      if (onStopTask) {
+        const stopped = await onStopTask()
+        if (!stopped) return
+      }
+      await command({ action: 'stop' })
+    } finally {
+      setStopping(false)
+    }
+  }
+
   const statusBadge = !state ? '未初始化'
     : state.status === 'disabled' ? '待开启'
       : state.status === 'idle' ? '待命'
@@ -925,17 +941,17 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
               接管操作
             </button>
           )}
-          {connected && (
+          {(connected || state?.status === 'starting') && (
             <button
               type="button"
               className="ent-vd-takeover-btn danger"
               aria-label="暂停操作"
-              title="停止当前虚拟桌面操作"
-              disabled={busy}
-              onClick={() => void command({ action: 'stop' })}
+              title="暂停当前任务并关闭虚拟桌面"
+              disabled={busy || stopping}
+              onClick={() => void handlePauseOperation()}
             >
               <Square size={12} aria-hidden />
-              暂停操作
+              {stopping ? '暂停中…' : '暂停操作'}
             </button>
           )}
         </div>
