@@ -474,7 +474,7 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
         if (proc.stdin.writable) proc.stdin.write(`${JSON.stringify({ id: 'shutdown', cmd: 'shutdown' })}\n`)
       } catch { /* ignore */ }
       await new Promise<void>(resolve => {
-        const timer = setTimeout(() => { try { proc.kill() } catch { /* ignore */ } resolve() }, 800)
+        const timer = setTimeout(() => { try { proc.kill() } catch { /* ignore */ } resolve() }, 3000)
         proc.once('exit', () => { clearTimeout(timer); resolve() })
       })
     }

@@ -162,6 +162,15 @@ namespace CsepVirtualDesktop
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int nIndex);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint WTSGetActiveConsoleSessionId();
+
         [DllImport("user32.dll")]
         private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
@@ -180,10 +189,44 @@ namespace CsepVirtualDesktop
 
         private const int SW_RESTORE = 9;
         private const uint GA_ROOT = 2;
+        private const uint WM_CLOSE = 0x0010;
+        private const int SM_REMOTESESSION = 0x1000;
         private const uint OBJID_CLIENT = 0xFFFFFFFCu;
         private const uint LVM_GETNEXTITEM = 0x100C;
         private const int LVNI_SELECTED = 2;
         private static readonly Guid IID_IAccessible = new Guid("618736e0-3c3d-11cf-810c-00aa00389b71");
+
+        private static readonly object LaunchedAppsLock = new object();
+        private static readonly HashSet<int> LaunchedProcessIds = new HashSet<int>();
+        private static readonly HashSet<string> LaunchedProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static int _cleanupExecuted;
+
+        // Windows session shell, desktop compositor, and IME infrastructure kept alive so
+        // the next virtual desktop task reconnects rapidly without a cold logon.
+        private static readonly HashSet<string> ProtectedSessionProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "explorer", "dwm", "csrss", "winlogon", "sihost", "ctfmon", "fontdrvhost", "conhost",
+            "rdpclip", "rdpinput", "rdpsa", "rdpsaproxy", "logonui", "userinit",
+            "taskhostw", "runtimebroker", "backgroundtaskhost", "applicationframehost",
+            "shellexperiencehost", "startmenuexperiencehost", "searchhost", "searchapp",
+            "searchui", "textinputhost", "shellhost", "lockapp", "widgets", "widgetservice",
+            "systemsettings", "smartscreen", "pickerhost", "credentialuibroker", "consent",
+            "svchost", "dllhost", "wmiprvse", "audiodg", "spoolsv", "dashost", "wudfhost",
+            "securityhealthsystray", "securityhealthservice", "msmpeng", "tabtip", "inputapp",
+            "chsime", "chxhap", "imjpuex",
+            "csep-virtual-desktop", "csep-virtual-desktop-worker"
+        };
+
+        private static readonly HashSet<string> IgnoredHelperWindowClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "tooltips_class32", "ime", "msctfime ui", "cicloaderwndclass",
+            "progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", "traynotifywnd"
+        };
+
+        private static readonly string[] AlwaysCloseConsoleProcesses =
+        {
+            "cmd", "powershell", "pwsh", "windowsterminal", "openconsole"
+        };
 
         private sealed class CaptureScratch : IDisposable
         {
@@ -331,6 +374,8 @@ namespace CsepVirtualDesktop
         {
             try { SetProcessDPIAware(); } catch { }
             _shuttingDown = false;
+            _cleanupExecuted = 0;
+            bool connectedToHost = false;
 
             // Dedicated STA thread that detects clicks on locked browsers in Taskbar/Desktop/Start Menu
             // and seamlessly relaunches them in an isolated profile without blocking mouse/keyboard input.
@@ -363,6 +408,7 @@ namespace CsepVirtualDesktop
                             { "height", bounds.Height },
                             { "sessionId", Process.GetCurrentProcess().SessionId }
                         }));
+                        connectedToHost = true;
 
                         string line;
                         while ((line = reader.ReadLine()) != null)
@@ -373,6 +419,10 @@ namespace CsepVirtualDesktop
                             string cmd = JsonWire.GetString(req, "cmd");
                             if (cmd == "shutdown")
                             {
+                                _shuttingDown = true;
+                                ShellWorkWakeEvent.Set();
+                                StopFrameStream();
+                                CleanupSessionApps();
                                 writer.WriteLine("{\"id\":\"" + EscapeJson(id) + "\",\"ok\":true}");
                                 break;
                             }
@@ -434,7 +484,246 @@ namespace CsepVirtualDesktop
             _shuttingDown = true;
             ShellWorkWakeEvent.Set();
             StopFrameStream();
+            if (connectedToHost)
+            {
+                CleanupSessionApps();
+            }
             return 0;
+        }
+
+        private static void TrackLaunchedProcess(int pid, string procName)
+        {
+            lock (LaunchedAppsLock)
+            {
+                if (pid > 0) LaunchedProcessIds.Add(pid);
+                if (!string.IsNullOrEmpty(procName) && !ProtectedSessionProcesses.Contains(procName))
+                {
+                    LaunchedProcessNames.Add(procName);
+                }
+            }
+        }
+
+        private static void CleanupSessionApps()
+        {
+            if (Interlocked.CompareExchange(ref _cleanupExecuted, 1, 0) != 0) return;
+            try
+            {
+                int currentSessionId = Process.GetCurrentProcess().SessionId;
+                int selfPid = Process.GetCurrentProcess().Id;
+                uint consoleSessionId = WTSGetActiveConsoleSessionId();
+                bool isRemoteSession = GetSystemMetrics(SM_REMOTESESSION) != 0;
+                // Strict session isolation guard: never touch processes on the physical console desktop.
+                if (currentSessionId <= 0 || (uint)currentSessionId == consoleSessionId || !isRemoteSession)
+                {
+                    return;
+                }
+
+                var windowsToClose = new List<IntPtr>();
+                var targetPids = new HashSet<int>();
+                var targetProcNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                lock (LaunchedAppsLock)
+                {
+                    foreach (int pid in LaunchedProcessIds) targetPids.Add(pid);
+                    foreach (string name in LaunchedProcessNames) targetProcNames.Add(name);
+                }
+
+                // 1. Collect all visible / minimized top-level application windows inside this child session.
+                EnumWindows((hWnd, lParam) =>
+                {
+                    try
+                    {
+                        if (!IsWindowVisible(hWnd)) return true;
+                        uint pidU;
+                        GetWindowThreadProcessId(hWnd, out pidU);
+                        int pid = (int)pidU;
+                        if (pid <= 0 || pid == selfPid) return true;
+
+                        string cls = GetWindowClassNameSafe(hWnd);
+                        if (IgnoredHelperWindowClasses.Contains(cls)) return true;
+
+                        string procName = "";
+                        int procSession = -1;
+                        using (var p = Process.GetProcessById(pid))
+                        {
+                            procSession = p.SessionId;
+                            procName = p.ProcessName ?? "";
+                        }
+                        if (procSession != currentSessionId) return true;
+
+                        // Close File Explorer folder windows and UWP app frames without killing their shell hosts.
+                        if (string.Equals(procName, "explorer", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (string.Equals(cls, "CabinetWClass", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(cls, "ExploreWClass", StringComparison.OrdinalIgnoreCase))
+                            {
+                                windowsToClose.Add(hWnd);
+                            }
+                            return true;
+                        }
+                        if (string.Equals(procName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (string.Equals(cls, "ApplicationFrameWindow", StringComparison.OrdinalIgnoreCase))
+                            {
+                                windowsToClose.Add(hWnd);
+                            }
+                            return true;
+                        }
+                        if (ProtectedSessionProcesses.Contains(procName)) return true;
+
+                        RECT rc;
+                        if (!IsIconic(hWnd) && GetWindowRect(hWnd, out rc))
+                        {
+                            if ((rc.Right - rc.Left) <= 1 && (rc.Bottom - rc.Top) <= 1) return true;
+                        }
+
+                        windowsToClose.Add(hWnd);
+                        targetPids.Add(pid);
+                        if (!string.IsNullOrEmpty(procName)) targetProcNames.Add(procName);
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+
+                // 2. Also include user console shells and any tray-minimized processes launched in this child session.
+                foreach (string consoleName in AlwaysCloseConsoleProcesses)
+                {
+                    targetProcNames.Add(consoleName);
+                }
+                foreach (string procName in new List<string>(targetProcNames))
+                {
+                    if (string.IsNullOrEmpty(procName) || ProtectedSessionProcesses.Contains(procName)) continue;
+                    try
+                    {
+                        foreach (var p in Process.GetProcessesByName(procName))
+                        {
+                            try
+                            {
+                                if (p.SessionId == currentSessionId && p.Id != selfPid)
+                                {
+                                    targetPids.Add(p.Id);
+                                    if (p.MainWindowHandle != IntPtr.Zero && !windowsToClose.Contains(p.MainWindowHandle))
+                                    {
+                                        windowsToClose.Add(p.MainWindowHandle);
+                                    }
+                                }
+                            }
+                            catch { }
+                            finally { try { p.Dispose(); } catch { } }
+                        }
+                    }
+                    catch { }
+                }
+
+                if (windowsToClose.Count == 0 && targetPids.Count == 0) return;
+
+                // 3. Request graceful shutdown via non-blocking WM_CLOSE so browsers flush profiles cleanly.
+                foreach (IntPtr hWnd in windowsToClose)
+                {
+                    try { PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); } catch { }
+                }
+
+                // 4. Wait briefly for graceful exit (finishes early once all target apps exit).
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 900)
+                {
+                    if (!HasRemainingSessionTargets(targetPids, targetProcNames, currentSessionId, selfPid))
+                    {
+                        return;
+                    }
+                    Thread.Sleep(80);
+                }
+
+                // 5. Force-terminate any stragglers strictly inside currentSessionId (e.g. tray-minimized IM apps or unsaved dialogs).
+                bool killedAny = false;
+                var killIds = new HashSet<int>();
+                foreach (int pid in targetPids)
+                {
+                    if (pid > 0 && pid != selfPid) killIds.Add(pid);
+                }
+                foreach (string procName in targetProcNames)
+                {
+                    if (string.IsNullOrEmpty(procName) || ProtectedSessionProcesses.Contains(procName)) continue;
+                    try
+                    {
+                        foreach (var p in Process.GetProcessesByName(procName))
+                        {
+                            try
+                            {
+                                if (p.SessionId == currentSessionId && p.Id != selfPid) killIds.Add(p.Id);
+                            }
+                            catch { }
+                            finally { try { p.Dispose(); } catch { } }
+                        }
+                    }
+                    catch { }
+                }
+
+                foreach (int pid in killIds)
+                {
+                    try
+                    {
+                        using (var p = Process.GetProcessById(pid))
+                        {
+                            if (p.HasExited || p.SessionId != currentSessionId) continue;
+                            if (ProtectedSessionProcesses.Contains(p.ProcessName ?? "")) continue;
+                            p.Kill();
+                            killedAny = true;
+                        }
+                    }
+                    catch { }
+                }
+
+                if (killedAny)
+                {
+                    Thread.Sleep(120);
+                }
+            }
+            catch { }
+        }
+
+        private static bool HasRemainingSessionTargets(
+            HashSet<int> targetPids,
+            HashSet<string> targetProcNames,
+            int currentSessionId,
+            int selfPid)
+        {
+            foreach (int pid in targetPids)
+            {
+                if (pid <= 0 || pid == selfPid) continue;
+                try
+                {
+                    using (var p = Process.GetProcessById(pid))
+                    {
+                        if (!p.HasExited && p.SessionId == currentSessionId && !ProtectedSessionProcesses.Contains(p.ProcessName ?? ""))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+            }
+            foreach (string procName in targetProcNames)
+            {
+                if (string.IsNullOrEmpty(procName) || ProtectedSessionProcesses.Contains(procName)) continue;
+                try
+                {
+                    foreach (var p in Process.GetProcessesByName(procName))
+                    {
+                        try
+                        {
+                            if (!p.HasExited && p.SessionId == currentSessionId && p.Id != selfPid)
+                            {
+                                return true;
+                            }
+                        }
+                        catch { }
+                        finally { try { p.Dispose(); } catch { } }
+                    }
+                }
+                catch { }
+            }
+            return false;
         }
 
         private static void RunFastInputPipe(string inputPipeName, string token)
@@ -1214,7 +1503,8 @@ namespace CsepVirtualDesktop
             if (!HasArgExact(argList, "--no-first-run")) argList.Insert(1, "--no-first-run");
             if (!HasArgExact(argList, "--no-default-browser-check")) argList.Insert(2, "--no-default-browser-check");
             if (!HasArgExact(argList, "--disable-background-mode")) argList.Insert(3, "--disable-background-mode");
-            if (!HasArgExact(argList, "--new-window")) argList.Insert(4, "--new-window");
+            if (!HasArgExact(argList, "--disable-session-crashed-bubble")) argList.Insert(4, "--disable-session-crashed-bubble");
+            if (!HasArgExact(argList, "--new-window")) argList.Insert(5, "--new-window");
         }
 
         private static List<string> SplitCommandLineArgs(string raw)
@@ -2369,6 +2659,7 @@ namespace CsepVirtualDesktop
             {
                 try
                 {
+                    TrackLaunchedProcess(started.Id, procName);
                     try { started.WaitForInputIdle(1200); } catch { }
                     if (started.HasExited)
                     {

@@ -455,6 +455,85 @@ private func moveAppWindowsToDisplay(pid: pid_t, bounds: CGRect) {
 }
 
 private var heldMouseButton: String? = nil
+private var launchedInstancePids: Set<pid_t> = []
+private var cleanedUpVirtualDisplayApps = false
+
+private func closeAppWindowsOnDisplay(pid: pid_t, bounds: CGRect) {
+    let appElement = AXUIElementCreateApplication(pid)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value) == .success,
+          let windows = value as? [AXUIElement]
+    else { return }
+    for win in windows {
+        var posVal: CFTypeRef?
+        var sizeVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posVal) == .success,
+              AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeVal) == .success,
+              let posRef = posVal,
+              let sizeRef = sizeVal
+        else { continue }
+        var pos = CGPoint.zero
+        var size = CGSize.zero
+        guard CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID(),
+              AXValueGetValue(posRef as! AXValue, .cgPoint, &pos),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+        else { continue }
+        let center = CGPoint(x: pos.x + size.width / 2.0, y: pos.y + size.height / 2.0)
+        if bounds.contains(center) {
+            var closeVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &closeVal) == .success,
+               let closeRef = closeVal,
+               CFGetTypeID(closeRef) == AXUIElementGetTypeID() {
+                let closeBtn = closeRef as! AXUIElement
+                _ = AXUIElementPerformAction(closeBtn, kAXPressAction as CFString)
+            }
+        }
+    }
+}
+
+private func cleanupVirtualDisplayApps(bounds: CGRect) {
+    guard !cleanedUpVirtualDisplayApps else { return }
+    cleanedUpVirtualDisplayApps = true
+
+    let selfPid = getpid()
+    let ownedPids = launchedInstancePids
+    launchedInstancePids.removeAll()
+
+    // 1. Gracefully terminate apps spawned specifically for this virtual desktop session,
+    // and close only windows positioned on the virtual display for pre-existing user apps.
+    for app in NSWorkspace.shared.runningApplications {
+        let pid = app.processIdentifier
+        if pid == selfPid || pid <= 0 { continue }
+        if ownedPids.contains(pid) {
+            _ = app.terminate()
+        } else if app.activationPolicy == .regular {
+            closeAppWindowsOnDisplay(pid: pid, bounds: bounds)
+        }
+    }
+
+    guard !ownedPids.isEmpty else { return }
+
+    // 2. Wait briefly for graceful quit so isolated browsers flush cookies cleanly.
+    let deadline = Date().addingTimeInterval(0.9)
+    while Date() < deadline {
+        let stillAlive = ownedPids.contains { pid in
+            if let app = NSRunningApplication(processIdentifier: pid) {
+                return !app.isTerminated
+            }
+            return false
+        }
+        if !stillAlive { return }
+        usleep(75_000)
+    }
+
+    // 3. Force-terminate any session-spawned instances that ignored graceful quit.
+    for pid in ownedPids {
+        if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+            _ = app.forceTerminate()
+        }
+    }
+}
 
 private func performAction(_ action: [String: Any], bounds: CGRect) {
     let kind = action["action"] as? String ?? ""
@@ -602,6 +681,7 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
                 if prof == "chrome" || prof == "edge" {
                     if !launchArgs.contains("--no-first-run") { launchArgs.append("--no-first-run") }
                     if !launchArgs.contains("--no-default-browser-check") { launchArgs.append("--no-default-browser-check") }
+                    if !launchArgs.contains("--disable-session-crashed-bubble") { launchArgs.append("--disable-session-crashed-bubble") }
                 }
             }
 
@@ -618,11 +698,16 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
             for attempt in 0..<3 {
                 usleep(attempt == 0 ? 550_000 : 450_000)
                 let targetLower = appName.lowercased()
-                let newlySpawned = NSWorkspace.shared.runningApplications.first {
-                    !beforePids.contains($0.processIdentifier) &&
-                    (($0.localizedName ?? "").lowercased().contains(targetLower) ||
-                     ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false))
+                let spawnedRegularApps = NSWorkspace.shared.runningApplications.filter {
+                    !beforePids.contains($0.processIdentifier) && $0.activationPolicy == .regular
                 }
+                for spawned in spawnedRegularApps {
+                    launchedInstancePids.insert(spawned.processIdentifier)
+                }
+                let newlySpawned = spawnedRegularApps.first {
+                    ($0.localizedName ?? "").lowercased().contains(targetLower) ||
+                    ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false)
+                } ?? spawnedRegularApps.first
                 let running = newlySpawned ?? NSWorkspace.shared.runningApplications.first {
                     ($0.localizedName ?? "").lowercased().contains(targetLower)
                 }
@@ -716,6 +801,7 @@ while let line = readLine() {
     let cmd = req["cmd"] as? String ?? ""
     if cmd == "shutdown" {
         stopActiveCapturer()
+        cleanupVirtualDisplayApps(bounds: bridge.bounds())
         writeJson(["id": id, "ok": true])
         break
     }
@@ -745,6 +831,7 @@ while let line = readLine() {
 }
 
 stopActiveCapturer()
+cleanupVirtualDisplayApps(bounds: bridge.bounds())
 bridge.destroy()
 
 private extension Array {

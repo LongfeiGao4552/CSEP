@@ -389,6 +389,7 @@ namespace CsepVirtualDesktop
             int bootstrapStarted = 0;
             bool sawLogonError = false;
             bool shuttingDown = false;
+            int workerShutdownSent = 0;
             string transport = "rdp-host-fallback";
             IConnectionPoint cp = null;
             int eventCookie = 0;
@@ -397,9 +398,9 @@ namespace CsepVirtualDesktop
             var rpcQueueEvent = new AutoResetEvent(false);
             var loginCompleteEvent = new ManualResetEventSlim(false);
 
-            Action cleanup = () =>
+            Action notifyWorkerShutdown = () =>
             {
-                if (shuttingDown) return;
+                if (Interlocked.CompareExchange(ref workerShutdownSent, 1, 0) != 0) return;
                 shuttingDown = true;
                 rpcQueueEvent.Set();
                 try
@@ -413,21 +414,42 @@ namespace CsepVirtualDesktop
                     }
                 }
                 catch { }
+                bool lockTaken = false;
                 try
                 {
-                    lock (pipeLock)
+                    Monitor.TryEnter(pipeLock, 1500, ref lockTaken);
+                    if (lockTaken && workerConnected && pipeWriter != null)
                     {
-                        if (workerConnected && pipeWriter != null)
+                        pipeWriter.WriteLine(JsonWire.Serialize(new Dictionary<string, object>
                         {
-                            pipeWriter.WriteLine(JsonWire.Serialize(new Dictionary<string, object>
+                            { "id", "shutdown" },
+                            { "cmd", "shutdown" }
+                        }));
+                        if (pipeReader != null)
+                        {
+                            var replyDone = new ManualResetEventSlim(false);
+                            var readerRef = pipeReader;
+                            ThreadPool.QueueUserWorkItem(_ =>
                             {
-                                { "id", "shutdown" },
-                                { "cmd", "shutdown" }
-                            }));
+                                try { readerRef.ReadLine(); } catch { }
+                                finally { replyDone.Set(); }
+                            });
+                            replyDone.Wait(2600);
                         }
                     }
                 }
                 catch { }
+                finally
+                {
+                    if (lockTaken) Monitor.Exit(pipeLock);
+                }
+            };
+
+            int uiCleanupDone = 0;
+            Action cleanup = () =>
+            {
+                notifyWorkerShutdown();
+                if (Interlocked.CompareExchange(ref uiCleanupDone, 1, 0) != 0) return;
                 try { if (inputPipeWriter != null) inputPipeWriter.Dispose(); } catch { }
                 try { if (inputPipeReader != null) inputPipeReader.Dispose(); } catch { }
                 try { if (inputPipeServer != null) inputPipeServer.Dispose(); } catch { }
@@ -876,6 +898,7 @@ namespace CsepVirtualDesktop
 
                         if (cmd == "shutdown")
                         {
+                            notifyWorkerShutdown();
                             WriteStdout(new Dictionary<string, object> { { "id", id }, { "ok", true } });
                             try { form.BeginInvoke((Action)(() => { cleanup(); form.Close(); })); } catch { }
                             break;
@@ -893,6 +916,7 @@ namespace CsepVirtualDesktop
                 {
                     if (!shuttingDown)
                     {
+                        notifyWorkerShutdown();
                         try { form.BeginInvoke((Action)(() => { cleanup(); form.Close(); })); } catch { }
                     }
                 }

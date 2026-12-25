@@ -392,7 +392,7 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
       const timer = setTimeout(() => {
         try { proc.kill() } catch { /* ignore */ }
         resolve()
-      }, 1000)
+      }, 4000)
       proc.once('exit', () => { clearTimeout(timer); resolve() })
     })
   }
