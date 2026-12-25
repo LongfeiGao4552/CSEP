@@ -129,10 +129,40 @@
 }
 
 /* Side preview & interactive takeover panel (WorkBuddy-inspired clean gallery layout) */
+.ent-vd-divider {
+  position: relative;
+  flex: 0 0 8px;
+  align-self: stretch;
+  background: var(--ent-panel);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.ent-vd-divider::before {
+  position: absolute;
+  inset: 0 3px 0 4px;
+  background: var(--ent-line);
+  content: '';
+}
+
+.ent-vd-divider:is(:hover, :focus-visible, [data-dragging])::before {
+  inset-inline: 3px;
+  background: var(--ent-brand-solid);
+}
+
+.ent-vd-divider:focus-visible {
+  outline: 2px solid var(--ent-brand-solid);
+  outline-offset: -2px;
+}
+
 .ent-vd-pane {
+  container-type: inline-size;
+  container-name: vd-pane;
   display: flex;
   flex: 0 0 auto;
-  width: clamp(360px, 50%, 860px);
+  width: clamp(min(300px, 48%), 50%, 920px);
+  max-width: 100%;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
@@ -141,16 +171,23 @@
   color: var(--ent-ink);
 }
 
+.ent-vd-divider + .ent-vd-pane {
+  border-left: 0;
+}
+
 .ent-vd-pane.expanded {
   flex: 1 1 0;
   width: 100%;
+  max-width: none;
   border-left: 0;
 }
 
 .ent-vd-pane-chrome {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   min-height: 44px;
   padding: 6px 14px;
   border-bottom: 1px solid var(--ent-line-soft, var(--ent-line));
@@ -159,6 +196,7 @@
 
 .ent-vd-pane-tab {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 7px;
   padding: 5px 12px;
@@ -167,6 +205,7 @@
   color: var(--ent-ink);
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .ent-vd-pane-tab svg {
@@ -176,10 +215,12 @@
 
 .ent-vd-pane-gap {
   flex: 1;
+  min-width: 4px;
 }
 
 .ent-vd-chrome-actions {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 4px;
 }
@@ -217,9 +258,11 @@
 
 .ent-vd-stage-bar {
   display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   padding: 14px 22px 10px;
   background: var(--ent-panel);
 }
@@ -227,12 +270,15 @@
 .ent-vd-stage-bar-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   min-width: 0;
-  flex: 1 1 0;
+  max-width: 100%;
+  flex: 1 1 200px;
+  overflow: hidden;
 }
 
 .ent-vd-stage-title {
+  flex: 0 0 auto;
   font-size: 15px;
   font-weight: 600;
   color: var(--ent-ink);
@@ -241,15 +287,24 @@
 
 .ent-vd-status-chip {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
   padding: 3px 10px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+  overflow: hidden;
   background: var(--ent-panel-subtle);
   color: var(--ent-ink-2);
+}
+
+.ent-vd-status-chip > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ent-vd-status-chip.active,
@@ -302,6 +357,7 @@
 }
 
 .ent-vd-stage-activity {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -313,8 +369,12 @@
 .ent-vd-stage-bar-right {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-width: 100%;
+  margin-left: auto;
 }
 
 .ent-vd-takeover-btn {
@@ -381,6 +441,8 @@
 
 .ent-vd-handoff-bar {
   display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -390,10 +452,12 @@
   border: 1px solid color-mix(in srgb, var(--ent-warn, #d97706) 28%, var(--ent-line));
   background: color-mix(in srgb, var(--ent-warn, #f59e0b) 8%, var(--ent-panel));
   font-size: 12.5px;
+  line-height: 1.5;
   color: var(--ent-ink);
 }
 
 .ent-vd-error {
+  flex-shrink: 0;
   margin: 0 22px 6px;
   padding: 8px 12px;
   border-radius: 8px;
@@ -401,6 +465,7 @@
   background: color-mix(in srgb, var(--ent-danger, #b42318) 7%, var(--ent-panel));
   color: var(--ent-danger, #b42318);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .ent-vd-stage-wrap {
@@ -410,7 +475,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: clamp(12px, 2.6vw, 24px) clamp(14px, 3vw, 28px) clamp(18px, 3.2vw, 30px);
+  padding: clamp(10px, 2.4cqi, 22px) clamp(12px, 3cqi, 28px) clamp(14px, 3cqi, 28px);
   background: var(--ent-panel);
   overflow: hidden;
 }
@@ -520,9 +585,11 @@
 
 .ent-vd-input-bar {
   display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin: 0 clamp(14px, 3vw, 28px) 16px;
+  gap: 6px 8px;
+  margin: 0 clamp(10px, 3cqi, 28px) 14px;
   padding: 8px 10px;
   border-radius: 10px;
   border: 1px solid var(--ent-line);
@@ -530,7 +597,7 @@
 }
 
 .ent-vd-input-bar input {
-  flex: 1 1 0;
+  flex: 1 1 180px;
   min-width: 0;
   padding: 6px 10px;
   border: 1px solid var(--ent-line-strong);
@@ -541,8 +608,20 @@
   font-size: 12.5px;
 }
 
+.ent-vd-input-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
 /* Inline credential verification card inside the conversation dialog */
 .ent-vd-auth-card {
+  container-type: inline-size;
+  container-name: vd-auth;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -645,6 +724,7 @@
 
 .ent-vd-auth-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -672,7 +752,7 @@
   position: relative;
   display: flex;
   align-items: center;
-  flex: 1 1 0;
+  flex: 1 1 180px;
   min-width: 0;
 }
 
@@ -898,8 +978,11 @@
 }
 
 .ent-vd-guide-popover {
+  flex-shrink: 0;
   margin: 0 22px 8px;
   padding: 12px 14px;
+  max-height: min(42vh, 260px);
+  overflow-y: auto;
   border-radius: 10px;
   border: 1px solid var(--ent-line);
   background: var(--ent-panel-subtle);
@@ -1171,6 +1254,7 @@
 
 .ent-vd-wb-add-form {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -1331,7 +1415,7 @@
 
 .ent-vd-compat-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
   gap: 12px;
 }
 
@@ -1396,4 +1480,181 @@
 .ent-vd-compat-list li strong {
   font-weight: 500;
   color: var(--ent-ink);
+}
+
+/* Container-responsive adaptation across narrow, default, split, wide, and expanded windows */
+@container vd-pane (max-width: 620px) {
+  .ent-vd-stage-bar {
+    padding: 10px 16px 8px;
+    gap: 8px 10px;
+  }
+
+  .ent-vd-stage-bar-left {
+    flex: 1 1 auto;
+    gap: 8px;
+  }
+
+  .ent-vd-stage-title {
+    font-size: 14px;
+  }
+
+  .ent-vd-status-chip {
+    padding: 2px 9px;
+    font-size: 11.5px;
+    gap: 5px;
+  }
+
+  .ent-vd-stage-activity {
+    display: none;
+  }
+
+  .ent-vd-stage-bar-right,
+  .ent-vd-stage-bar-right .ent-vd-actions {
+    gap: 6px;
+  }
+
+  .ent-vd-takeover-btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    gap: 5px;
+  }
+
+  .ent-vd-handoff-bar,
+  .ent-vd-error,
+  .ent-vd-guide-popover {
+    margin-inline: 16px;
+  }
+}
+
+@container vd-pane (max-width: 450px) {
+  .ent-vd-pane-chrome {
+    min-height: 40px;
+    padding: 5px 10px;
+    gap: 6px;
+  }
+
+  .ent-vd-pane-tab {
+    padding: 4px 10px;
+    font-size: 12.5px;
+    gap: 6px;
+  }
+
+  .ent-vd-icon-btn {
+    width: 26px;
+    height: 26px;
+  }
+
+  .ent-vd-stage-bar {
+    padding: 9px 12px 7px;
+    gap: 6px 8px;
+  }
+
+  .ent-vd-stage-bar-left {
+    gap: 6px;
+  }
+
+  .ent-vd-stage-title {
+    font-size: 13.5px;
+  }
+
+  .ent-vd-status-chip {
+    padding: 2px 8px;
+    font-size: 11.5px;
+  }
+
+  .ent-vd-takeover-btn {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .ent-vd-handoff-bar,
+  .ent-vd-error,
+  .ent-vd-guide-popover {
+    margin-inline: 12px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+
+  .ent-vd-stage {
+    border-radius: 10px;
+  }
+
+  .ent-vd-stage-lock-toast {
+    bottom: 10px;
+    padding: 6px 11px;
+    border-radius: 10px;
+    font-size: 11.5px;
+    white-space: normal;
+    text-align: center;
+  }
+
+  .ent-vd-input-bar {
+    padding: 7px 8px;
+  }
+
+  .ent-vd-input-bar input {
+    flex-basis: 100%;
+  }
+
+  .ent-vd-input-actions {
+    width: 100%;
+  }
+}
+
+@container vd-pane (max-width: 375px) {
+  .ent-vd-stage-bar {
+    padding: 8px 10px 6px;
+    gap: 6px;
+  }
+
+  /* The chrome tab directly above already labels "虚拟桌面". */
+  .ent-vd-stage-title {
+    display: none;
+  }
+
+  .ent-vd-handoff-bar,
+  .ent-vd-error,
+  .ent-vd-guide-popover {
+    margin-inline: 10px;
+  }
+
+  .ent-vd-stage {
+    border-radius: 8px;
+  }
+
+  .ent-vd-placeholder {
+    padding: 14px;
+    font-size: 12px;
+  }
+}
+
+@container vd-auth (max-width: 340px) {
+  .ent-vd-auth-submit {
+    width: 100%;
+  }
+}
+
+@media (max-height: 700px) {
+  .ent-vd-pane-chrome {
+    min-height: 38px;
+    padding-block: 4px;
+  }
+
+  .ent-vd-stage-bar {
+    padding-block: 7px 5px;
+  }
+
+  .ent-vd-stage-wrap {
+    padding-block: 6px 10px;
+  }
+
+  .ent-vd-input-bar {
+    margin-bottom: 10px;
+    padding: 6px 8px;
+  }
 }

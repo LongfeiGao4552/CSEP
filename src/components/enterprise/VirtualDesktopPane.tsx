@@ -1,5 +1,5 @@
 import { Eye, EyeOff, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, RefreshCw, RotateCcw, Send, Square, X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import type { VirtualDesktopAction, VirtualDesktopFrame, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
 
@@ -324,8 +324,85 @@ export function VirtualDesktopAuthCard({ taskId, desktop }: { taskId?: string; d
   )
 }
 
+const virtualDesktopWidthPreference = 'sep.virtualDesktop.split'
+const defaultVirtualDesktopShare = 0.5
+
+function useVirtualDesktopSplit(expanded: boolean) {
+  const divider = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ pointerId: number; startX: number; width: number } | null>(null)
+  const [available, setAvailable] = useState(0)
+  const [share, setShare] = useState(() => {
+    try {
+      const saved = Number(window.localStorage.getItem(virtualDesktopWidthPreference))
+      if (saved > 0 && saved < 1) return saved
+    } catch { /* Local storage is optional. */ }
+    return defaultVirtualDesktopShare
+  })
+  const currentShare = useRef(share)
+  const [dragging, setDragging] = useState(false)
+
+  useLayoutEffect(() => {
+    if (expanded) {
+      drag.current = null
+      setDragging(false)
+      return
+    }
+    const handle = divider.current
+    const container = handle?.parentElement
+    if (!handle || !container) return
+    const measure = () => {
+      const isFlex = window.getComputedStyle(container).display.includes('flex')
+      setAvailable(isFlex ? Math.max(0, container.clientWidth - handle.offsetWidth) : 0)
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [expanded])
+
+  const min = Math.min(280, Math.round(available * 0.42))
+  const max = Math.max(min, available - Math.min(260, Math.round(available * 0.36)))
+  const clamp = (width: number) => Math.max(min, Math.min(max, Math.round(width)))
+  const width = available > 0 ? clamp(available * share) : undefined
+  const remember = () => {
+    try {
+      window.localStorage.setItem(virtualDesktopWidthPreference, String(currentShare.current))
+    } catch { /* Local storage is optional. */ }
+  }
+  const change = (next: number, save = false) => {
+    currentShare.current = next
+    setShare(next)
+    if (save) remember()
+  }
+  const resize = (pixels: number, save = false) => {
+    if (available > 0) change(clamp(pixels) / available, save)
+  }
+  const finish = (pointerId: number) => {
+    if (drag.current?.pointerId !== pointerId) return
+    drag.current = null
+    setDragging(false)
+    remember()
+  }
+
+  return {
+    divider,
+    drag,
+    width,
+    min,
+    max,
+    resize,
+    finish,
+    dragging,
+    setDragging,
+    reset: () => change(defaultVirtualDesktopShare, true),
+  }
+}
+
 export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const { state, frame, expanded, busy, error, command, markInteractiveBurst, setStreamActive } = desktop
+  const split = useVirtualDesktopSplit(expanded)
+  const panelId = useId()
   const stageRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
@@ -673,7 +750,60 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
   const stageRatio = height > 0 ? width / height : 1.6
 
   return (
-    <aside className={`ent-vd-pane${expanded ? ' expanded' : ''}`} aria-label="本地虚拟桌面">
+    <>
+      {!expanded && (
+        <div
+          ref={split.divider}
+          className="ent-vd-divider"
+          role="separator"
+          tabIndex={0}
+          aria-label="调整虚拟桌面宽度"
+          aria-orientation="vertical"
+          aria-controls={panelId}
+          aria-valuemin={split.min}
+          aria-valuemax={split.max}
+          aria-valuenow={split.width}
+          aria-valuetext={split.width === undefined ? undefined : `${split.width} 像素`}
+          data-dragging={split.dragging || undefined}
+          title="拖动调整虚拟桌面宽度，双击恢复默认"
+          onPointerDown={event => {
+            if (event.button !== 0 || split.width === undefined || split.drag.current) return
+            event.preventDefault()
+            event.currentTarget.focus({ preventScroll: true })
+            event.currentTarget.setPointerCapture(event.pointerId)
+            split.drag.current = { pointerId: event.pointerId, startX: event.clientX, width: split.width }
+            split.setDragging(true)
+          }}
+          onPointerMove={event => {
+            const start = split.drag.current
+            if (start?.pointerId === event.pointerId) split.resize(start.width + start.startX - event.clientX)
+          }}
+          onPointerUp={event => split.finish(event.pointerId)}
+          onPointerCancel={event => split.finish(event.pointerId)}
+          onLostPointerCapture={event => split.finish(event.pointerId)}
+          onDoubleClick={split.reset}
+          onKeyDown={event => {
+            if (split.width === undefined) return
+            const step = event.shiftKey ? 80 : 20
+            const positions: Record<string, number> = {
+              ArrowLeft: split.width + step,
+              ArrowRight: split.width - step,
+              Home: split.min,
+              End: split.max,
+            }
+            const next = positions[event.key]
+            if (next === undefined) return
+            event.preventDefault()
+            split.resize(next, true)
+          }}
+        />
+      )}
+      <aside
+        id={panelId}
+        className={`ent-vd-pane${expanded ? ' expanded' : ''}`}
+        style={expanded || split.width === undefined ? undefined : { width: split.width }}
+        aria-label="本地虚拟桌面"
+      >
       <header className="ent-vd-pane-chrome">
         <div className="ent-vd-pane-tab">
           <Monitor size={14} aria-hidden />
@@ -983,15 +1113,18 @@ export function VirtualDesktopPanel({ taskId, desktop, onClosed }: PanelProps) {
               }
             }}
           />
-          <button type="button" className="ent-btn sm" disabled={!textInput} onClick={sendTypedText}>
-            <Send size={13} aria-hidden />
-            发送
-          </button>
-          <button type="button" className="ent-btn sm" onClick={() => sendInput({ action: 'press_key', key: 'Enter' })}>回车</button>
-          <button type="button" className="ent-btn sm" onClick={() => sendInput({ action: 'press_key', key: 'Backspace' })}>退格</button>
-          <button type="button" className="ent-btn sm" onClick={() => sendInput({ action: 'press_key', key: 'Escape' })}>Esc</button>
+          <div className="ent-vd-input-actions">
+            <button type="button" className="ent-btn sm" disabled={!textInput} onClick={sendTypedText}>
+              <Send size={13} aria-hidden />
+              发送
+            </button>
+            <button type="button" className="ent-btn sm" onClick={() => sendInput({ action: 'press_key', key: 'Enter' })}>回车</button>
+            <button type="button" className="ent-btn sm" onClick={() => sendInput({ action: 'press_key', key: 'Backspace' })}>退格</button>
+            <button type="button" className="ent-btn sm" onClick={() => sendInput({ action: 'press_key', key: 'Escape' })}>Esc</button>
+          </div>
         </div>
       )}
-    </aside>
+      </aside>
+    </>
   )
 }
