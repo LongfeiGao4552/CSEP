@@ -22,7 +22,7 @@ export type ClientPrivacyType = typeof CLIENT_PRIVACY_TYPES[number]
 export const DEFAULT_CLIENT_PRIVACY_TYPES = CLIENT_PRIVACY_TYPES.filter(type => type !== 'person' && type !== 'private_date')
 export type ClientPrivacyPreferences = { enabled: boolean; nerEnabled: boolean; types: ClientPrivacyType[]; modelConfigured: boolean; nerStatus: 'missing' | 'standby' | 'ready' | 'failed'; mappingAvailable: boolean }
 export type ClientPrivacyMapping = { alias: string; category: ClientPrivacyCategory; at: number }
-export type ClientPrivacyCommand = { type: 'get' } | { type: 'set'; enabled: boolean } | { type: 'ner'; nerEnabled: boolean } | { type: 'scope'; types: ClientPrivacyType[] } | { type: 'list-mappings' } | { type: 'reveal'; alias: string; anchor?: { x: number; y: number } } | { type: 'delete-mapping'; alias: string } | { type: 'delete-mappings'; aliases: string[] }
+export type ClientPrivacyCommand = { type: 'get' } | { type: 'set'; enabled: boolean } | { type: 'ner'; nerEnabled: boolean } | { type: 'scope'; types: ClientPrivacyType[] } | { type: 'list-mappings' } | { type: 'reveal'; alias: string; inline?: { id: string; x: number; y: number; width: number; height: number } } | { type: 'hide-credential'; id: string } | { type: 'delete-mapping'; alias: string } | { type: 'delete-mappings'; aliases: string[] }
 export type ClientPrivacyRevealStatus = 'shown-locally' | 'missing' | 'storage-unavailable'
 export type ClientPrivacyResult = { preferences?: ClientPrivacyPreferences; mappings?: ClientPrivacyMapping[]; original?: string; revealStatus?: ClientPrivacyRevealStatus }
 import type { SpeechAudio, SpeechPermission, SpeechResult, SpeechStart } from './speech-contracts'

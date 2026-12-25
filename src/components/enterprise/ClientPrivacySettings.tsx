@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowLeft, ChevronLeft, ChevronRight, Lock, LockOpen, RefreshCw, Search, Trash2, X } from 'lucide-react'
 import { CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias, type ClientPrivacyCommand, type ClientPrivacyMapping, type ClientPrivacyPreferences, type ClientPrivacyType } from '../../shared/ipc'
+import { useFeedback } from '../feedback/FeedbackProvider'
 
 const hidePrivacyAliases = 'csep:hide-privacy-aliases'
 
@@ -11,8 +12,11 @@ export function PrivacyAlias({ alias, showPair = false }: { alias: string; showP
   const [error, setError] = useState('')
   const generation = useRef(0)
   const credential = isClientPrivacyCredentialAlias(alias)
+  const [inlineId, setInlineId] = useState<string>()
+  const inlineSlot = useRef<HTMLSpanElement>(null)
+  const inlineRequest = useRef<string>()
   useEffect(() => {
-    const hide = () => { generation.current++; setOriginal(undefined); setError(''); setBusy(false) }
+    const hide = () => { generation.current++; setOriginal(undefined); setInlineId(undefined); setError(''); setBusy(false) }
     window.addEventListener('blur', hide)
     window.addEventListener(hidePrivacyAliases, hide)
     return () => {
@@ -22,40 +26,80 @@ export function PrivacyAlias({ alias, showPair = false }: { alias: string; showP
     }
   }, [])
   useEffect(() => {
+    if (!inlineId || !inlineSlot.current) return
+    const slot = inlineSlot.current
+    // Measure after the expanded row has been laid out. Hide rather than letting a
+    // native surface drift over other controls when the page scrolls or changes.
+    slot.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    const rect = slot.getBoundingClientRect()
+    const { innerWidth: width, innerHeight: height } = window
+    if (rect.width < 1 || rect.height < 1 || rect.left < 0 || rect.top < 0 || rect.right > width || rect.bottom > height) {
+      setInlineId(undefined)
+      setError('请滚动至此条映射后重试')
+      return
+    }
+    let active = true
+    const hide = () => setInlineId(undefined)
+    const corners = [rect.left + 1, rect.right - 1].flatMap(x => [rect.top + 1, rect.bottom - 1].map(y => [x, y] as const))
+    const isCovered = () => corners.some(([x, y]) => document.elementFromPoint(x, y) !== slot)
+    if (isCovered()) { hide(); setError('请滚动至此条映射后重试'); return }
+    const watch = () => {
+      if (!active) return
+      const next = slot.getBoundingClientRect()
+      if (next.left !== rect.left || next.top !== rect.top || next.width !== rect.width || next.height !== rect.height || isCovered()) hide()
+      else frame = requestAnimationFrame(watch)
+    }
+    let frame = requestAnimationFrame(watch)
+    inlineRequest.current = inlineId
+    void window.electronAPI.clientPrivacy({ type: 'reveal', alias, inline: {
+      id: inlineId, x: rect.left / width, y: rect.top / height, width: rect.width / width, height: rect.height / height,
+    } }).then(result => {
+      if (!active) return
+      inlineRequest.current = undefined
+      hide()
+      if (!result.success || !result.data) setError('暂时无法查看原值，请重试')
+      else if (result.data.revealStatus === 'missing') setError('本机没有这条原值记录（可能未保存、已删除或已不在保留范围内）')
+      else if (result.data.revealStatus === 'storage-unavailable') setError('本机安全存储不可用，无法查看原值')
+    }).catch(() => { if (active) { hide(); setError('暂时无法查看原值，请重试') } })
+    return () => {
+      active = false
+      cancelAnimationFrame(frame)
+      if (inlineRequest.current === inlineId) {
+        inlineRequest.current = undefined
+        void window.electronAPI.clientPrivacy({ type: 'hide-credential', id: inlineId }).catch(() => {})
+      }
+    }
+  }, [alias, inlineId])
+  useEffect(() => {
     if (original === undefined) return
     const timer = window.setTimeout(() => setOriginal(undefined), 30_000)
     return () => window.clearTimeout(timer)
   }, [original])
-  const toggle = async (trigger: HTMLButtonElement) => {
+  const expanded = original !== undefined || inlineId !== undefined
+  const toggle = async () => {
     if (busy) return
-    if (original !== undefined) { setOriginal(undefined); return }
+    if (expanded) { setOriginal(undefined); setInlineId(undefined); return }
+    if (credential) { setError(''); setInlineId(crypto.randomUUID()); return }
     const version = ++generation.current
     setBusy(true)
     setError('')
     try {
-      const region = credential ? trigger.closest('.ent-privacy-manager, .ent-chat-panel, .ent-drawer, .conversation-panel, .skill-chat-panel') : null
-      const rect = region?.getBoundingClientRect()
-      const left = Math.max(0, rect?.left ?? 0), right = Math.min(window.innerWidth, rect?.right ?? 0)
-      const top = Math.max(0, rect?.top ?? 0), bottom = Math.min(window.innerHeight, rect?.bottom ?? 0)
-      const anchor = right > left && bottom > top
-        ? { x: (left + right) / (2 * window.innerWidth), y: (top + bottom) / (2 * window.innerHeight) } : undefined
-      const result = await window.electronAPI.clientPrivacy({ type: 'reveal', alias, ...(anchor ? { anchor } : {}) })
+      const result = await window.electronAPI.clientPrivacy({ type: 'reveal', alias })
       if (version !== generation.current) return
       if (!result.success || !result.data) throw Error()
       const { original: value, revealStatus } = result.data
       if (revealStatus === 'missing') setError('本机没有这条原值记录（可能未保存、已删除或已不在保留范围内）')
       else if (revealStatus === 'storage-unavailable') setError('本机安全存储不可用，无法查看原值')
-      else if (credential && revealStatus === 'shown-locally') return
-      else if (!credential && typeof value === 'string') setOriginal(value)
+      else if (typeof value === 'string') setOriginal(value)
       else throw Error()
     } catch { if (version === generation.current) setError('暂时无法查看原值，请重试') }
     finally { if (version === generation.current) setBusy(false) }
   }
   return <span className="ent-privacy-alias"><button type="button" className="ent-btn sm ent-privacy-alias-button"
-    aria-haspopup={credential ? 'dialog' : undefined} aria-expanded={credential ? undefined : original !== undefined}
-    aria-label={`${original === undefined ? '查看原值' : '隐藏原值'}：${alias}`} disabled={busy}
-    onClick={event => void toggle(event.currentTarget)}>{original === undefined ? <Lock size={13} aria-hidden="true" /> : <LockOpen size={13} aria-hidden="true" />} <code>{showPair ? alias : original ?? alias}</code></button>
+    aria-expanded={expanded} aria-label={`${expanded ? '隐藏原值' : '查看原值'}：${alias}`} disabled={busy}
+    onClick={() => void toggle()}>{expanded ? <LockOpen size={13} aria-hidden="true" /> : <Lock size={13} aria-hidden="true" />} <code>{showPair ? alias : original ?? alias}</code></button>
     {showPair && original !== undefined && <small>原值：<code>{original}</code></small>}
+    {inlineId && <span className="ent-privacy-inline-original"><small>原值：</small><span ref={inlineSlot} className="ent-privacy-inline-value" /></span>}
     {error && <small role="status">{error}</small>}</span>
 }
 
@@ -83,19 +127,17 @@ function PrivacyMappingsPanel({ available }: { available: boolean }) {
   const [pageSize, setPageSize] = useState<number>(pageSizes[0])
   const [refresh, setRefresh] = useState(0)
   const [loading, setLoading] = useState(available)
-  const [saving, setSaving] = useState(false)
-  const [pendingDelete, setPendingDelete] = useState<string>()
+  const [confirming, setConfirming] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [pendingBulkDelete, setPendingBulkDelete] = useState(false)
   const [error, setError] = useState('')
-  const cancelDelete = useRef<HTMLButtonElement>(null)
-  const deleteTrigger = useRef<HTMLButtonElement | null>(null)
+  const feedback = useFeedback()
   const list = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const filtered = privacyMappingPage(mappings, query, category, page, pageSize)
   const categories = [...new Set(mappings.map(row => row.category))].sort((a, b) => a.localeCompare(b, 'zh-CN'))
-  const busy = loading || saving
+  const busy = loading || confirming
+  const removalPending = useRef(false)
 
   useEffect(() => {
     if (!available) return
@@ -112,29 +154,44 @@ function PrivacyMappingsPanel({ available }: { available: boolean }) {
   }, [available, refresh])
   useEffect(() => { if (page !== filtered.current) setPage(filtered.current) }, [page, filtered.current])
   useEffect(() => { if (list.current) list.current.scrollTop = 0 }, [filtered.current, pageSize, query, category])
-  useEffect(() => { if (pendingDelete) cancelDelete.current?.focus() }, [pendingDelete])
-
-  const cancelRemoval = () => {
-    setPendingDelete(undefined)
-    // Keep keyboard focus inside the management dialog.
-    if (deleteTrigger.current?.isConnected) deleteTrigger.current.focus()
-    else list.current?.focus()
-    deleteTrigger.current = null
-  }
-  const remove = async (alias: string) => {
-    if (busy || pendingBulkDelete) return
-    setSaving(true)
+  const confirmRemoval = async (aliases: readonly string[], bulk: boolean, trigger: HTMLButtonElement) => {
+    if (busy || removalPending.current || !aliases.length) return
+    removalPending.current = true
+    setConfirming(true)
     setError('')
+    window.dispatchEvent(new Event(hidePrivacyAliases))
+    const revision = feedback.getRevision()
     try {
-      const result = await window.electronAPI.clientPrivacy({ type: 'delete-mapping', alias })
-      if (!result.success) throw Error()
-      window.dispatchEvent(new Event(hidePrivacyAliases))
-      setMappings(rows => rows.filter(row => row.alias !== alias))
-      setPendingDelete(undefined)
-      deleteTrigger.current = null
-      list.current?.focus({ preventScroll: true })
-    } catch { setError('无法删除敏感映射，请重试。') }
-    finally { setSaving(false) }
+      const removed = await feedback.confirm({
+        title: bulk ? '批量删除敏感映射' : '删除敏感映射',
+        message: `${bulk ? `将删除选中的 ${aliases.length} 条映射。` : '将删除这条映射。'}删除后，对应的历史替代值将无法查看原值。此操作不可撤销，不影响聊天记录和后续脱敏。`,
+        actionLabel: '删除',
+        busyLabel: '正在删除…',
+        async onConfirm() {
+          if (!content.current?.isConnected || feedback.getRevision() !== revision) return { success: false }
+          try {
+            const result = await window.electronAPI.clientPrivacy(bulk
+              ? { type: 'delete-mappings', aliases: [...aliases] } : { type: 'delete-mapping', alias: aliases[0] })
+            if (!result.success) return { success: false, message: result.error?.message || '无法删除敏感映射，请刷新后核对。' }
+            if (content.current?.isConnected && feedback.getRevision() === revision) {
+              window.dispatchEvent(new Event(hidePrivacyAliases))
+              setMappings(previous => previous.filter(row => !aliases.includes(row.alias)))
+              setSelected(previous => new Set([...previous].filter(alias => !aliases.includes(alias))))
+            }
+            return { success: true }
+          } catch { return { success: false, message: '无法确认删除结果，请刷新后核对。' } }
+        },
+      })
+      if (removed) setRefresh(value => value + 1)
+    } finally {
+      removalPending.current = false
+      setConfirming(false)
+      requestAnimationFrame(() => {
+        if (feedback.getSnapshot()) return
+        const target = trigger.isConnected && !trigger.disabled ? trigger : list.current
+        target?.focus({ preventScroll: true })
+      })
+    }
   }
 
   const pageAliases = filtered.rows.map(row => row.alias)
@@ -147,49 +204,9 @@ function PrivacyMappingsPanel({ available }: { available: boolean }) {
     if (allPageSelected) pageAliases.forEach(alias => next.delete(alias)); else pageAliases.forEach(alias => next.add(alias))
     return next
   })
-  const changingListDisabled = busy || pendingDelete !== undefined || pendingBulkDelete
-  const bulkRemove = async () => {
-    const aliases = [...selected]
-    if (!aliases.length || busy) return
-    setPendingBulkDelete(true); setSaving(true); setError('')
-    const removed = new Set<string>()
-    let failureMessage = ''
-    try {
-      // Use the established single-delete IPC for each selected row. This remains compatible
-      // with clients whose main process has not yet registered the newer bulk command.
-      for (const alias of aliases) {
-        const result = await window.electronAPI.clientPrivacy({ type: 'delete-mapping', alias })
-        if (!result.success) {
-          failureMessage = result.error?.message ?? '本机存储未确认删除。'
-          break
-        }
-        removed.add(alias)
-      }
-      if (removed.size) {
-        window.dispatchEvent(new Event(hidePrivacyAliases))
-        setMappings(rows => rows.filter(row => !removed.has(row.alias)))
-        setSelected(previous => new Set([...previous].filter(alias => !removed.has(alias))))
-      }
-      if (failureMessage) setError(removed.size
-        ? `已删除 ${removed.size} 条，剩余项目未删除：${failureMessage}`
-        : `无法删除敏感映射：${failureMessage}`)
-    } catch (error) {
-      const message = error instanceof Error && error.message ? error.message : '本机存储未确认删除。'
-      if (removed.size) {
-        window.dispatchEvent(new Event(hidePrivacyAliases))
-        setMappings(rows => rows.filter(row => !removed.has(row.alias)))
-        setSelected(previous => new Set([...previous].filter(alias => !removed.has(alias))))
-        setError(`已删除 ${removed.size} 条，剩余项目未删除：${message}`)
-      } else setError(`无法删除敏感映射：${message}`)
-    } finally { setSaving(false); setPendingBulkDelete(false) }
-  }
   return <Dialog.Content ref={content} className="ent-privacy-manager" onEscapeKeyDown={event => {
-    if (pendingBulkDelete) { event.preventDefault(); if (!saving) setPendingBulkDelete(false); return }
-    if (pendingDelete) {
-      event.preventDefault()
-      if (!saving) cancelRemoval()
-    }
-  }} onOpenAutoFocus={event => {
+    if (confirming) event.preventDefault()
+  }} onInteractOutside={event => { if (confirming) event.preventDefault() }} onOpenAutoFocus={event => {
     event.preventDefault(); (search.current ?? content.current)?.focus()
   }} onKeyDown={event => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
@@ -197,26 +214,27 @@ function PrivacyMappingsPanel({ available }: { available: boolean }) {
     }
   }}>
     <header className="ent-privacy-manager-head">
-      <Dialog.Close className="ent-btn sm" aria-label="返回隐私保护"><ArrowLeft size={17} aria-hidden /></Dialog.Close>
+      <Dialog.Close className="ent-btn sm" aria-label="返回隐私保护" disabled={confirming}><ArrowLeft size={17} aria-hidden /></Dialog.Close>
       <Dialog.Title>敏感数据管理</Dialog.Title>
-      <Dialog.Close className="ent-btn sm" aria-label="关闭敏感数据管理"><X size={17} aria-hidden /></Dialog.Close>
+      <Dialog.Close className="ent-btn sm" aria-label="关闭敏感数据管理" disabled={confirming}><X size={17} aria-hidden /></Dialog.Close>
     </header>
     <Dialog.Description className="ent-privacy-manager-description">管理当前账号在本机生成的敏感映射。点击替代值可在本机查看原值。</Dialog.Description>
     {available && <div className="ent-privacy-manager-toolbar">
-      <button type="button" className="ent-btn sm" aria-label="全选当前页" disabled={changingListDisabled || loading || !filtered.rows.length}
+      <button type="button" className="ent-btn sm" aria-label="全选当前页" disabled={busy || loading || !filtered.rows.length}
         onClick={togglePage}>{allPageSelected ? '取消选中本页' : '全选本页'}</button>
-      {selected.size > 0 && <button type="button" className="ent-btn sm danger" disabled={changingListDisabled} onClick={() => { setError(''); setPendingBulkDelete(true); window.dispatchEvent(new Event(hidePrivacyAliases)) }}>
+      {selected.size > 0 && <button type="button" className="ent-btn sm danger" aria-haspopup="dialog" disabled={busy}
+        onClick={event => void confirmRemoval([...selected], true, event.currentTarget)}>
         <Trash2 size={15} aria-hidden /> 批量删除（{selected.size}）
       </button>}
-      <select className="ent-account-input" aria-label="按敏感类型筛选" value={category} disabled={changingListDisabled} onChange={e => { setCategory(e.target.value); setPage(1) }}>
+      <select className="ent-account-input" aria-label="按敏感类型筛选" value={category} disabled={busy} onChange={e => { setCategory(e.target.value); setPage(1) }}>
         <option value="">全部类型</option>{categories.map(value => <option key={value}>{value}</option>)}
       </select>
       <div className="ent-privacy-manager-search">
         <Search size={16} aria-hidden />
         <input ref={search} className="ent-account-input" type="search" aria-label="搜索类型或替代值" placeholder="搜索类型或替代值" value={query}
-          disabled={pendingDelete !== undefined} onChange={e => { setQuery(e.target.value); setPage(1) }} />
+          disabled={confirming} onChange={e => { setQuery(e.target.value); setPage(1) }} />
       </div>
-      <button type="button" className="ent-btn sm" disabled={changingListDisabled} onClick={() => setRefresh(value => value + 1)}><RefreshCw size={15} aria-hidden /> 刷新</button>
+      <button type="button" className="ent-btn sm" disabled={busy} onClick={() => setRefresh(value => value + 1)}><RefreshCw size={15} aria-hidden /> 刷新</button>
     </div>}
     <div ref={list} className="ent-privacy-manager-scroll" role="region" aria-label="敏感数据列表" tabIndex={0} aria-busy={loading}>
       {error && <p className="ent-profile-error" role="alert">{error}</p>}
@@ -224,42 +242,31 @@ function PrivacyMappingsPanel({ available }: { available: boolean }) {
         : loading ? <p role="status">正在读取敏感映射…</p>
         : !filtered.total ? !error && <p role="status">{mappings.length ? '没有符合条件的映射。' : '当前账号暂无敏感映射。'}</p>
         : <><label className="ent-privacy-select-page"><input type="checkbox" aria-label="全选当前页敏感映射"
-          checked={allPageSelected} disabled={changingListDisabled} onChange={togglePage} /> 全选当前页</label>
+          checked={allPageSelected} disabled={busy} onChange={togglePage} /> 全选当前页</label>
         <ul className="ent-privacy-mappings">{filtered.rows.map(row => <li key={row.alias}>
           <div className="ent-privacy-mapping-value">
-            <input type="checkbox" aria-label={`选择映射：${row.alias}`} checked={selected.has(row.alias)} disabled={changingListDisabled}
+            <input type="checkbox" aria-label={`选择映射：${row.alias}`} checked={selected.has(row.alias)} disabled={busy}
               onChange={() => toggleSelected(row.alias)} />
             <strong>{row.category}</strong>
             <PrivacyAlias alias={row.alias} showPair />
           </div>
           <div className="ent-privacy-mapping-actions">
             <button type="button" className="ent-btn sm danger" aria-label={`删除映射：${row.alias}`}
-              aria-expanded={pendingDelete === row.alias} disabled={busy || (pendingDelete !== undefined && pendingDelete !== row.alias)}
-              onClick={e => { deleteTrigger.current = e.currentTarget; setError(''); setPendingDelete(row.alias); window.dispatchEvent(new Event(hidePrivacyAliases)) }}>
+              aria-haspopup="dialog" disabled={busy} onClick={event => void confirmRemoval([row.alias], false, event.currentTarget)}>
               <Trash2 size={15} aria-hidden /> 删除
             </button>
           </div>
-          {pendingDelete === row.alias && <div className="ent-privacy-delete-confirm" role="group" aria-label="确认删除敏感映射">
-            <p>删除后，这条映射及其历史替代值均无法查看原值。聊天记录和出站脱敏不受影响。此操作无法撤销。</p>
-            <button ref={cancelDelete} type="button" className="ent-btn sm" disabled={saving} onClick={cancelRemoval}>取消</button>
-            <button type="button" className="ent-btn sm danger" disabled={saving} onClick={() => void remove(row.alias)}>{saving ? '正在删除…' : '确认删除'}</button>
-          </div>}
         </li>)}</ul></>}
     </div>
-    {pendingBulkDelete && <div className="ent-privacy-delete-confirm" role="group" aria-label="确认批量删除敏感映射">
-      <p>确定删除选中的 {selected.size} 条敏感映射及其历史替代值吗？删除后无法查看原值，此操作无法撤销。</p>
-      <button type="button" className="ent-btn sm" disabled={saving} onClick={() => setPendingBulkDelete(false)}>取消</button>
-      <button type="button" className="ent-btn sm danger" disabled={saving} onClick={() => void bulkRemove()}>{saving ? '正在删除…' : `确认删除 ${selected.size} 条`}</button>
-    </div>}
     {available && <footer className="ent-privacy-manager-footer">
       <span role="status">共 {filtered.total} 条</span>
-      <label>每页 <select value={pageSize} disabled={changingListDisabled} onChange={e => { setPageSize(Number(e.target.value)); setPage(1) }}>
+      <label>每页 <select value={pageSize} disabled={busy} onChange={e => { setPageSize(Number(e.target.value)); setPage(1) }}>
         {pageSizes.map(size => <option key={size}>{size}</option>)}
       </select> 条</label>
       <nav aria-label="敏感数据分页">
-        <button type="button" className="ent-btn sm" aria-label="上一页" disabled={changingListDisabled || filtered.current <= 1} onClick={() => setPage(filtered.current - 1)}><ChevronLeft size={16} aria-hidden /></button>
+        <button type="button" className="ent-btn sm" aria-label="上一页" disabled={busy || filtered.current <= 1} onClick={() => setPage(filtered.current - 1)}><ChevronLeft size={16} aria-hidden /></button>
         <span>第 {filtered.current} / {filtered.pages} 页</span>
-        <button type="button" className="ent-btn sm" aria-label="下一页" disabled={changingListDisabled || filtered.current >= filtered.pages} onClick={() => setPage(filtered.current + 1)}><ChevronRight size={16} aria-hidden /></button>
+        <button type="button" className="ent-btn sm" aria-label="下一页" disabled={busy || filtered.current >= filtered.pages} onClick={() => setPage(filtered.current + 1)}><ChevronRight size={16} aria-hidden /></button>
       </nav>
     </footer>}
   </Dialog.Content>

@@ -59,7 +59,7 @@ function harness(result = { canceled: false, filePaths: [join(process.cwd(), 'se
     },
   }
   Object.assign(imports, overrides)
-  runInNewContext(compiled, { exports, process: { platform }, setTimeout, clearTimeout, require: (name: string) => {
+  runInNewContext(compiled, { exports, process: { platform }, AbortController, setTimeout, clearTimeout, require: (name: string) => {
     assert.ok(name in imports, 'unexpected route dependency: ' + name)
     return imports[name]
   } })
@@ -160,56 +160,40 @@ describe('native window theme IPC', () => {
 })
 
 for (const scenario of [
-  { name: 'parent center and login change', anchor: undefined, x: -560, y: 285 },
-  { name: 'chat center and close button', anchor: { x: 0.65, y: 0.55 }, x: -380, y: 315 },
-  { name: 'edge anchor clamped to the parent and viewer loses focus', anchor: { x: 1, y: 0 }, x: -160, y: 120 },
-]) it(`positions and closes the isolated credential viewer: ${scenario.name}`, async () => {
+  { name: 'login change', x: 0.25, width: 480 },
+  { name: 'inline toggle', x: 0.5, width: 480 },
+  { name: 'window blur and right edge clamp', x: 0.9, width: 120 },
+]) it(`positions and closes the isolated inline credential view: ${scenario.name}`, async () => {
   const fixture = 'synthetic-credential-fixture:' + 'x'.repeat(4096 - 'synthetic-credential-fixture:'.length)
   const scripts: string[] = []
   let active = true
   let loginChanged = () => {}
   let unsubscribed = false
-  let clickClose!: () => void
   const valueNode = { textContent: '' }
-  const statusNode = { textContent: '', style: { display: '' } }
-  const panel = { style: { visibility: '' } }
-  const closingSteps: string[] = []
   let viewer!: Viewer
   let shown!: () => void
   const ready = new Promise<void>(resolve => { shown = resolve })
-  class Viewer extends EventEmitter {
+  class Viewer {
     url = ''
     destroyed = false
+    attached = false
     bounds?: Electron.Rectangle
     webContents = Object.assign(new EventEmitter(), {
       setWindowOpenHandler(handler: () => unknown) { assert.equal((handler() as { action: string }).action, 'deny') },
-      executeJavaScript(source: string): Promise<void> {
+      async loadURL(url: string) { viewer.url = url },
+      isDestroyed: () => viewer.destroyed,
+      close: () => { viewer.destroyed = true; viewer.webContents.emit('destroyed') },
+      async executeJavaScript(source: string) {
         scripts.push(source)
-        const closeButton = { addEventListener(_type: string, click: () => void) { clickClose = click }, focus() {} }
-        runInNewContext(source, { document: {
-          getElementById: (id: string) => id === 'close' ? closeButton : id === 'value-status' ? statusNode : valueNode,
-          querySelector: () => panel,
-          set title(title: string) {
-            assert.equal(valueNode.textContent, '')
-            assert.equal(panel.style.visibility, 'hidden')
-            viewer.webContents.emit('page-title-updated', { preventDefault() { closingSteps.push('prevent-title') } }, title)
-          },
-        } })
-        return Promise.resolve()
+        runInNewContext(source, { document: { getElementById: () => valueNode } })
       },
     })
-    constructor(readonly options: Electron.BrowserWindowConstructorOptions) { super(); viewer = this }
-    async loadURL(url: string) { this.url = url }
-    isDestroyed() { return this.destroyed }
+    constructor(readonly options: Electron.WebContentsViewConstructorOptions) { viewer = this }
     setBounds(bounds: Electron.Rectangle) { this.bounds = bounds }
-    visible = false
-    isVisible() { return this.visible }
-    show() { this.visible = true; shown() }
-    hide() { this.visible = false; closingSteps.push('hide'); this.emit('blur') }
-    destroy() { closingSteps.push('destroy'); this.destroyed = true; this.emit('closed') }
+    setBorderRadius(radius: number) { assert.equal(radius, 6) }
   }
   const { routes } = harness(undefined, 'linux', undefined, {
-    electron: { BrowserWindow: Viewer, nativeTheme: { shouldUseDarkColors: false } },
+    electron: { WebContentsView: Viewer, nativeTheme: { shouldUseDarkColors: false } },
     '../../pi/sdk/client-privacy': {
       async revealClientPrivacyMapping(_alias: string, show: (value: string, current: () => boolean) => Promise<void>) {
         await show(fixture, () => active)
@@ -218,7 +202,11 @@ for (const scenario of [
     },
   })
   const parent = Object.assign(new EventEmitter(), { isDestroyed: () => false, isFocused: () => true,
-    getContentBounds: () => ({ x: -960, y: 120, width: 1200, height: 600 }), setBackgroundColor() {} })
+    getContentBounds: () => ({ x: -960, y: 120, width: 1200, height: 600 }), setBackgroundColor() {},
+    contentView: {
+      addChildView(view: Viewer) { view.attached = true; shown() },
+      removeChildView(view: Viewer) { view.attached = false },
+    } })
   const ctx = { window: () => parent, backend: { currentScope: () => ({}), authSession: {
     subscribeAccessToken(callback: () => void) { loginChanged = callback; return () => { unsubscribed = true } },
   } } }
@@ -226,17 +214,13 @@ for (const scenario of [
   await theme.handle(ctx, theme.schema.parse('dark'))
   const route = routes.find(entry => entry.channel === INVOKE_CHANNELS.CLIENT_PRIVACY)!
   const alias = '[[SEP_CREDENTIAL_0123456789abcdef_0123456789ab]]'
-  assert.equal(route.schema.safeParse({ type: 'reveal', alias, anchor: { x: 2, y: 0 } }).success, false)
-  const input = route.schema.parse({ type: 'reveal', alias, anchor: scenario.anchor })
+  const id = '31724b73-9482-4404-801d-afe73d91ed53'
+  const inline = { id, x: scenario.x, y: 0.5, width: 0.5, height: 0.2 }
+  assert.equal(route.schema.safeParse({ type: 'reveal', alias, inline: { ...inline, x: 2 } }).success, false)
+  const input = route.schema.parse({ type: 'reveal', alias, inline })
   const result = route.handle(ctx, input)
-  await Promise.race([ready, result.then(() => assert.fail('viewer did not open'))])
-  assert.equal(viewer.options.width, 400)
-  assert.equal(viewer.options.x, scenario.x)
-  assert.equal(viewer.options.y, scenario.y)
-  assert.equal(viewer.options.center, undefined)
-  assert.deepEqual({ ...viewer.bounds }, { x: scenario.x, y: scenario.y, width: 400, height: 270 })
-  assert.equal(viewer.options.frame, false)
-  assert.equal(viewer.options.modal, false)
+  await Promise.race([ready, result.then(() => assert.fail('inline value did not open'))])
+  assert.deepEqual({ ...viewer.bounds }, { x: scenario.x * 1200, y: 300, width: scenario.width, height: 84 })
   assert.equal(viewer.options.webPreferences?.sandbox, true)
   assert.equal(viewer.options.webPreferences?.nodeIntegration, false)
   assert.equal(viewer.options.webPreferences?.preload, undefined)
@@ -247,21 +231,13 @@ for (const scenario of [
   assert.ok(!document.includes(fixture))
   assert.equal(scripts.length, 1)
   assert.equal(valueNode.textContent, fixture)
-  assert.equal(statusNode.textContent, '')
-  assert.equal(statusNode.style.display, 'none')
-  viewer.webContents.emit('page-title-updated', { preventDefault() { assert.fail('ordinary title was intercepted') } }, '查看凭证原值')
-  assert.equal(viewer.visible, true)
-  await assert.rejects(() => route.handle(ctx, input), { code: 'INVALID_STATE' })
-  if (scenario.anchor?.x === 0.65) {
-    clickClose()
-    assert.equal(valueNode.textContent, '')
-    assert.equal(panel.style.visibility, 'hidden')
-    assert.deepEqual(closingSteps, ['prevent-title', 'hide', 'destroy'])
-    assert.equal(viewer.destroyed, true)
-  } else if (scenario.anchor) {
-    viewer.emit('blur')
-    assert.deepEqual(closingSteps, ['hide', 'destroy'])
-    assert.equal(viewer.destroyed, true)
+  assert.equal(viewer.attached, true)
+  if (scenario.x === 0.5) {
+    await route.handle(ctx, route.schema.parse({ type: 'hide-credential', id: '6807bf6e-139a-4dbe-932d-72bb8ee5f00f' }))
+    assert.equal(viewer.attached, true)
+    await route.handle(ctx, route.schema.parse({ type: 'hide-credential', id }))
+  } else if (scenario.x === 0.9) {
+    parent.emit('blur')
   } else {
     active = false
     loginChanged()
