@@ -244,6 +244,29 @@ test('Linux and non-x64 Windows targets are no-ops', async () => {
   assert.equal(await verifyVirtualDesktopPack(winArm), null)
 })
 
+test('macOS helper shutdown avoids confirmation dialogs and keeps isolated cleanup silent', async () => {
+  const swift = await readFile(resolve(root, 'native/macos-virtual-desktop/VirtualDesktopHelper.swift'), 'utf8')
+  const cleanupStart = swift.indexOf('private func cleanupVirtualDisplayApps')
+  const cleanupEnd = swift.indexOf('private func performAction', cleanupStart)
+  assert.ok(cleanupStart > 0 && cleanupEnd > cleanupStart)
+  const cleanupBody = swift.slice(cleanupStart, cleanupEnd)
+  const cleanupCode = cleanupBody.replace(/\/\/.*$/gm, '')
+  const swiftCode = swift.replace(/\/\/.*$/gm, '')
+
+  // Must not trigger AppleEvent quit or AX close-button clicks that open save/beforeunload dialogs.
+  assert.doesNotMatch(cleanupCode, /\.terminate\(\)/)
+  assert.doesNotMatch(swiftCode, /kAXCloseButtonAttribute/)
+  assert.doesNotMatch(swiftCode, /kAXPressAction/)
+  // Must force-terminate session-spawned instances and minimize shared app windows on the virtual display.
+  assert.match(cleanupCode, /\.forceTerminate\(\)/)
+  assert.match(cleanupCode, /minimizeAppWindowsOnDisplay/)
+  assert.match(swiftCode, /kAXMinimizedAttribute/)
+  assert.match(swiftCode, /clearChromiumCrashFlag/)
+  // Ensure top-level helper declarations remain private/macOS 11+ compatible.
+  assert.doesNotMatch(swiftCode, /\bawait\b/)
+  assert.doesNotMatch(swiftCode, /\bTask\s*\{/)
+})
+
 test('Windows live compilation builds and verifies real host and worker PE64 executables', { skip: process.platform !== 'win32' }, async t => {
   const appOutDir = await mkdtemp(join(tmpdir(), 'csep-vd-win-live-'))
   t.after(() => rm(appOutDir, { recursive: true, force: true }))

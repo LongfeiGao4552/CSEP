@@ -437,13 +437,14 @@ private func modifierFlagFor(_ raw: String) -> CGEventFlags? {
     }
 }
 
-private func moveAppWindowsToDisplay(pid: pid_t, bounds: CGRect) {
+@discardableResult
+private func moveAppWindowsToDisplay(pid: pid_t, bounds: CGRect) -> Bool {
     let appElement = AXUIElementCreateApplication(pid)
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value) == .success,
           let windows = value as? [AXUIElement],
           let first = windows.first
-    else { return }
+    else { return false }
     var pos = CGPoint(x: bounds.origin.x + 20, y: bounds.origin.y + 20)
     var size = CGSize(width: max(600, bounds.width - 40), height: max(400, bounds.height - 40))
     if let axPos = AXValueCreate(.cgPoint, &pos) {
@@ -452,13 +453,54 @@ private func moveAppWindowsToDisplay(pid: pid_t, bounds: CGRect) {
     if let axSize = AXValueCreate(.cgSize, &size) {
         AXUIElementSetAttributeValue(first, kAXSizeAttribute as CFString, axSize)
     }
+    return true
 }
 
 private var heldMouseButton: String? = nil
 private var launchedInstancePids: Set<pid_t> = []
+private var launchedProfileDirs: Set<URL> = []
+private var touchedSharedAppPids: Set<pid_t> = []
 private var cleanedUpVirtualDisplayApps = false
 
-private func closeAppWindowsOnDisplay(pid: pid_t, bounds: CGRect) {
+private func clearChromiumCrashFlag(profileDir: URL) {
+    let prefsUrl = profileDir.appendingPathComponent("Default/Preferences")
+    guard var text = try? String(contentsOf: prefsUrl, encoding: .utf8) else { return }
+    let original = text
+    text = text.replacingOccurrences(of: "\"exit_type\":\"Crashed\"", with: "\"exit_type\":\"Normal\"")
+    text = text.replacingOccurrences(of: "\"exit_type\": \"Crashed\"", with: "\"exit_type\": \"Normal\"")
+    text = text.replacingOccurrences(of: "\"exited_cleanly\":false", with: "\"exited_cleanly\":true")
+    text = text.replacingOccurrences(of: "\"exited_cleanly\": false", with: "\"exited_cleanly\": true")
+    if text != original {
+        try? text.write(to: prefsUrl, atomically: true, encoding: .utf8)
+    }
+}
+
+private func windowOwnerPidsOnDisplay(bounds: CGRect, excluding excludedPids: Set<pid_t>) -> Set<pid_t> {
+    var pids: Set<pid_t> = []
+    guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return pids
+    }
+    for info in rawList {
+        let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        if layer != 0 { continue }
+        guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber,
+              let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+              let bx = (boundsDict["X"] as? NSNumber)?.doubleValue,
+              let by = (boundsDict["Y"] as? NSNumber)?.doubleValue,
+              let bw = (boundsDict["Width"] as? NSNumber)?.doubleValue,
+              let bh = (boundsDict["Height"] as? NSNumber)?.doubleValue
+        else { continue }
+        let pid = pid_t(pidNum.int32Value)
+        if pid <= 0 || excludedPids.contains(pid) { continue }
+        let center = CGPoint(x: bx + bw / 2.0, y: by + bh / 2.0)
+        if bounds.contains(center) {
+            pids.insert(pid)
+        }
+    }
+    return pids
+}
+
+private func minimizeAppWindowsOnDisplay(pid: pid_t, bounds: CGRect) {
     let appElement = AXUIElementCreateApplication(pid)
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value) == .success,
@@ -481,13 +523,7 @@ private func closeAppWindowsOnDisplay(pid: pid_t, bounds: CGRect) {
         else { continue }
         let center = CGPoint(x: pos.x + size.width / 2.0, y: pos.y + size.height / 2.0)
         if bounds.contains(center) {
-            var closeVal: CFTypeRef?
-            if AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute as CFString, &closeVal) == .success,
-               let closeRef = closeVal,
-               CFGetTypeID(closeRef) == AXUIElementGetTypeID() {
-                let closeBtn = closeRef as! AXUIElement
-                _ = AXUIElementPerformAction(closeBtn, kAXPressAction as CFString)
-            }
+            _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, NSNumber(value: true))
         }
     }
 }
@@ -499,38 +535,61 @@ private func cleanupVirtualDisplayApps(bounds: CGRect) {
     let selfPid = getpid()
     let ownedPids = launchedInstancePids
     launchedInstancePids.removeAll()
+    let profileDirs = launchedProfileDirs
+    launchedProfileDirs.removeAll()
+    let touchedPids = touchedSharedAppPids
+    touchedSharedAppPids.removeAll()
 
-    // 1. Gracefully terminate apps spawned specifically for this virtual desktop session,
-    // and close only windows positioned on the virtual display for pre-existing user apps.
-    for app in NSWorkspace.shared.runningApplications {
-        let pid = app.processIdentifier
-        if pid == selfPid || pid <= 0 { continue }
-        if ownedPids.contains(pid) {
-            _ = app.terminate()
-        } else if app.activationPolicy == .regular {
-            closeAppWindowsOnDisplay(pid: pid, bounds: bounds)
-        }
-    }
-
-    guard !ownedPids.isEmpty else { return }
-
-    // 2. Wait briefly for graceful quit so isolated browsers flush cookies cleanly.
-    let deadline = Date().addingTimeInterval(0.9)
-    while Date() < deadline {
-        let stillAlive = ownedPids.contains { pid in
-            if let app = NSRunningApplication(processIdentifier: pid) {
-                return !app.isTerminated
-            }
-            return false
-        }
-        if !stillAlive { return }
-        usleep(75_000)
-    }
-
-    // 3. Force-terminate any session-spawned instances that ignored graceful quit.
+    // 1. Force-terminate apps spawned specifically for this virtual desktop session directly
+    // (skipping NSRunningApplication.terminate()) so browsers/editors never pop up blocking
+    // quit, save, or beforeunload confirmation dialogs that would spill onto the main screen.
+    var activeOwnedPids: Set<pid_t> = []
     for pid in ownedPids {
+        if pid == selfPid || pid <= 0 { continue }
         if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
             _ = app.forceTerminate()
+            activeOwnedPids.insert(pid)
+        }
+    }
+
+    // 2. Wait briefly for terminated instances to vanish before destroying the virtual display.
+    if !activeOwnedPids.isEmpty {
+        let deadline = Date().addingTimeInterval(0.6)
+        while Date() < deadline {
+            let stillAlive = activeOwnedPids.contains { pid in
+                if let app = NSRunningApplication(processIdentifier: pid) {
+                    return !app.isTerminated
+                }
+                return false
+            }
+            if !stillAlive { break }
+            usleep(25_000)
+        }
+        for pid in activeOwnedPids {
+            if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+                _ = kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    // 3. Reset Chromium abnormal-exit markers in isolated profiles so the next session
+    // starts cleanly without a "Restore pages?" bubble while keeping cookies and logins.
+    for dir in profileDirs {
+        clearChromiumCrashFlag(profileDir: dir)
+    }
+
+    // 4. For pre-existing shared user apps with windows on the virtual display, minimize
+    // those windows instead of pressing their close button so no confirmation dialogs pop up
+    // and no stray windows spill onto the user's primary display when the virtual display ends.
+    var excludedPids = ownedPids
+    excludedPids.insert(selfPid)
+    let sharedPidsOnDisplay = windowOwnerPidsOnDisplay(bounds: bounds, excluding: excludedPids)
+    let candidateSharedPids = touchedPids.union(sharedPidsOnDisplay).subtracting(excludedPids)
+    for pid in candidateSharedPids {
+        if let app = NSRunningApplication(processIdentifier: pid),
+           !app.isTerminated,
+           app.activationPolicy == .regular {
+            minimizeAppWindowsOnDisplay(pid: pid, bounds: bounds)
         }
     }
 }
@@ -688,6 +747,10 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
                     let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
                         .appendingPathComponent("CSEP-VirtualDesktop/profiles/\(prof)", isDirectory: true)
                     try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+                    if prof == "chrome" || prof == "edge" {
+                        clearChromiumCrashFlag(profileDir: base)
+                        launchedProfileDirs.insert(base)
+                    }
                     launchArgs.insert("--user-data-dir=\(base.path)", at: 0)
                 }
                 if !launchArgs.contains("--new-window") { launchArgs.append("--new-window") }
@@ -708,8 +771,8 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
             task.arguments = openArgs
             try? task.run()
             task.waitUntilExit()
-            for attempt in 0..<3 {
-                usleep(attempt == 0 ? 550_000 : 450_000)
+            for attempt in 0..<5 {
+                usleep(attempt == 0 ? 450_000 : 350_000)
                 let targetLower = appName.lowercased()
                 let spawnedRegularApps = NSWorkspace.shared.runningApplications.filter {
                     !beforePids.contains($0.processIdentifier) && $0.activationPolicy == .regular
@@ -721,12 +784,27 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
                     ($0.localizedName ?? "").lowercased().contains(targetLower) ||
                     ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false)
                 } ?? spawnedRegularApps.first
-                let running = newlySpawned ?? NSWorkspace.shared.runningApplications.first {
-                    ($0.localizedName ?? "").lowercased().contains(targetLower)
+                let existingOwned = NSWorkspace.shared.runningApplications.first {
+                    launchedInstancePids.contains($0.processIdentifier) &&
+                    (($0.localizedName ?? "").lowercased().contains(targetLower) ||
+                     ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false))
+                }
+                let running: NSRunningApplication?
+                if useNewInstance {
+                    running = newlySpawned ?? existingOwned
+                } else {
+                    running = newlySpawned ?? existingOwned ?? NSWorkspace.shared.runningApplications.first {
+                        ($0.localizedName ?? "").lowercased().contains(targetLower)
+                    }
                 }
                 if let app = running {
-                    moveAppWindowsToDisplay(pid: app.processIdentifier, bounds: bounds)
-                    if attempt >= 1 { break }
+                    if !launchedInstancePids.contains(app.processIdentifier) {
+                        touchedSharedAppPids.insert(app.processIdentifier)
+                    }
+                    let moved = moveAppWindowsToDisplay(pid: app.processIdentifier, bounds: bounds)
+                    if moved && (newlySpawned != nil || !useNewInstance || attempt >= 1) {
+                        break
+                    }
                 }
             }
         }
