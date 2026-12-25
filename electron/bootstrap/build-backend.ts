@@ -688,6 +688,7 @@ class BackendRuntime {
       () => this.taskManager.getDefaultWorkspaceDirectory(), () => this.taskManager.getAllTasks(), userDataDir)
     this.resultFiles = new ResultFileService({
       scope: this,
+      wechatMedia: input => this.attachments.resolveWechatMediaPreview(input),
       attachmentPath: async (scope, file) => {
         const task = await this.tasks.get(file.taskId)
         if (task.ownerId !== scope.memberId || task.ownerEnterpriseId !== scope.enterpriseId) throw new AppError('AUTH_REQUIRED')
@@ -721,6 +722,7 @@ class BackendRuntime {
         if ('taskId' in input) await this.tasks.get(input.taskId)
         return this.attachments.readDocumentPreview(input)
       },
+      readWechatDocument: input => this.attachments.readWechatDocumentPreview(input),
       writeCopy: writeWordCopy,
       render: (format, bytes, validate) => this.documentPreviewRuntime.get().then(runtime => { validate(); return runtime.render(format, bytes) }),
       stop: () => this.documentPreviewRuntime.peek()?.stop(),

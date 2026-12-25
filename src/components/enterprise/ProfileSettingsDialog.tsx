@@ -12,6 +12,7 @@ import { DefaultConversationPermissionSettings } from './DefaultConversationPerm
 import { WindowCloseSettings } from './WindowCloseSettings'
 import { FileStorageSettings } from './FileStorageSettings'
 import { MultimediaSettings } from './MultimediaSettings'
+import { MacWechatShareSettings } from './MacWechatShareSettings'
 import { WindowsWechatShareSettings } from './WindowsWechatShareSettings'
 import { VirtualDesktopSettings } from './VirtualDesktopSettings'
 import { getSettingsPages, type SettingsPageId, type SettingsSectionId } from '../../features/enterprise/settings-catalog'
@@ -57,6 +58,7 @@ export function ProfileSettingsDialog({
   const returnFocus = useRef(typeof document === 'undefined' ? null : document.activeElement)
   const displayName = profile?.user.name || userName
   const speechSupported = typeof window !== 'undefined' && typeof window.electronAPI?.getSpeechPermission === 'function'
+  const isMac = typeof window !== 'undefined' && window.electronAPI?.platform === 'darwin'
   const virtualDesktopSupported = typeof window !== 'undefined' && typeof window.electronAPI?.virtualDesktopCommand === 'function'
   const pages = getSettingsPages(canManage, speechSupported, '', virtualDesktopSupported)
   const searching = query.trim().length > 0
@@ -122,7 +124,7 @@ export function ProfileSettingsDialog({
       <input ref={logoInput} hidden type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { void choose('logo', event.target.files?.[0]); event.target.value = '' }} />
     </div>,
     speech: <SpeechSettings />,
-    'wechat-share': <WindowsWechatShareSettings />,
+    'wechat-share': isMac ? <MacWechatShareSettings /> : <WindowsWechatShareSettings />,
     'virtual-desktop': <VirtualDesktopSettings />,
   }
 
