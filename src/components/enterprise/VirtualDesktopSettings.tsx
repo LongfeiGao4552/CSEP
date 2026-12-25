@@ -79,7 +79,7 @@ export function VirtualDesktopSettings() {
   useEffect(() => {
     if (!api?.virtualDesktopCommand) return
     void runCommand({ action: 'state' }).then(loaded => {
-      if (loaded && loaded.supported && !loaded.diagnostics) {
+      if (loaded && loaded.supported && loaded.enabled && !loaded.diagnostics) {
         void runCommand({ action: 'probe' }, true)
       }
     })
@@ -193,7 +193,11 @@ export function VirtualDesktopSettings() {
               开启后，元机AI 可在本机隔离虚拟桌面中使用电脑操控能力，你可以随时接管或停止。使用过程中可能会截屏或读取窗口内容，相关权限可在系统设置中随时收回。
             </p>
             <div className="ent-vd-wb-meta">
-              {!state?.diagnostics ? (
+              {!state ? (
+                <span>正在读取状态…</span>
+              ) : !state.enabled ? (
+                <span>未开启</span>
+              ) : !state.diagnostics ? (
                 <span>正在检测本机运行环境…</span>
               ) : envReady ? (
                 <span className="ok">
@@ -204,7 +208,7 @@ export function VirtualDesktopSettings() {
                 <span className="warn">{state.diagnostics.summary}</span>
               )}
 
-              {isWin && state?.diagnostics?.childSessionsEnabled === false && (
+              {state?.enabled && isWin && state.diagnostics?.childSessionsEnabled === false && (
                 <button
                   type="button"
                   className="ent-vd-inline-action"
@@ -216,7 +220,7 @@ export function VirtualDesktopSettings() {
                 </button>
               )}
 
-              {isMac && macMode === 'macos-virtual-display' && state?.diagnostics && !envReady && (
+              {state?.enabled && isMac && macMode === 'macos-virtual-display' && state.diagnostics && !envReady && (
                 <>
                   {!state.diagnostics.screenRecordingGranted && (
                     <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacSettings('screen-recording')}>
@@ -234,7 +238,7 @@ export function VirtualDesktopSettings() {
                 </>
               )}
 
-              {isMac && macMode === 'macos-vnc' && state?.diagnostics && !envReady && (
+              {state?.enabled && isMac && macMode === 'macos-vnc' && state.diagnostics && !envReady && (
                 <button type="button" className="ent-vd-inline-action" disabled={busy} onClick={() => openMacSettings('screen-sharing')}>
                   打开屏幕共享设置
                 </button>
