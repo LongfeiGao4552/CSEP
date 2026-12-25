@@ -12,9 +12,9 @@ const textField = (o: Obj | undefined, k: string, fn: (text: string) => string) 
   if (o && typeof o[k] === 'string') o[k] = fn(o[k] as string);
 };
 
-// Process only actual JSON string values of matching keys, never keys, tool names, IDs or opaque argument strings.
+// Process only actual JSON string values, never keys, tool names, IDs or opaque argument strings.
 // JSON lexical scanning also avoids reserializing unrelated integer identifiers.
-function argumentDecoder(scope: PrivacyRestore, allowCredentials = false) {
+function argumentDecoder(scope: PrivacyRestore) {
   let inside = false,
     escaped = false,
     buffer = '',
@@ -74,8 +74,7 @@ function argumentDecoder(scope: PrivacyRestore, allowCredentials = false) {
           try {
             const s: string = JSON.parse(buffer);
             if (value) {
-              const sensitiveField = /^(?:password|passcode|apiKey|accessToken|refreshToken|token|secret|privateKey|credential)$/iu.test(key);
-              const raw = !allowCredentials && sensitiveField ? s : scope.restoreField(key, s);
+              const raw = scope.restoreField(key, s);
               out += raw === s ? buffer : JSON.stringify(raw);
             } else if (s.length <= 96) candidate = s;
           } catch {
@@ -93,60 +92,25 @@ function argumentDecoder(scope: PrivacyRestore, allowCredentials = false) {
     },
   };
 }
-// Only the exact read-only contact lookup accepts a phone in a positional CLI argument.
-// Do not extend this to SQL, arbitrary command strings, message sending or filesystem paths.
-function restoreLookup(scope: PrivacyRestore, value: unknown) {
-  const data = obj(value),
-    a = data?.args;
-  if (
-    !data ||
-    Object.keys(data).length !== 1 ||
-    !Array.isArray(a) ||
-    a.length !== 5 ||
-    a[0] !== 'contact' ||
-    a[1] !== 'user' ||
-    a[2] !== 'search-mobile' ||
-    a[3] !== '--mobile' ||
-    typeof a[4] !== 'string'
-  )
-    return false;
-  const raw = scope.restoreField('mobile', a[4]);
-  if (String(raw) === a[4]) return false;
-  a[4] = String(raw);
-  return true;
-}
-function restoreLookupJson(scope: PrivacyRestore, text: string) {
-  if (
-    text.length > 2048 ||
-    !/^\s*\{\s*"args"\s*:\s*\[[^{}]*\]\s*\}\s*$/.test(text) ||
-    (text.match(/:/g) ?? []).length !== 1
-  )
-    return text;
-  try {
-    const parsed = JSON.parse(text);
-    if (restoreLookup(scope, parsed)) return JSON.stringify(parsed);
-  } catch {
-    /* incomplete JSON is never executed here */
-  }
-  return text;
-}
-function argumentsText(scope: PrivacyRestore, raw: string, name?: unknown) {
+function argumentsText(scope: PrivacyRestore, raw: string) {
   if (!/[\[［\\]/.test(raw)) return raw;
-  if (name === 'dingtalk_execute') return restoreLookupJson(scope, raw);
   const decoder = argumentDecoder(scope);
   return decoder.read(raw) + decoder.tail();
 }
-function restoreInput(scope: PrivacyRestore, value: unknown, depth = 0): void {
+function restoreInput(scope: PrivacyRestore, value: unknown, depth = 0, key = ''): void {
   if (depth > 48) return;
   if (Array.isArray(value)) {
-    for (const entry of value) restoreInput(scope, entry, depth + 1);
+    for (const [index, entry] of value.entries()) {
+      if (typeof entry === 'string') value[index] = scope.restoreField(key, entry);
+      else restoreInput(scope, entry, depth + 1, key);
+    }
     return;
   }
   const data = obj(value);
   if (!data) return;
   for (const [k, v] of Object.entries(data)) {
     if (typeof v === 'string') data[k] = scope.restoreField(k, v);
-    else restoreInput(scope, v, depth + 1);
+    else restoreInput(scope, v, depth + 1, k);
   }
 }
 function restorePart(scope: PrivacyRestore, part: unknown, keepPrivacyAliases: boolean) {
@@ -154,10 +118,9 @@ function restorePart(scope: PrivacyRestore, part: unknown, keepPrivacyAliases: b
   if (!p) return;
   if (!keepPrivacyAliases && (p.type === 'text' || p.type === 'output_text')) textField(p, 'text', scope.restoreText);
   if (p.type === 'tool_use') {
-    if (p.name === 'dingtalk_execute') restoreLookup(scope, p.input);
-    else restoreInput(scope, p.input);
+    restoreInput(scope, p.input);
   }
-  if (p.type === 'function_call') textField(p, 'arguments', (s) => argumentsText(scope, s, p.name));
+  if (p.type === 'function_call') textField(p, 'arguments', (s) => argumentsText(scope, s));
   if (p.type === 'message' && p.role === 'assistant')
     for (const child of list(p.content)) restorePart(scope, child, keepPrivacyAliases);
 }
@@ -172,9 +135,9 @@ export function restoreGatewayCompletion(scope: PrivacyRestore | undefined, valu
     for (const part of list(msg.content)) restorePart(scope, part, keepPrivacyAliases);
     for (const call of list(msg.tool_calls)) {
       const fn = obj(obj(call)?.function);
-      textField(fn, 'arguments', (s) => argumentsText(scope, s, fn?.name));
+      textField(fn, 'arguments', (s) => argumentsText(scope, s));
     }
-    textField(obj(msg.function_call), 'arguments', (s) => argumentsText(scope, s, obj(msg.function_call)?.name));
+    textField(obj(msg.function_call), 'arguments', (s) => argumentsText(scope, s));
   }
   for (const part of list(body.output)) restorePart(scope, part, keepPrivacyAliases);
   if (body.role === 'assistant') for (const part of list(body.content)) restorePart(scope, part, keepPrivacyAliases);
@@ -186,56 +149,9 @@ export function restoreGatewayCompletion(scope: PrivacyRestore | undefined, valu
 export function createPrivacyFrameRestorer(scope: PrivacyRestore, keepPrivacyAliases = false) {
   type Lane = { tail: string; json?: ReturnType<typeof argumentDecoder>; emit: (s: string) => Obj; event: string };
   const lanes = new Map<string, Lane>();
-  const lookupName = 'dingtalk_execute';
-  const names = new Map<string, string>();
-  function remember(id: string, name: unknown, fragment = false) {
-    if (typeof name !== 'string' || !name || (names.size >= 256 && !names.has(id))) return;
-    const prev = names.get(id);
-    const combined = fragment && prev && name !== prev ? prev + name : name;
-    names.set(id, lookupName.startsWith(combined) && (fragment || !prev || prev === name) ? combined : '!');
-  }
-  // Only buffer this short positional lookup. All other tools retain incremental decoding.
-  function lookupDecoder(id: string) {
-    let buffer = '',
-      complete = false;
-    return {
-      read(fragment: string) {
-        if (complete) return fragment;
-        buffer += fragment;
-        if (buffer.length > 2048 || names.get(id) !== lookupName) {
-          scope.restoration.limited++;
-          complete = true;
-          const text = buffer;
-          buffer = '';
-          return text;
-        }
-        // For other subcommands, stop buffering as soon as the prefix is inconsistent.
-        if (
-          buffer.length > 48 &&
-          /^\s*\{\s*"args"\s*:\s*\[\s*"[^"\\]*"/.test(buffer) &&
-          !/^\s*\{\s*"args"\s*:\s*\[\s*"contact"/.test(buffer)
-        ) {
-          complete = true;
-          const text = buffer;
-          buffer = '';
-          return text;
-        }
-        if (!/\}\s*$/.test(buffer)) return '';
-        const out = restoreLookupJson(scope, buffer);
-        complete = true;
-        buffer = '';
-        return out;
-      },
-      tail() {
-        const rest = buffer;
-        buffer = '';
-        return rest;
-      },
-    };
-  }
   const itemSlots = new Map<string, number>(),
     slotItems = new Map<number, string>();
-  // Match the same presentation variants as the strict lookup, including an escaped Markdown underscore.
+  // Match the same presentation variants, including an escaped Markdown underscore.
   function incompleteTail(text: string) {
     const end = text.slice(-96);
     const start = Math.max(
@@ -257,7 +173,6 @@ export function createPrivacyFrameRestorer(scope: PrivacyRestore, keepPrivacyAli
   }
   function drain(match: (id: string) => boolean = () => true) {
     const frames: Buffer[] = [];
-    for (const id of names.keys()) if (match(id)) names.delete(id);
     for (const [id, lane] of lanes) {
       if (!match(id)) continue;
       const tail = lane.json ? lane.json.tail() : lane.tail;
@@ -326,7 +241,7 @@ export function createPrivacyFrameRestorer(scope: PrivacyRestore, keepPrivacyAli
           tail: '',
           emit,
           event,
-          json: tool ? (names.get(id) === lookupName ? lookupDecoder(id) : argumentDecoder(scope)) : undefined,
+          json: tool ? argumentDecoder(scope) : undefined,
         };
         lanes.set(id, lane);
       }
@@ -350,7 +265,6 @@ export function createPrivacyFrameRestorer(scope: PrivacyRestore, keepPrivacyAli
       for (const [j, call] of list(d?.tool_calls).entries()) {
         const part = obj(call);
         const n = Number.isSafeInteger(part?.index) ? part?.index : j;
-        remember(id + `call:${n}`, obj(part?.function)?.name, true);
         delta(
           obj(part?.function),
           'arguments',
@@ -359,7 +273,6 @@ export function createPrivacyFrameRestorer(scope: PrivacyRestore, keepPrivacyAli
           true,
         );
       }
-      remember(id + 'legacy', obj(d?.function_call)?.name, true);
       delta(
         obj(d?.function_call),
         'arguments',
@@ -371,8 +284,6 @@ export function createPrivacyFrameRestorer(scope: PrivacyRestore, keepPrivacyAli
     }
     const index = Number.isSafeInteger(payload.index) ? payload.index : 0;
     if (type === 'content_block_start') {
-      const block = obj(payload.content_block);
-      if (block?.type === 'tool_use') remember(`claude:${index}:json`, block.name);
       restorePart(scope, payload.content_block, keepPrivacyAliases);
     }
     if (type === 'content_block_delta') {
@@ -407,8 +318,6 @@ export function createPrivacyFrameRestorer(scope: PrivacyRestore, keepPrivacyAli
     const slot = output ?? (item ? itemSlots.get(item) : undefined);
     const laneName = slot !== undefined ? `slot:${slot}` : item ? `item:${JSON.stringify(item)}` : 'slot:0';
     const key = `responses:${laneName}:${segment}:`;
-    if (type === 'response.output_item.added' && obj(payload.item)?.type === 'function_call')
-      remember(key + 'json', obj(payload.item)?.name);
     if (type === 'response.output_text.delta' || type === 'response.function_call_arguments.delta') {
       const tool = type === 'response.function_call_arguments.delta';
       delta(
@@ -420,9 +329,8 @@ export function createPrivacyFrameRestorer(scope: PrivacyRestore, keepPrivacyAli
       );
     }
     if (type === 'response.output_text.done' || type === 'response.function_call_arguments.done') {
-      const name = names.get(key + 'json');
       before.push(...drain((k) => k.startsWith(key)));
-      if (type === 'response.function_call_arguments.done') textField(payload, 'arguments', (s) => argumentsText(scope, s, name));
+      if (type === 'response.function_call_arguments.done') textField(payload, 'arguments', (s) => argumentsText(scope, s));
       else if (!keepPrivacyAliases) textField(payload, 'text', scope.restoreText);
     }
     if (type === 'response.output_item.done' || type === 'response.output_item.added')

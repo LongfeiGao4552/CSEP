@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowLeft, ChevronLeft, ChevronRight, Lock, LockOpen, RefreshCw, Search, Trash2, X } from 'lucide-react'
-import { CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias, type ClientPrivacyCommand, type ClientPrivacyMapping, type ClientPrivacyPreferences, type ClientPrivacyType } from '../../shared/ipc'
+import { CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_TYPES, type ClientPrivacyCommand, type ClientPrivacyMapping, type ClientPrivacyPreferences, type ClientPrivacyType } from '../../shared/ipc'
 import { useFeedback } from '../feedback/FeedbackProvider'
 
 const hidePrivacyAliases = 'csep:hide-privacy-aliases'
@@ -11,12 +11,8 @@ export function PrivacyAlias({ alias, showPair = false }: { alias: string; showP
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const generation = useRef(0)
-  const credential = isClientPrivacyCredentialAlias(alias)
-  const [inlineId, setInlineId] = useState<string>()
-  const inlineSlot = useRef<HTMLSpanElement>(null)
-  const inlineRequest = useRef<string>()
   useEffect(() => {
-    const hide = () => { generation.current++; setOriginal(undefined); setInlineId(undefined); setError(''); setBusy(false) }
+    const hide = () => { generation.current++; setOriginal(undefined); setError(''); setBusy(false) }
     window.addEventListener('blur', hide)
     window.addEventListener(hidePrivacyAliases, hide)
     return () => {
@@ -26,60 +22,14 @@ export function PrivacyAlias({ alias, showPair = false }: { alias: string; showP
     }
   }, [])
   useEffect(() => {
-    if (!inlineId || !inlineSlot.current) return
-    const slot = inlineSlot.current
-    // Measure after the expanded row has been laid out. Hide rather than letting a
-    // native surface drift over other controls when the page scrolls or changes.
-    slot.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-    const rect = slot.getBoundingClientRect()
-    const { innerWidth: width, innerHeight: height } = window
-    if (rect.width < 1 || rect.height < 1 || rect.left < 0 || rect.top < 0 || rect.right > width || rect.bottom > height) {
-      setInlineId(undefined)
-      setError('请滚动至此条映射后重试')
-      return
-    }
-    let active = true
-    const hide = () => setInlineId(undefined)
-    const corners = [rect.left + 1, rect.right - 1].flatMap(x => [rect.top + 1, rect.bottom - 1].map(y => [x, y] as const))
-    const isCovered = () => corners.some(([x, y]) => document.elementFromPoint(x, y) !== slot)
-    if (isCovered()) { hide(); setError('请滚动至此条映射后重试'); return }
-    const watch = () => {
-      if (!active) return
-      const next = slot.getBoundingClientRect()
-      if (next.left !== rect.left || next.top !== rect.top || next.width !== rect.width || next.height !== rect.height || isCovered()) hide()
-      else frame = requestAnimationFrame(watch)
-    }
-    let frame = requestAnimationFrame(watch)
-    inlineRequest.current = inlineId
-    void window.electronAPI.clientPrivacy({ type: 'reveal', alias, inline: {
-      id: inlineId, x: rect.left / width, y: rect.top / height, width: rect.width / width, height: rect.height / height,
-    } }).then(result => {
-      if (!active) return
-      inlineRequest.current = undefined
-      hide()
-      if (!result.success || !result.data) setError('暂时无法查看原值，请重试')
-      else if (result.data.revealStatus === 'missing') setError('本机没有这条原值记录（可能未保存、已删除或已不在保留范围内）')
-      else if (result.data.revealStatus === 'storage-unavailable') setError('本机安全存储不可用，无法查看原值')
-    }).catch(() => { if (active) { hide(); setError('暂时无法查看原值，请重试') } })
-    return () => {
-      active = false
-      cancelAnimationFrame(frame)
-      if (inlineRequest.current === inlineId) {
-        inlineRequest.current = undefined
-        void window.electronAPI.clientPrivacy({ type: 'hide-credential', id: inlineId }).catch(() => {})
-      }
-    }
-  }, [alias, inlineId])
-  useEffect(() => {
     if (original === undefined) return
     const timer = window.setTimeout(() => setOriginal(undefined), 30_000)
     return () => window.clearTimeout(timer)
   }, [original])
-  const expanded = original !== undefined || inlineId !== undefined
+  const expanded = original !== undefined
   const toggle = async () => {
     if (busy) return
-    if (expanded) { setOriginal(undefined); setInlineId(undefined); return }
-    if (credential) { setError(''); setInlineId(crypto.randomUUID()); return }
+    if (expanded) { setOriginal(undefined); return }
     const version = ++generation.current
     setBusy(true)
     setError('')
@@ -97,9 +47,8 @@ export function PrivacyAlias({ alias, showPair = false }: { alias: string; showP
   }
   return <span className="ent-privacy-alias"><button type="button" className="ent-btn sm ent-privacy-alias-button"
     aria-expanded={expanded} aria-label={`${expanded ? '隐藏原值' : '查看原值'}：${alias}`} disabled={busy}
-    onClick={() => void toggle()}>{expanded ? <LockOpen size={13} aria-hidden="true" /> : <Lock size={13} aria-hidden="true" />} <code>{showPair ? alias : original ?? alias}</code></button>
+    onClick={() => void toggle()}>{expanded ? <LockOpen size={13} aria-hidden="true" /> : <Lock size={13} aria-hidden="true" />}<code>{showPair ? alias : original ?? alias}</code></button>
     {showPair && original !== undefined && <small>原值：<code>{original}</code></small>}
-    {inlineId && <span className="ent-privacy-inline-original"><small>原值：</small><span ref={inlineSlot} className="ent-privacy-inline-value" /></span>}
     {error && <small role="status">{error}</small>}</span>
 }
 

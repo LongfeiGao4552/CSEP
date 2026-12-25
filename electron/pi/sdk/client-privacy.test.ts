@@ -9,8 +9,9 @@ import { createServer } from 'node:http'
 import { clientPrivacySettings, createClientPrivacySession, deleteClientPrivacyMapping, installClientPrivacy, listClientPrivacyMappings, revealClientPrivacyMapping, setClientPrivacySettings } from './client-privacy'
 import { PiCodingAgentAdapter } from './pi-coding-agent-adapter'
 import { guardGatewayResponse } from './gateway-response'
+import { restoreGatewayCompletion } from './gateway-privacy-restore'
 import { SharedPiSession } from './pi-shared-session'
-import { prepareGatewayPrivacyBody, tokenPattern, visitClientPrivacyText } from './gateway-egress-privacy'
+import { prepareGatewayPrivacyBody, redactKnowledgeText, tokenPattern, visitClientPrivacyText } from './gateway-egress-privacy'
 import { endResponse, writeResponseDelta } from '../../../scripts/responses-test-fixture'
 
 // Explicit scope for tests of selectable categories, independent of application defaults.
@@ -105,7 +106,7 @@ test('reuses dispatched aliases across concurrent conversations and vault reopen
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-test('enrols dispatched credentials for local display without returning them to the renderer or restoring them to tools', async () => {
+test('enrols dispatched credentials for local display without returning them to the renderer and restores them for tool arguments', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'csep-credential-mappings-'))
   const cipher = { available: () => true, encrypt: (value: string) => Buffer.from(value), decrypt: (value: Buffer) => value.toString() }
   const firstOwner = { enterpriseId: 'org', memberId: 'member', revision: 1 }
@@ -203,7 +204,7 @@ test('master switch gates tool and conversation masking on the model-facing copy
       const alias = chat.match(pattern)?.[0]
       assert.ok(alias && !chat.includes(fixturePhone) && !chat.includes(name))
       assert.equal(mixed.restore?.restoreField('phone', alias), fixturePhone)
-      assert.equal(mixed.restore?.restoreField('orderId', alias), alias)
+      assert.equal(mixed.restore?.restoreField('orderId', alias), fixturePhone)
       const tool = JSON.stringify(wire.input.slice(2))
       assert.match(tool, pattern)
       assert.doesNotMatch(tool, new RegExp(`${toolPhone}|${name}`))
@@ -688,7 +689,7 @@ test('only exempts paired data-free receipts and scans new tools, unexpected rec
       assert.ok(person)
       assert.equal(matches.filter(match => match[0] === person).length, 3)
       assert.equal(plan.restore?.restoreField('recipientName', person), name)
-      assert.equal(plan.restore?.restoreField('orderId', person), person)
+      assert.equal(plan.restore?.restoreField('orderId', person), name)
       plan.onDispatch?.()
       assert.deepEqual(await revealClientPrivacyMapping(person), { original: name })
     } finally { plan.restore?.dispose() }
@@ -725,7 +726,7 @@ test('accepts non-address model spans and reuses them across turns', async () =>
     const phoneAlias = getText(0).match(pattern)?.[0]
     assert.ok(phoneAlias && !getText(0).includes(fixturePhone))
     assert.equal(first.restore?.restoreField('phone', phoneAlias), fixturePhone)
-    assert.equal(first.restore?.restoreField('orderId', phoneAlias), phoneAlias)
+    assert.equal(first.restore?.restoreField('orderId', phoneAlias), fixturePhone)
     assert.equal(getText(1), `订单号：${phoneAlias}`)
     assert.equal(getText(2), shipping)
     assert.equal(getText(3), publicSite)
@@ -784,15 +785,107 @@ for (const [kind, label, field, value] of extraFixtures) {
       const alias = aliases[0][0]
       assert.equal(result.restoreText(alias), kind === 'credential' ? alias : value)
       assert.equal(result.restoreField(field, alias), value)
-      assert.equal(result.restoreField('orderId', alias), alias)
+      assert.equal(result.restoreField('orderId', alias), value)
       assert.equal(JSON.parse(JSON.parse(result.body).input[1].output).orderId, 'A-001')
     } finally { result.dispose() }
   })
 }
 
+test('masks cookie and authorization values consistently in chat, tool text, and document previews', () => {
+  const cookie = 'sid=fixture-session; prefs=fixture-settings';
+  const setCookie = 'sid=fixture-response; Path=/; HttpOnly; Secure';
+  const authorization = 'Bearer fixture-auth-token';
+  const secret = 'fixture credential with spaces';
+  const pem = '-----BEGIN PRIVATE KEY-----\nfixture-only-key-data\n-----END PRIVATE KEY-----';
+  const text = `Cookie: ${cookie}\nSet-Cookie: ${setCookie}\nAuthorization: ${authorization}\nclient_secret: "${secret}"\n${pem}\n订单号：ORD-001`;
+  const body = { input: [user(text), { type: 'function_call_output', call_id: 'fixture', output: text }] };
+  const plan = prepareGatewayPrivacyBody(JSON.stringify(body));
+  try {
+    const result = JSON.parse(plan.body).input;
+    const masked = result[0].content[0].text;
+    assert.equal(masked, result[1].output);
+    assert.equal([...masked.matchAll(tokenPattern)].length, 5);
+    assert.equal(plan.masked.credential, 10);
+    assert.match(masked, /订单号：ORD-001/);
+    for (const raw of [cookie, setCookie, authorization, secret, pem]) assert.ok(!plan.body.includes(raw));
+    const alias = masked.match(tokenPattern)![0];
+    assert.equal(plan.auditValue(alias), cookie);
+    assert.equal(plan.restoreText(alias), alias);
+    assert.equal(plan.restoreField('Cookie', alias), cookie);
+    const draft = redactKnowledgeText(text, [], ['credential']);
+    assert.equal(draft.replacements, 5);
+    assert.equal(draft.markdown, masked.replace(tokenPattern, '[凭证已隐藏]'));
+    assert.equal(redactKnowledgeText(text, [], ['phone']).markdown, text);
+  } finally { plan.dispose(); }
+});
+
+test('restores every tool argument field and nested string arrays for local execution', () => {
+  const plan = prepareGatewayPrivacyBody(JSON.stringify({ messages: [{ role: 'user', content: `手机号：${fixturePhone}` }] }))
+  try {
+    const alias = JSON.stringify(JSON.parse(plan.body)).match(pattern)?.[0]
+    assert.ok(alias && plan.auditValue(alias) === fixturePhone)
+    const response = {
+      role: 'assistant',
+      content: [{
+        type: 'tool_use', id: 'call', name: 'fixture',
+        input: {
+          Cookie: alias, Authorization: alias, apiKey: alias, path: alias,
+          args: [alias, 'literal'], nested: [{ target: alias }],
+        },
+      }],
+    } as { role: 'assistant'; content: Array<{ type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }> }
+    restoreGatewayCompletion(plan, response, true)
+    assert.deepEqual(response.content[0].input, {
+      Cookie: fixturePhone, Authorization: fixturePhone, apiKey: fixturePhone, path: fixturePhone,
+      args: [fixturePhone, 'literal'], nested: [{ target: fixturePhone }],
+    })
+  } finally { plan.dispose() }
+});
+
+test('masks structured cookie and credential values while preserving their fields and metadata', () => {
+  const input = {
+    headers: { Cookie: 'sid=fixture-header; test=second-value', Authorization: 'Basic fixture-encoded', 'content-type': 'application/json' },
+    responseHeaders: [{ name: 'Set-Cookie', value: 'sid=fixture-tuple' }, ['X-CSRF-Token', 'fixture-csrf'], ['Content-Type', 'text/plain']],
+    cookies: [{ name: 'sid', value: 'fixture-object', domain: 'example.test', secure: true }],
+    requestCookie: { sid: 'fixture-map' },
+    password: 'fixture password with spaces',
+    clientSecret: 'fixture-client-secret',
+    idToken: 'fixture-id-token',
+    sessionId: 123456,
+    orderId: 'ORD-001',
+  };
+  const source = JSON.stringify(input);
+  const plan = prepareGatewayPrivacyBody(JSON.stringify({ input: [{ type: 'function_call_output', output: source }] }));
+  try {
+    const projected = JSON.parse(JSON.parse(plan.body).input[0].output);
+    const tokens = [...plan.body.matchAll(tokenPattern)];
+    assert.equal(tokens.length, 10);
+    assert.ok(tokens.every(token => token[1] === 'CREDENTIAL'));
+    assert.equal(projected.headers['content-type'], input.headers['content-type']);
+    assert.deepEqual(projected.responseHeaders[2], input.responseHeaders[2]);
+    assert.deepEqual({ ...projected.cookies[0], value: '' }, { ...input.cookies[0], value: '' });
+    assert.equal(projected.orderId, input.orderId);
+    assert.doesNotMatch(plan.body, /fixture-(?:header|encoded|tuple|csrf|object|map|client-secret|id-token)|fixture password|123456/);
+    assert.equal(plan.auditValue(projected.sessionId), '123456');
+    assert.equal(plan.restoreField('clientSecret', projected.clientSecret), 'fixture-client-secret');
+  } finally { plan.dispose(); }
+});
+
+test('blocks dispatch when an explicitly detected cookie exceeds the local mapping limit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'csep-cookie-limit-'));
+  installClientPrivacy(dir, () => {});
+  try {
+    const prepare = createClientPrivacySession('cookie-limit', async texts => texts.map(() => []));
+    const value = `sid=${'x'.repeat(5000)}`;
+    for (const output of [`Cookie: ${value}`, JSON.stringify({ cookie: value }), `{"cookie":"${value}",`]) {
+      await assert.rejects(prepare({ input: [{ type: 'function_call_output', output }] }), /本次未发送/u);
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('keeps ordinary links, business accounts, dates, invalid forms and public identifiers', () => {
   const keep = [
-    '公开文档：https://example.test/help?email=docs@example.test', '公共链接：https://example.test/help?password=fixture',
+    '公开文档：https://example.test/help?email=docs@example.test',
     '公司邮箱：hello@example.test', '模板邮箱：sample@example.test', '订单账号：biz_005',
     '服务器IP：192.0.2.17', '版本号：2.4.6.8', '个人IP：999.0.2.17', '出生日期：2001-02-29',
     '计划上线：2000-02-29', '项目名称：林小禾', 'API密钥：placeholder', '邮箱：invalid..email@example.test',
@@ -955,7 +1048,7 @@ test('conversation state survives Pi recreation and notifies only newly replaced
   }
 })
 
-test('restores a typed tool argument but does not restore an alias in an unrelated field', async () => {
+test('restores typed tool arguments in every field before local execution', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'csep-privacy-tool-reply-'))
   installClientPrivacy(dir, async () => 'mask')
   try {
@@ -982,7 +1075,7 @@ test('restores a typed tool argument but does not restore an alias in an unrelat
     })
     const events = (await guarded.text()).split('\n\n').filter(Boolean).map(line => JSON.parse(line.slice(6)))
     const deltas = events.filter(e => e.type === 'response.function_call_arguments.delta').map(e => e.delta).join('')
-    const expected = { phone: fixturePhone, orderId: alias }
+    const expected = { phone: fixturePhone, orderId: fixturePhone }
     assert.deepEqual(JSON.parse(deltas), expected)
     assert.deepEqual(JSON.parse(events.find(e => e.type === 'response.output_item.done').item.arguments), expected)
     assert.deepEqual(JSON.parse(events.find(e => e.type === 'response.completed').response.output[0].arguments), expected)

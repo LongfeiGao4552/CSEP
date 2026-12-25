@@ -230,6 +230,46 @@ function validExtra(kind: ExtraKind, value: string) {
   }
   return true;
 }
+// Transport credential fields are always masked in the model-facing copy. They are still
+// restored at the local tool boundary when a tool call is authorized.
+const transportCredentialField = /^(?:cookies?|setcookie|(?:session|auth|request|response|login)cookie|cookieheader|cookievalue|authorization|proxyauthorization|xapikey|xauthtoken|xcsrftoken|xxsrftoken|(?:csrf|xsrf|session|auth|bearer|id|client|service|bot)token|clientsecret|secretaccesskey|(?:ssh|tls)privatekey|sessionid)$/u;
+const credentialHeaderName = /^(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)$/i;
+const cookieContainer = /^(?:cookies?|setcookie|(?:session|auth|request|response|login)cookie)$/u;
+const headerContainer = /^(?:(?:request|response)?headers)$/u;
+const credentialPlaceholder = /^(?:\[\[SEP_[A-Z_]+_[a-f0-9]{16}_[a-f0-9]{12}\]\]|\[凭证已隐藏\]|redacted|masked|placeholder|changeme|undefined|null|none|xxx+|your[-_]\S+|\$\{[^}]*\}|\{\{.*\}\})$/iu;
+function credentialSpans(text: string): SmartSpan[] {
+  const spans: SmartSpan[] = [];
+  const add = (start: number, raw: string) => {
+    const value = raw.trim();
+    if (value && !credentialPlaceholder.test(value)) {
+      const at = start + raw.indexOf(value);
+      spans.push([at, at + value.length, 'credential']);
+    }
+  };
+  // A cookie header value can contain multiple pairs, plus Set-Cookie attributes.
+  // Protect the full value, not only the first pair before a semicolon.
+  const headers = /((?<![\w./-])(?:set[-_ ]?cookie|(?:session[-_ ]?)?cookie(?:头|值)?s?|(?:proxy[-_ ]?)?authorization|x[-_ ](?:api[-_ ]key|auth[-_ ]token|csrf[-_ ]token|xsrf[-_ ]token))["']?[ \t]*(?:[:=]|为|是)[ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\r\n，。；！？、`]+))/giu;
+  for (const m of text.matchAll(headers)) {
+    const raw = m[2] ?? m[3] ?? m[4];
+    // Keep the enclosing quote of a copied HTTP header, or an adjacent labelled business clause.
+    const quote = text[m.index! - 1];
+    const quotedEnd = m[4] !== undefined && (quote === "'" || quote === '"') ? raw.indexOf(quote) : -1;
+    const value = m[4] === undefined ? raw : (quotedEnd < 0 ? raw : raw.slice(0, quotedEnd))
+      .replace(/[ \t]*[;,][ \t]*(?=(?:订单号|订单编号|金额|手机号|order[ _-]?(?:id|number)|amount)\s*[:=]).*$/iu, '');
+    if (/cookie/i.test(m[1]) && !/^[^\s=;,]+\s*=/u.test(value.trim()) && !/^\S+$/u.test(value.trim())) continue;
+    if (/authorization/i.test(m[1]) && /^(?:bearer|basic|digest|negotiate)\s*$/i.test(value.trim())) continue;
+    add(m.index! + m[1].length + (m[4] === undefined ? 1 : 0), value);
+  }
+  const assigned = new RegExp(String.raw`((?<![\w./-])(?:${extraLabels.credential}|(?:client|api)[ _-]?secret|(?:id|session|auth|bearer|service|bot|csrf|xsrf)[ _-]?token|secret[ _-]?access[ _-]?key|(?:登录|会话|认证)令牌|客户端密钥)["']?[ \t]*(?:[:=]|为|是)[ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s<>"'\[\]{}，。；！？、,;）】\x60]+))`, 'giu');
+  for (const m of text.matchAll(assigned)) {
+    const raw = m[2] ?? m[3] ?? m[4];
+    if (/(?:不是|并非|而非|疑似|可能是|示例|占位|模板)(?:的)?\s*$/u.test(text.slice(Math.max(0, m.index! - 16), m.index))) continue;
+    if (m[4] !== undefined && /^[ \t]+(?:[a-z\d]|项目名|店名|订单号|业务编号|示例值)/iu.test(text.slice(m.index! + m[0].length))) continue;
+    if (raw.length >= 4 || m[4] === undefined) add(m.index! + m[1].length + (m[4] === undefined ? 1 : 0), raw);
+  }
+  for (const m of text.matchAll(/-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/gu)) add(m.index!, m[0]);
+  return spans;
+}
 // Explicit semantic stems. No generic ID/card/account suffix or value-shape-only replacement.
 const exactFields: Record<Kind, RegExp> = {
   ...extraFields,
@@ -359,7 +399,7 @@ const columnKey = (label: string) => {
   if (/^(?:家庭住址|个人住址|收货详细地址|收件详细地址)$/.test(key)) return 'shippingAddress';
   // Generic address columns may be stores or warehouses. Do not infer their purpose.
   if (genericAddressField.test(key)) return;
-  if (kinds.some((k) => exactFields[k].test(key))) return key;
+  if (transportCredentialField.test(key) || kinds.some((k) => exactFields[k].test(key))) return key;
 };
 function applyToolPolicies(
   root: ToolObject,
@@ -883,6 +923,7 @@ export function redactKnowledgeText(text: string, detected: readonly SmartSpan[]
     ['identity', explicitIdentity], ['bank', bankLabel]] as const) {
     for (const m of view.matchAll(pattern)) spans.push([m.index! + m[1].length, m.index! + m[0].length, kind]);
   }
+  if (enabled.has('credential')) spans.push(...credentialSpans(view));
   for (const { kind, pattern } of extraProse) for (const m of view.matchAll(pattern)) {
     if (validExtra(kind, m[2])) spans.push([m.index! + m[1].length, m.index! + m[0].length, kind]);
   }
@@ -957,12 +998,17 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
   const lookupValues = new Map<string, { kind: Kind; raw: string; numeric: boolean; mixed?: boolean }>();
   let literals = new Map<string, string>();
   let retained = 0;
+  let credentialLimitExceeded = false;
   function token(kind: Kind, raw: string, numeric = false) {
     if (!enabled.has(kind) || (kind === 'address' && !maskAddress)) return raw;
     const key = `${kind}:${numeric ? 'n' : 's'}:${raw}`;
     let alias = byValue.get(key);
     if (!alias) {
       if (values.size >= 10000 || raw.length > 4096 || retained + raw.length > 1024 * 1024) {
+        if (kind === 'credential') {
+          credentialLimitExceeded = true;
+          throw new Error('credential projection exceeds local mapping limits');
+        }
         incompleteCount++;
         return raw;
       }
@@ -1094,9 +1140,6 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
   let allowance = 4 * 1024 * 1024;
   function recover(s: string, field?: string): string | number {
     if (!values.size || !/[\[［]/.test(s)) return s;
-    const k = field === undefined ? '' : normalizedKey(field);
-    const expected = kinds.find((c) => exactFields[c].test(k)) ?? (addressPart.test(k) ? 'address' : undefined);
-    const freeText = /^(?:text|content|message|body|note|notes|comment|remark|description|summary|query|subject|title|caption|prompt|question|正文|备注|说明|主题|消息|内容|查询)$/iu.test(k);
     let numeric: number | undefined;
     const text = s.replace(candidatePattern, (raw) => {
       const alias = normalizedAlias(raw);
@@ -1114,13 +1157,8 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
           restoration.unknown++;
           return raw;
         }
-      // Never reveal credentials in assistant prose. Only an exact credential field can use one.
+      // Assistant prose stays masked; tool arguments are restored separately.
       if (entry.kind === 'credential' && field === undefined) return raw;
-      if (field !== undefined && (expected !== entry.kind && !freeText ||
-        (entry.kind !== 'address' && s.trim() !== raw && !freeText))) {
-        restoration.wrongField++;
-        return raw;
-      }
       if (entry.raw.length > allowance) {
         restoration.limited++;
         return raw;
@@ -1139,6 +1177,8 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
     return String(recover(s));
   }
   function restoreField(field: string, s: string) {
+    // Tool arguments are restored for local execution only. All fields are eligible,
+    // including transport credentials; the model-facing copy is still masked upstream.
     return recover(s, field);
   }
   // A previous answer has been restored for display. Re-mask bare repeats only in assistant prose,
@@ -1290,7 +1330,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
           /("([^"\\\r\n]{1,80})"\s*:\s*)("(?:[^"\\]|\\.)*")/g,
           (all, head: string, field: string, quoted: string) => {
             const key = normalizedKey(field);
-            if (genericAddressField.test(key) || !kinds.some((kind) => exactFields[kind].test(key))) return all;
+            if (genericAddressField.test(key) || !transportCredentialField.test(key) && !kinds.some((kind) => exactFields[kind].test(key))) return all;
             try {
               const value = JSON.parse(quoted);
               if (typeof value !== 'string' || /^[\[{]/.test(value.trim())) return all;
@@ -1335,7 +1375,17 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
   function scan(source: string) {
     // Explicit labels, not bare strings, authorize automatic masking of the additional kinds.
     let out = source;
-    if (/[:：=]|登记为|填写为|为|是|(?:邮箱|电子邮件地址)[ \t]+|\bemail[ \t]+/i.test(source)) for (const { kind, pattern } of extraProse) {
+    if (enabled.has('credential')) {
+      let cursor = 0, safe = '';
+      for (const [start, end] of credentialSpans(fold(source)).sort((a, b) => a[0] - b[0] || b[1] - a[1])) {
+        if (end <= cursor) continue;
+        const left = Math.max(cursor, start);
+        safe += source.slice(cursor, left) + token('credential', source.slice(left, end));
+        cursor = end;
+      }
+      if (cursor) out = safe + source.slice(cursor);
+    }
+    if (/[:：=]|登记为|填写为|为|是|(?:邮箱|电子邮件地址)[ \t]+|\bemail[ \t]+/i.test(out)) for (const { kind, pattern } of extraProse) {
       out = replace(out, pattern, (m, view) => {
         const lead = view.slice(Math.max(0, m.index! - 32), m.index);
         const tail = view.slice(m.index! + m[0].length, m.index! + m[0].length + 24);
@@ -1495,6 +1545,14 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
         ? { ...block, text: scanSystemText(block.text, 'text') } : walk(part, key, 3);
     });
   }
+  function credentialScalar(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(credentialScalar);
+    if (!enabled.has('credential') || typeof value !== 'string' && typeof value !== 'number') return value;
+    const literal = typeof value === 'string' ? literals.get(value) : undefined;
+    const raw = literal ?? String(value);
+    if (!raw.trim() || credentialPlaceholder.test(raw.trim())) return value;
+    return token('credential', raw, literal !== undefined || typeof value === 'number');
+  }
   function walk(value: unknown, key = '', depth = 0, embedded = 0, inAddress = false, standaloneText = false): unknown {
     if (++visited > 100_000 || depth > 48) {
       incompleteCount++;
@@ -1503,6 +1561,29 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
     const k = normalizedKey(key);
     if (!embedded && depth <= 2 && /^(?:metadata|toolchoice|responseformat|textformat|imageurl|inputaudio)$/.test(k)) return value;
     const kind = kinds.find((c) => exactFields[c].test(k));
+    if (enabled.has('credential')) {
+      if (transportCredentialField.test(k) && (typeof value === 'string' || typeof value === 'number')) return credentialScalar(value);
+      if (kind === 'credential' && (typeof value === 'string' || typeof value === 'number')) return credentialScalar(value);
+      if (transportCredentialField.test(k) && Array.isArray(value) && !cookieContainer.test(k)) return credentialScalar(value);
+      if (cookieContainer.test(k) && value && typeof value === 'object') {
+        const cookie = (entry: unknown): unknown => {
+          if (Array.isArray(entry)) return entry.map(cookie);
+          const record = asObject(entry);
+          if (!record) return credentialScalar(entry);
+          if (typeof record.name === 'string' && Object.hasOwn(record, 'value')) return { ...record, value: credentialScalar(record.value) };
+          return Object.fromEntries(Object.entries(record).map(([name, item]) => [name, credentialScalar(item)]));
+        };
+        return cookie(value);
+      }
+      if (headerContainer.test(k) && Array.isArray(value)) return value.map(entry => {
+        if (Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && credentialHeaderName.test(entry[0]))
+          return [entry[0], credentialScalar(entry[1])];
+        const header = asObject(entry);
+        if (typeof header?.name === 'string' && credentialHeaderName.test(header.name) && Object.hasOwn(header, 'value'))
+          return { ...header, value: credentialScalar(header.value) };
+        return walk(entry, '', depth + 1, embedded, inAddress);
+      });
+    }
     if (typeof value === 'string' || typeof value === 'number') {
       const literal = typeof value === 'string' ? literals.get(value) : undefined;
       const numeric = typeof value === 'number' || literal !== undefined;
@@ -1636,6 +1717,12 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
       toolPolicy,
       (key, value) => {
         if (value == null || typeof value === 'boolean') return value;
+        if (transportCredentialField.test(normalizedKey(key)) || exactFields.credential.test(normalizedKey(key))) {
+          const before = masked.credential;
+          const projected = credentialScalar(value);
+          toolPolicy.replaced += masked.credential - before;
+          return projected;
+        }
         if (typeof value === 'string' && value.length > 4096) {
           missed();
           return value;
@@ -1766,6 +1853,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
       }
       return maskedText + input.slice(cursor);
     }, maskTools);
+    if (credentialLimitExceeded) return result(original, true);
     if (values.size > beforeSmart) protectHistory(projected);
     const body = values.size ? doc.encode(projected) : original;
     if (lookup) for (const match of body.matchAll(tokenPattern)) {
