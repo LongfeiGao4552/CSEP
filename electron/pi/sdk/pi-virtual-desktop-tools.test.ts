@@ -85,10 +85,16 @@ describe('pi-virtual-desktop-tools', () => {
     const prompt = VIRTUAL_DESKTOP_DISABLED_GUIDELINES.join('\n')
     assert.match(prompt, /设置 → 电脑操控/u)
     assert.match(prompt, /电脑应用操控/u)
+    assert.match(prompt, /连接器/u)
+    assert.match(prompt, /询问用户是否愿意/u)
   })
 
-  it('instructs the model not to retry or hijack the main desktop when virtual desktop is busy or stopped', () => {
+  it('instructs the model to offer virtual desktop fallback instead of stopping silently when a connector cannot fulfill a request', () => {
     const prompt = VIRTUAL_DESKTOP_GUIDELINES.join('\n')
+    assert.match(prompt, /连接器或内置浏览器/u)
+    assert.match(prompt, /严禁仅以“连接器不支持 \/ 未连接 \/ 无法打开”为由直接结束/u)
+    assert.match(prompt, /主动询问用户是否需要改用「电脑操控（本地虚拟桌面）」/u)
+    assert.match(prompt, /用户确认改用电脑操控后，直接执行虚拟桌面工具/u)
     assert.match(prompt, /正被其他任务使用/u)
     assert.match(prompt, /虚拟桌面操控已停止/u)
   })
