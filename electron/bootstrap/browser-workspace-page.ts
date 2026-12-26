@@ -289,6 +289,15 @@ export function browserPageScript(input: BrowserPageAction, visibleTab = false):
       });
     };
     if (input.action === 'waitForText') return waitUntil(() => document.body?.innerText.includes(input.text), 4000);
+    if (input.action === 'waitFor') {
+      const matches = () => {
+        const body = document.body?.innerText || '';
+        if (input.text && !body.includes(input.text)) return false;
+        if (input.textGone && body.includes(input.textGone)) return false;
+        return true;
+      };
+      return waitUntil(matches, Math.max(0, Math.min(10000, Number(input.timeoutMs) || 4000)));
+    }
     ${paginationScript}
     const path = element => {
       const parts = [];

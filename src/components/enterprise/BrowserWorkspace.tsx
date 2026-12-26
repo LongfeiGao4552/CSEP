@@ -25,12 +25,9 @@ function BrowserEmptyIllustration() {
 
 function noticeTone(notice: string, hasLogin?: boolean): 'ready' | 'attention' | 'neutral' {
   if (notice.includes('已保存')) return 'ready'
-  if (hasLogin || notice.includes('拦截') || notice.includes('未完成') || notice.includes('不符合')) return 'attention'
+  if (hasLogin || notice.includes('拦截') || notice.includes('未完成') || notice.includes('不符合') || notice.includes('主动关闭')) return 'attention'
   return 'neutral'
 }
-
-const addressShortcut = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
-  ? '⌘L' : 'Ctrl + L'
 
 export const BrowserHandoffs = createContext<{
   requests: ToolAuthorizationRequest[]
@@ -406,6 +403,7 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
   }
   const zoomDisabled = !tab?.url || !!tab.error || busy
   const [draft, setDraft] = useState<string | null>(null)
+  const [dismissedNotice, setDismissedNotice] = useState<string | null>(null)
   const address = useRef<HTMLInputElement>(null)
   const tabList = useRef<HTMLDivElement>(null)
   const loginActive = useContext(RunLoginActive)
@@ -414,6 +412,7 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
   const isSecureUrl = Boolean(tab?.url && browserWorkspaceUrl(tab.url)?.protocol === 'https:')
   const scheduleLogin = handoff?.input && typeof handoff.input === 'object' && 'scheduleLogin' in handoff.input && handoff.input.scheduleLogin === true
   useEffect(() => { setDraft(null) }, [tab?.id])
+  useEffect(() => { setDismissedNotice(null) }, [state?.notice])
   useEffect(() => {
     tabList.current?.querySelector<HTMLElement>('.ent-browser-tab[data-active="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [tab?.id])
@@ -423,7 +422,9 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
   const tabs = state?.tabs ?? []
   const showRunStatus = Boolean(state?.aiRunning || state?.paused || (state?.handoff && !handoff))
   const runTone = state?.paused ? 'paused' : state?.handoff || handoff ? 'handoff' : 'running'
-  const currentNoticeTone = tab?.notice ? noticeTone(tab.notice, Boolean(tab.loginOrigin)) : 'neutral'
+  const workspaceNotice = !tab?.notice && state?.notice && state.notice !== dismissedNotice ? state.notice : undefined
+  const activeNotice = tab?.notice ?? workspaceNotice
+  const currentNoticeTone = activeNotice ? noticeTone(activeNotice, Boolean(tab?.loginOrigin)) : 'neutral'
 
   return <>
     {!expanded && <div ref={split.divider} className="ent-browser-divider" role="separator" tabIndex={0}
@@ -605,13 +606,17 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
         <X size={13} aria-hidden />
       </button>
     </div>}
-    {tab?.notice && <div role="status" className={`ent-browser-banner ent-browser-notice${currentNoticeTone !== 'neutral' ? ` is-${currentNoticeTone}` : ''}`}>
+    {activeNotice && <div role="status" className={`ent-browser-banner ent-browser-notice${currentNoticeTone !== 'neutral' ? ` is-${currentNoticeTone}` : ''}`}>
       {currentNoticeTone === 'ready' ? <CircleCheck size={14} className="ent-browser-banner-icon" aria-hidden />
         : currentNoticeTone === 'attention' ? <CircleAlert size={14} className="ent-browser-banner-icon" aria-hidden />
           : <Info size={14} className="ent-browser-banner-icon" aria-hidden />}
-      <span className="ent-browser-banner-text">{tab.notice}</span>
-      {tab.loginOrigin && <button type="button" className="ent-btn sm" disabled={busy || state?.aiRunning}
+      <span className="ent-browser-banner-text">{activeNotice}</span>
+      {tab?.loginOrigin && <button type="button" className="ent-btn sm" disabled={busy || state?.aiRunning}
         onClick={() => void command({ action: 'continueLogin', tabId: tab.id, origin: tab.loginOrigin! })}>前往登录</button>}
+      {workspaceNotice && <button type="button" className="ent-browser-banner-dismiss" aria-label="关闭提示" title="关闭提示"
+        onClick={() => setDismissedNotice(workspaceNotice)}>
+        <X size={13} aria-hidden />
+      </button>}
     </div>}
     <div className="ent-browser-viewport" ref={host}>
       {tab?.error ? <div className="ent-browser-empty" role="status">
@@ -631,7 +636,6 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
         </> : <>
           <BrowserEmptyIllustration />
           <strong>输入网址，或等待 AI 打开网页</strong>
-          <p className="ent-browser-empty-sub">支持 HTTP / HTTPS 网页，按 <kbd className="ent-browser-kbd">{addressShortcut}</kbd> 快速聚焦地址栏</p>
         </>}
       </div> : null}
     </div>

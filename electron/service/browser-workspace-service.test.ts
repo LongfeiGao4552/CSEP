@@ -23,7 +23,7 @@ function fixture(get = async (id: string) => work(id)) {
   const service = new BrowserWorkspaceService({
     command: (_owner, input) => {
       commands.push(input)
-      return { revision: 1, activeId: 1, reveal: 0, handoff: false, tabs: [{
+      return { revision: 1, activeId: 1, reveal: 0, handoff: false, notice: '\u202eBearer fixture-workspace-notice', tabs: [{
         id: 1, title: '\u202eBearer fixture-title-value',
         url: 'https://example.com/items?id=123&accessToken=fixture-access&X-Amz-Signature=fixture-signature&next=https%3A%2F%2Fexample.org%2Freturn%3Fid%3D42%26session_key%3Dfixture-session#fixture-fragment',
         loading: false, error: null, zoomPercent: 100, canGoBack: false, canGoForward: false,
@@ -133,7 +133,8 @@ test('verifies resource ownership and projects a sanitized browser toolbar state
   const { service, commands } = fixture(async id => work(id, id === 'foreign' ? { ownerEnterpriseId: 'other' } : {}))
   await assert.rejects(service.command({ taskId: 'foreign', command: { action: 'state' } }), { code: 'NOT_FOUND' })
   assert.deepEqual(commands, [])
-  const { tabs } = await service.command({ taskId: 'task', command: { action: 'state' } })
+  const { tabs, notice } = await service.command({ taskId: 'task', command: { action: 'state' } })
+  assert.equal(notice, 'Bearer [redacted]')
   assert.equal(tabs[0]?.title, 'Bearer [redacted]')
   const address = new URL(tabs[0]!.url)
   assert.equal(address.searchParams.get('id'), '123')

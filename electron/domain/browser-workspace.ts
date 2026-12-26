@@ -36,6 +36,7 @@ export type BrowserPageAction =
   | { action: 'authentication'; requireContent?: boolean }
   | { action: 'readTable'; generation: string; table: string; pager?: string; page: number; prepareNext?: boolean }
   | { action: 'waitForText'; text: string }
+  | { action: 'waitFor'; text?: string; textGone?: string; timeoutMs?: number }
   | { action: 'verify'; generation: string; index: number; submit?: boolean; preview?: boolean; sequence?: boolean; writingText?: boolean; downloadButton?: boolean }
   | { action: 'matchesValue'; generation: string; index: number; value: string }
   | { action: 'verifyKey'; key: string }
@@ -59,7 +60,9 @@ export interface BrowserWorkspacePage {
   readonly status: number | undefined
   readonly error: string | null
   connect(signal: AbortSignal): BrowserPageTransport
-  navigate(url: string, signal: AbortSignal, dispatch: () => Promise<void>): Promise<void>
+  navigate(url: string, signal: AbortSignal, dispatch?: () => Promise<void>): Promise<void>
+  goBack?(signal: AbortSignal): Promise<boolean>
+  screenshot?(signal: AbortSignal): Promise<Uint8Array>
   inspect(action: BrowserPageAction): Promise<unknown>
   download?(url: string, signal: AbortSignal): Promise<Uint8Array>
   captureDownload?(signal: AbortSignal, dispatch: () => Promise<void>): Promise<Uint8Array>

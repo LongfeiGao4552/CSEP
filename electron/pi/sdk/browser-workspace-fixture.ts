@@ -22,6 +22,7 @@ export function browserWorkspaceFixture(visualSnapshot: () => Promise<Buffer> = 
     connect() { throw new Error('Mock connection only') },
     async inspect(input) {
       if (input.action === 'authentication') return false
+      if (input.action === 'waitFor') return true
       if (input.action === 'verify') return 'button'
       return { text: 'Example data', limited: false, controls: [{ ref: 'e1', path: 'button', role: 'button', label: 'Next' }] }
     },

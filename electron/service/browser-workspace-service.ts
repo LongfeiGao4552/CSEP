@@ -133,10 +133,14 @@ export class BrowserWorkspaceService {
   }
 
   private projectState(state: BrowserWorkspaceState): BrowserWorkspaceState {
-    return browserWorkspaceState.parse({ ...state, tabs: state.tabs.map(tab => ({
-      ...tab, title: safeDisplayText(tab.title), url: browserWorkspaceDisplayUrl(tab.url),
-      error: tab.error ? safeDisplayText(tab.error) : null,
-      notice: tab.notice ? safeDisplayText(tab.notice) : undefined,
-    })) })
+    return browserWorkspaceState.parse({
+      ...state,
+      notice: state.notice ? safeDisplayText(state.notice) : undefined,
+      tabs: state.tabs.map(tab => ({
+        ...tab, title: safeDisplayText(tab.title), url: browserWorkspaceDisplayUrl(tab.url),
+        error: tab.error ? safeDisplayText(tab.error) : null,
+        notice: tab.notice ? safeDisplayText(tab.notice) : undefined,
+      })),
+    })
   }
 }

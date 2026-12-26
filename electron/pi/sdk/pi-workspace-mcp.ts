@@ -177,7 +177,7 @@ export class WorkspaceMcpSession {
     const { id, mcp } = this.active
     if (control === undefined || !page || page.id !== id || !mcp.suspend?.()) return this.reset()
     this.active = undefined
-    const timer = setTimeout(() => { void this.clearIdle() }, 45_000)
+    const timer = setTimeout(() => { void this.clearIdle() }, 10_000)
     timer.unref()
     this.idle = { id, revision: page.revision, control, mcp, timer }
   }

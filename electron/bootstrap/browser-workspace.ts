@@ -7,6 +7,7 @@ import { browserWorkspaceDisplayUrl, browserWorkspaceUrl, runLoginPrefix, type B
 import type { BrowserPageAction, BrowserWorkspaceAgent, BrowserWorkspaceOwner, BrowserWorkspacePage, BrowserWorkspaceRuntimePort } from '../domain/browser-workspace'
 import { BrowserWorkspaceActionDenied, BrowserWorkspaceDataResponse, BrowserWorkspaceNavigationFailed, BrowserWorkspacePolicyDenied, BrowserWorkspaceRedirectBlocked } from '../domain/browser-workspace'
 import { browserWorkspaceAllowsRedirect, browserWorkspaceLoadError, sameLoginSite } from '../common/browser-workspace-navigation'
+import { logger } from '../common/logger'
 import { redactText } from '../common/redact'
 import { appError } from '../errors/app-error'
 import { browserWorkspaceAllowsFrame, browserWorkspaceAllowsPage, browserWorkspaceUserAgent, installBrowserWorkspaceNetworkGuard, isAboutBlankUrl, validateBrowserFixtureOrigin } from './browser-workspace-network'
@@ -14,8 +15,10 @@ import { connectWorkspacePage } from './browser-workspace-cdp'
 import { browserPageScript } from './browser-workspace-page'
 import { updateCursor } from './browser-workspace-cursor'
 
+const log = logger.child('browser-workspace')
 const maxTabs = 12
 const idleMs = 30 * 60_000
+const domReadyNavigationFallbackMs = 10_000
 const ownerKey = (owner: BrowserWorkspaceOwner) => JSON.stringify([owner.enterpriseId, owner.memberId])
 const workKey = (owner: BrowserWorkspaceOwner, taskId: string) => JSON.stringify([ownerKey(owner), taskId])
 
@@ -28,6 +31,7 @@ interface Tab {
   status?: number
   error: string | null
   notice?: string
+  lastUrl?: string
   blockedDataUrl?: string
   loginRedirect?: URL
   requestedOrigin?: string
@@ -37,6 +41,7 @@ interface Tab {
 interface Workspace {
   lastAgentOpen?: number
   autoHidden?: boolean
+  notice?: string
   owner: BrowserWorkspaceOwner
   scheduledSources?: readonly string[]
   login?: { origin: string; cancel(): void; confirm(): boolean; canConfirm: boolean }
@@ -208,7 +213,9 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
           throw appError('INVALID_ARGUMENT', { message: '浏览器工作区仅支持打开 HTTP/HTTPS 网页，且不允许访问本机地址。' })
         }
         if (command.action === 'navigate' && command.tabId !== work.activeId) throw appError('INVALID_STATE', { message: '标签页已切换，请重试。' })
+        work.notice = undefined
         const tab = work.activeId === null ? this.open(work) : this.requireTab(work, work.activeId)
+        if (command.action === 'navigate') tab.agentOpenedAt = undefined
         tab.agentNavigation = undefined
         void this.load(work, tab, url.href).catch(() => undefined)
         break
@@ -377,7 +384,11 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
       },
       finishHandoff: () => {
         const target = existing()
-        if (target?.handoff) { target.handoff = false; this.update(target) }
+        if (target?.handoff) {
+          this.retainTab(target, target.activeId)
+          target.handoff = false
+          this.update(target)
+        }
       },
       release: () => { if (work && this.workspaces.get(key) === work) this.close(owner, taskId) },
     }
@@ -411,6 +422,7 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
         signal.removeEventListener('abort', cancel)
         work.login = undefined
         if (!scheduled) {
+          if (success) this.retainTab(work, work.activeId)
           this.update(work)
           resolve(success)
           return
@@ -561,6 +573,7 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
       paused: work?.paused ?? false,
       aiRunning: !!(work?.operation || work?.aiTurn) && !work?.paused && !work?.handoff, operating: !!work?.operation,
       controlRevision: work?.controlRevision ?? 0,
+      ...(work?.notice ? { notice: work.notice } : {}),
       tabs: work ? [...work.tabs].flatMap(([id, tab]) => {
         const page = tab.view.webContents
         if (page.isDestroyed()) return []
@@ -605,9 +618,15 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
     return tab
   }
 
+  private retainTab(work: Workspace, id: number | null): void {
+    const tab = id !== null ? work.tabs.get(id) : undefined
+    if (tab) tab.agentOpenedAt = undefined
+  }
+
   private select(work: Workspace, id: number): void {
     this.requireTab(work, id)
     work.activeId = id
+    work.notice = undefined
     this.keepAlive(work)
     this.update(work)
   }
@@ -681,6 +700,7 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
     }
     page.on('before-input-event', activity)
     page.on('input-event', activity)
+    work.notice = undefined
     work.tabs.set(id, tab)
     partitions.get(partition)!.add(id)
     const canNavigate = (url: string, mainFrame: boolean) => {
@@ -736,9 +756,10 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
     page.on('will-redirect', (event, url, _inPlace, mainFrame) => {
       if (!canNavigate(url, mainFrame)) event.preventDefault()
     })
-    page.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    page.on('did-start-navigation', (_event, url, inPlace, mainFrame) => {
       if (!mainFrame) return
       this.keepAlive(work)
+      if (browserWorkspaceUrl(url)) tab.lastUrl = url
       tab.notice = undefined
       tab.blockedDataUrl = undefined
       tab.loginRedirect = undefined
@@ -752,6 +773,7 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
     })
     page.on('did-navigate', (_event, url, status) => {
       if (url && url !== 'about:blank') downloadPopups.delete(id)
+      if (browserWorkspaceUrl(url)) tab.lastUrl = url
       tab.status = status
       changed()
     })
@@ -769,6 +791,12 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
       downloadPopups.delete(id)
       notices.delete(id)
       scheduledRequests.delete(id)
+      const unexpected = this.workspaces.get(workKey(work.owner, work.taskId)) === work && work.tabs.get(id) === tab
+      if (unexpected) {
+        const host = tab.lastUrl ? browserWorkspaceUrl(tab.lastUrl)?.hostname : undefined
+        log.warn('tab.unexpectedlyDestroyed', { tabId: id, host })
+        work.notice = '当前标签页已被网页主动关闭，可重新输入网址或新建标签页继续。'
+      }
       this.closeTab(work, id)
     })
     this.select(work, id)
@@ -785,6 +813,190 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
         this.update(work)
       }
       throw new BrowserWorkspaceNavigationFailed(tab.notice ?? tab.error ?? '网页加载已中断，请核对当前页面。', { cause: error })
+    }
+  }
+
+  private async waitForMainFrame(
+    contents: WebContents,
+    signal: AbortSignal,
+    trigger?: () => Promise<unknown> | unknown,
+    options: { allowInPage?: boolean; ignoreAbortWhileLoading?: boolean } = {},
+  ): Promise<{ navigated: boolean }> {
+    let navigated = false
+    let domReadyTimer: ReturnType<typeof setTimeout> | undefined
+    const clearDomTimer = () => {
+      if (domReadyTimer !== undefined) {
+        clearTimeout(domReadyTimer)
+        domReadyTimer = undefined
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const cleanup = () => {
+        clearDomTimer()
+        signal.removeEventListener('abort', onAbort)
+        contents.off('did-navigate', onDidNavigate)
+        contents.off('did-navigate-in-page', onDidNavigateInPage)
+        contents.off('dom-ready', onDomReady)
+        contents.off('did-finish-load', onFinish)
+        contents.off('did-stop-loading', onStopLoading)
+        contents.off('did-fail-load', onFailLoad)
+        contents.off('destroyed', onDestroyed)
+        contents.off('render-process-gone', onGone)
+      }
+      const ok = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve()
+      }
+      const fail = (error: unknown) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      }
+      const onAbort = () => {
+        if (!contents.isDestroyed()) contents.stop()
+        fail(signal.reason ?? new Error('Aborted'))
+      }
+      const onDidNavigate = () => {
+        navigated = true
+        clearDomTimer()
+      }
+      const onDidNavigateInPage = (_event: Electron.Event, _url: string, mainFrame: boolean) => {
+        if (!mainFrame) return
+        navigated = true
+        if (options.allowInPage) ok()
+      }
+      const onDomReady = () => {
+        if (!navigated && trigger) return
+        clearDomTimer()
+        domReadyTimer = setTimeout(() => {
+          if (!contents.isDestroyed() && browserWorkspaceAllowsPage(contents.getURL(), this.fixtureOrigin)) ok()
+        }, domReadyNavigationFallbackMs)
+        domReadyTimer.unref()
+      }
+      const onFinish = () => ok()
+      const onStopLoading = () => {
+        if (contents.isDestroyed() || contents.isLoadingMainFrame()) return
+        if (!trigger || navigated) ok()
+      }
+      const onFailLoad = (_event: Electron.Event, code: number, _desc: string, _url: string, mainFrame: boolean) => {
+        if (!mainFrame) return
+        if (options.ignoreAbortWhileLoading && code === -3 && !contents.isDestroyed() && contents.isLoadingMainFrame()) return
+        fail(Object.assign(new Error(`Navigation failed (${code})`), { errno: code }))
+      }
+      const onDestroyed = () => fail(new BrowserWorkspaceNavigationFailed('当前标签页已被网页关闭。'))
+      const onGone = () => fail(new BrowserWorkspaceNavigationFailed('网页进程已退出，请刷新重试。'))
+      signal.addEventListener('abort', onAbort, { once: true })
+      contents.on('did-navigate', onDidNavigate)
+      contents.on('did-navigate-in-page', onDidNavigateInPage)
+      contents.on('dom-ready', onDomReady)
+      contents.on('did-finish-load', onFinish)
+      contents.on('did-stop-loading', onStopLoading)
+      contents.on('did-fail-load', onFailLoad)
+      contents.once('destroyed', onDestroyed)
+      contents.once('render-process-gone', onGone)
+      if (!trigger) {
+        if (contents.isDestroyed()) return onDestroyed()
+        if (!contents.isLoadingMainFrame()) return ok()
+        return
+      }
+      Promise.resolve().then(trigger).then(value => {
+        // loadURL returns a promise that resolves when navigation finishes; synchronous triggers (e.g. goBack) wait for events.
+        if (value !== undefined) ok()
+      }, fail)
+    })
+    return { navigated }
+  }
+
+  private async loadForAgent(work: Workspace, tab: Tab, targetUrl: string, signal: AbortSignal): Promise<void> {
+    const contents = tab.view.webContents
+    let navigated = false
+    let pendingNav = false
+    let notifyRedirect: (() => void) | undefined
+    const markNavigated = () => { navigated = true }
+    const onStartNav = (_event: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean) => {
+      if (!mainFrame || inPlace) return
+      pendingNav = true
+      notifyRedirect?.()
+    }
+    const onEndNav = () => { pendingNav = false }
+    const waitForRedirectHop = () => new Promise<boolean>(resolve => {
+      if (pendingNav || signal.aborted || contents.isDestroyed()) {
+        resolve(pendingNav)
+        return
+      }
+      let settled = false
+      const done = (started: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+        if (notifyRedirect === onRedirect) notifyRedirect = undefined
+        resolve(started)
+      }
+      const onRedirect = () => done(true)
+      const onAbort = () => done(false)
+      const timer = setTimeout(() => done(pendingNav), 60)
+      timer.unref()
+      notifyRedirect = onRedirect
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+    const followRedirect = async () => {
+      await this.waitForMainFrame(contents, signal, undefined, { ignoreAbortWhileLoading: true }).catch(followError => {
+        if (signal.aborted || followError instanceof BrowserWorkspaceNavigationFailed) throw followError
+        const followCode = followError && typeof followError === 'object' && 'errno' in followError &&
+          typeof followError.errno === 'number' ? followError.errno : -2
+        if (followCode === -3 && !tab.notice && !tab.error && !contents.isDestroyed() &&
+            browserWorkspaceAllowsPage(contents.getURL(), this.fixtureOrigin)) return
+        throw new BrowserWorkspaceNavigationFailed(tab.notice ?? tab.error ?? '网页加载已中断，请核对当前页面。', { cause: followError })
+      })
+    }
+    contents.on('did-navigate', markNavigated)
+    contents.on('did-start-navigation', onStartNav)
+    contents.on('did-finish-load', onEndNav)
+    contents.on('did-stop-loading', onEndNav)
+    try {
+      await this.waitForMainFrame(contents, signal, async () => {
+        await contents.loadURL(targetUrl)
+        return true
+      })
+      // Catch immediate synchronous client-side redirects (e.g. inline location.replace/href)
+      // that start right as the initial document finishes loading.
+      for (let hops = 0; hops < 3 && !signal.aborted && !contents.isDestroyed(); hops++) {
+        if (!await waitForRedirectHop() || signal.aborted || contents.isDestroyed()) break
+        if (pendingNav) await followRedirect()
+      }
+    } catch (error) {
+      if (signal.aborted) throw error
+      if (tab.agentNavigation?.blockedOrigin || tab.agentNavigation?.jsonStatus !== undefined) return
+      if (error instanceof BrowserWorkspaceNavigationFailed) throw error
+      if (contents.isDestroyed()) throw new BrowserWorkspaceNavigationFailed('当前标签页已被网页关闭。', { cause: error })
+      const code = error && typeof error === 'object' && 'errno' in error && typeof error.errno === 'number' ? error.errno : -2
+      // A client-side redirect before window.onload aborts the initial loadURL with ERR_ABORTED (-3)
+      // while the redirected main-frame navigation is already active.
+      if (code === -3 && !tab.notice && !tab.error &&
+          (pendingNav || contents.isLoadingMainFrame() || (navigated && browserWorkspaceAllowsPage(contents.getURL(), this.fixtureOrigin)))) {
+        if (pendingNav || contents.isLoadingMainFrame()) await followRedirect()
+        if (contents.isDestroyed()) throw new BrowserWorkspaceNavigationFailed('当前标签页已被网页关闭。')
+        if (tab.notice || tab.error || !browserWorkspaceAllowsPage(contents.getURL(), this.fixtureOrigin)) {
+          throw new BrowserWorkspaceNavigationFailed(tab.notice ?? tab.error ?? '网页加载已中断，请核对当前页面。')
+        }
+        return
+      }
+      if (code !== -3 && !(code === -20 && tab.blockedDataUrl) && !contents.isDestroyed() && !contents.isLoadingMainFrame() &&
+          !tab.error && contents.getURL() !== targetUrl) {
+        tab.error = browserWorkspaceLoadError(code)
+        this.update(work)
+      }
+      throw new BrowserWorkspaceNavigationFailed(tab.notice ?? tab.error ?? '网页加载已中断，请核对当前页面。', { cause: error })
+    } finally {
+      contents.off('did-navigate', markNavigated)
+      contents.off('did-start-navigation', onStartNav)
+      contents.off('did-finish-load', onEndNav)
+      contents.off('did-stop-loading', onEndNav)
     }
   }
 
@@ -850,10 +1062,13 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
         const url = browserWorkspaceUrl(raw)
         if (!url || !browserWorkspaceAllowsPage(url.href, this.fixtureOrigin)) throw new BrowserWorkspacePolicyDenied('浏览器工作区仅支持打开 HTTP/HTTPS 网页，且不允许访问本机地址。')
         if (scheduledRequests.get(contents.id)?.(url.href) === false) throw new BrowserWorkspacePolicyDenied('目标站点超出定时任务的网页来源。')
-        // Playwright needs a committed main frame before attaching to a fresh WebContentsView.
-        if (!contents.getURL()) await contents.loadURL('about:blank')
+        if (dispatch && !contents.getURL()) {
+          // Playwright needs a committed main frame before attaching to a fresh WebContentsView.
+          await contents.loadURL('about:blank')
+        }
         assertActive(true)
         signal.throwIfAborted()
+        work.notice = undefined
         const navigation: NonNullable<Tab['agentNavigation']> = { origin: url.origin }
         tab.requestedOrigin = url.origin
         tab.agentNavigation = navigation
@@ -862,7 +1077,10 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
         }
         signal.addEventListener('abort', stop, { once: true })
         try {
-          try { await dispatch() } catch (error) {
+          try {
+            if (dispatch) await dispatch()
+            else await this.loadForAgent(work, tab, url.href, signal)
+          } catch (error) {
             if (!navigation.blockedOrigin && navigation.jsonStatus === undefined) throw error
           }
           if (navigation.blockedOrigin) throw new BrowserWorkspaceRedirectBlocked(navigation.blockedOrigin, navigation.authentication)
@@ -870,6 +1088,40 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
         } finally {
           if (tab.agentNavigation === navigation) tab.agentNavigation = undefined
           signal.removeEventListener('abort', stop)
+        }
+      },
+      goBack: async signal => {
+        assertActive()
+        signal.throwIfAborted()
+        if (!contents.navigationHistory.canGoBack()) return false
+        try {
+          await this.waitForMainFrame(contents, signal, () => { contents.navigationHistory.goBack() }, {
+            allowInPage: true, ignoreAbortWhileLoading: true,
+          })
+        } catch (error) {
+          if (signal.aborted || error instanceof BrowserWorkspaceNavigationFailed) throw error
+          const code = error && typeof error === 'object' && 'errno' in error && typeof error.errno === 'number' ? error.errno : -2
+          if (!(code === -3 && !tab.notice && !tab.error && !contents.isDestroyed() &&
+              browserWorkspaceAllowsPage(contents.getURL(), this.fixtureOrigin))) {
+            throw new BrowserWorkspaceNavigationFailed(tab.notice ?? tab.error ?? '返回上一页失败，请核对当前页面。', { cause: error })
+          }
+        }
+        assertActive()
+        return true
+      },
+      screenshot: async signal => {
+        assertActive()
+        signal.throwIfAborted()
+        await updateCursor(contents)
+        try {
+          assertActive()
+          signal.throwIfAborted()
+          const image = await contents.capturePage()
+          assertActive()
+          signal.throwIfAborted()
+          return image.toPNG()
+        } finally {
+          if (this.cursorView === tab.view) await updateCursor(contents, 'show')
         }
       },
       inspect: async input => {

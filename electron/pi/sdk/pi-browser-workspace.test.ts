@@ -6,7 +6,7 @@ import { browserContinuationTools, compactBrowserHistory, createEmbeddedBrowserR
 import { SharedBrowserOwner } from './pi-browser-owner'
 import { browserWorkspaceAllowsPage } from '../../bootstrap/browser-workspace-network'
 import { buildExtensions } from './pi-coding-agent-adapter'
-import { BrowserWorkspaceDataResponse, BrowserWorkspacePolicyDenied } from '../../domain/browser-workspace'
+import { BrowserWorkspaceDataResponse, BrowserWorkspaceNavigationFailed, BrowserWorkspacePolicyDenied } from '../../domain/browser-workspace'
 import { browserWorkspaceAllowsRedirect, browserWorkspaceLoadError, sameLoginSite } from '../../common/browser-workspace-navigation'
 import { isScheduledWebsiteSource } from '../../../src/shared/browser-navigation'
 import type { PiAgentSessionConfig } from './pi-agent-runtime'
@@ -661,4 +661,49 @@ test('cancelling set_mode handoff returns browserSessionClosed cleanly even afte
   assert.equal(released, true)
   assert.equal(result.details.isError, true)
   assert.equal(result.details.browserSessionClosed, true)
+})
+
+test('navigate, wait_for, navigate_back, and take_screenshot run natively without CDP when host supports them', async t => {
+  const f = browserWorkspaceFixture(undefined, browserWorkspaceAllowsPage, false)
+  t.after(() => f.runtime.dispose())
+  const page = f.workspace.current()!
+  let goBacks = 0
+  let screenshots = 0
+  let waitForCalls = 0
+  const inspect = page.inspect
+  page.goBack = async () => { goBacks++; f.changeAddress('https://example.com/previous'); f.advanceDocument(); return true }
+  page.screenshot = async () => { screenshots++; return Buffer.from([0x89, 0x50, 0x4e, 0x47]) }
+  page.inspect = async input => {
+    if (input.action === 'waitFor') {
+      waitForCalls++
+      if (waitForCalls === 1) throw new Error('document navigating')
+      return true
+    }
+    return inspect(input)
+  }
+
+  f.prepare('navigate', 'nav', { url: 'https://example.com/page' })
+  const nav = await f.execute('navigate', 'nav', { url: 'https://example.com/page' })
+  assert.equal(nav.details.isError, false)
+  assert.equal(nav.details.browserTiming?.connections, 0)
+
+  f.prepare('wait_for', 'wait', { text: 'Example', time: 0 })
+  const waited = await f.execute('wait_for', 'wait', { text: 'Example', time: 0 })
+  assert.equal(waited.details.isError, false)
+  assert.equal(waited.details.browserTiming?.connections, 0)
+  assert.equal(waitForCalls, 2)
+
+  f.prepare('navigate_back', 'back')
+  const back = await f.execute('navigate_back', 'back')
+  assert.equal(back.details.isError, false)
+  assert.equal(back.details.browserTiming?.connections, 0)
+  assert.equal(goBacks, 1)
+
+  page.navigate = async () => { throw new BrowserWorkspaceNavigationFailed('当前标签页已被网页关闭。') }
+  f.prepare('navigate', 'closed', { url: 'https://example.com/closed' })
+  const failed = await f.execute('navigate', 'closed', { url: 'https://example.com/closed' })
+  assert.equal(failed.details.isError, true)
+  assert.equal(failed.details.executionUncertain, undefined)
+  assert.match(failed.content[0]!.text, /当前标签页已被网页关闭/)
+  assert.equal(screenshots, 0)
 })

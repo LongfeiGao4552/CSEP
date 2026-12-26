@@ -853,19 +853,6 @@
   line-height: 1.55;
 }
 
-.ent-browser-kbd {
-  display: inline-block;
-  margin-inline: 2px;
-  padding: 0 5px;
-  border: 1px solid var(--ent-line);
-  border-radius: 4px;
-  background: var(--browser-surface-subtle);
-  color: var(--ent-ink-2);
-  font-family: ui-monospace, 'Cascadia Mono', 'Segoe UI Mono', monospace;
-  font-size: 11px;
-  line-height: 1.6;
-}
-
 .ent-browser-empty .ent-btn {
   margin-top: 6px;
   color: var(--ent-ink);

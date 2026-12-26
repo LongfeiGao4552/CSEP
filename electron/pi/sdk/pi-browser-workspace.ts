@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { PiMessage as Message } from './pi-coding-agent-adapter'
 import { markWorkspaceImage, openWorkspaceMcp, WorkspaceMcpSession } from './pi-workspace-mcp'
 import { Type } from 'typebox'
@@ -725,6 +726,7 @@ export function createEmbeddedBrowserRuntime(
                 }
               }
             } else if (error instanceof BrowserWorkspaceRedirectBlocked) return failure
+            else if (error instanceof BrowserWorkspaceNavigationFailed && !combined.aborted) return failure
             else if (name !== 'set_mode' && mutatingActions.has(name) && operation && (!['click_sequence', 'collect_table'].includes(name) || progress.inFlight) &&
               (combined.aborted || !(error instanceof BrowserOperationDenied) || error.uncertain)) {
               failure.details.executionUncertain = true
@@ -823,18 +825,34 @@ export function createEmbeddedBrowserRuntime(
     const existing = workspace.current()
     const page = existing ?? workspace.open()
     if (!existing && workspace.state().reveal === 0) workspace.reveal(false)
-    await page.navigate(requested.href, signal, async () => {
-      const mcp = await session(page, signal)
-      await mcp.call('navigate', { url: requested.href })
-    })
+    await connection.clearIdle()
+    await page.navigate(requested.href, signal)
     signal.throwIfAborted()
     assertSite(page.url, page.status)
     if (page.status && page.status >= 400 && !(scheduled && page.status === 401)) throw new PageHttpError(page.status)
     try {
-      const final = browserWorkspaceUrl(page.url)
-      if (!final || !browserWorkspaceAllowsRedirect(requested.href, final.href)) {
-        await assertWebsiteAuth(page)
-        return { initialized: true, url: browserWorkspaceDisplayUrl(page.url), message: '网页已跳转，如需读取请调用网页快照工具。' }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const currentPage = workspace.current()
+        if (!currentPage || currentPage.id !== page.id) throw new BrowserWorkspaceActionDenied('活动标签页已变化，请重新读取页面。')
+        const final = browserWorkspaceUrl(currentPage.url)
+        if (!final || !browserWorkspaceAllowsRedirect(requested.href, final.href)) {
+          await assertWebsiteAuth(currentPage)
+          return { initialized: true, url: browserWorkspaceDisplayUrl(currentPage.url), message: '网页已跳转，如需读取请调用网页快照工具。' }
+        }
+        try {
+          return await snapshot(currentPage, signal)
+        } catch (readError) {
+          const transient = !(readError instanceof BrowserWorkspaceWebsiteAuthRequired) &&
+            !(readError instanceof BrowserWorkspacePolicyDenied) &&
+            (readError instanceof BrowserWorkspaceActionDenied || readError instanceof BrowserOperationDenied) &&
+            /已变化/.test(readError.message)
+          if (!transient || attempt === 2 || signal.aborted) throw readError
+          for (let wait = 0; wait < 20 && !signal.aborted; wait++) {
+            const tabState = workspace.state().tabs.find(tab => tab.id === page.id)
+            if (!tabState?.loading && wait > 0) break
+            await delay(100, undefined, { signal })
+          }
+        }
       }
       return await snapshot(page, signal)
     } catch (error) { return afterDispatchReadFailure(error, page, signal) }
@@ -899,7 +917,35 @@ export function createEmbeddedBrowserRuntime(
     catch { throw new BrowserOperationDenied('无法保存文件，请检查成果目录权限和文件名是否重复。') }
     finally { timing.publishMs = Date.now() - startedAt }
   })
-  tool('navigate_back', '返回活动标签页的上一页。', noInput, (input, signal) => interact('navigate_back', input, signal))
+  tool('navigate_back', '返回活动标签页的上一页。', noInput, async (input, signal) => {
+    const page = current()
+    if (!page.goBack) return interact('navigate_back', input, signal)
+    assertSite(page.url, page.status)
+    await connection.clearIdle()
+    await page.goBack(signal)
+    signal.throwIfAborted()
+    const after = current()
+    assertSite(after.url, after.status)
+    if (scheduled) {
+      try { await assertWebsiteAuth(after) }
+      catch (error) { return afterDispatchReadFailure(error, after, signal) }
+    }
+    const state = workspace.state()
+    const currentTab = state.tabs.find(tab => tab.id === state.activeId)
+    const receipt = { completed: true, url: currentTab?.url ?? browserWorkspaceDisplayUrl(after.url),
+      title: currentTab?.title, notice: currentTab?.notice, activeTab: state.tabs.findIndex(tab => tab.id === state.activeId),
+      switchedTab: state.activeId !== page.id, message: '请核对操作结果。' }
+    if (currentTab && !state.paused && !state.handoff) {
+      try {
+        const view = await snapshot(after, AbortSignal.any([signal, AbortSignal.timeout(2000)]))
+        return { ...receipt, observed: inlineView(view) }
+      } catch (error) {
+        if (error instanceof SiteLimited || error instanceof BrowserWorkspaceWebsiteAuthRequired) throw error
+        return { ...receipt, message: '操作已执行，请调用 browser_snapshot 读取当前页面，勿重复操作。' }
+      }
+    }
+    return receipt
+  })
   tool('click', '点击快照中的元素。优先复用 observed 正文、控件和下载提示。任务需要完整信息时按 maskedContext 匹配目标行，点击网页提供的查看按钮，核对 detailText 或弹窗。仍有掩码时只重新读取，不猜测、不重复点击或绕过验证。', z.object({ target, element: z.string().max(500).optional(),
     button: z.enum(['left', 'right', 'middle']).optional(), doubleClick: z.boolean().optional() }).strict(),
   (input, signal) => interact('click', input, signal))
@@ -936,7 +982,60 @@ export function createEmbeddedBrowserRuntime(
   })
   tool('wait_for', '等待指定页面文字出现、消失或经过一定时间。', z.object({
     text: z.string().min(1).max(500).optional(), textGone: z.string().min(1).max(500).optional(), time: z.number().min(0).max(10).optional(),
-  }).strict(), (input, signal) => interact('wait_for', input, signal))
+  }).strict(), async ({ text, textGone, time }, signal) => {
+    const startPage = current()
+    assertSite(startPage.url, startPage.status)
+    if (time !== undefined && time > 0) {
+      await delay(Math.round(time * 1000), undefined, { signal })
+    }
+    if (text || textGone) {
+      const deadline = Date.now() + 10_000
+      let matched = false
+      while (!matched) {
+        signal.throwIfAborted()
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        const active = current()
+        assertSite(active.url, active.status)
+        try {
+          const found = await waitWithSignal(active.inspect({
+            action: 'waitFor', text, textGone, timeoutMs: Math.min(4000, remaining),
+          }), signal)
+          if (found === true) { matched = true; break }
+        } catch (error) {
+          if (signal.aborted || error instanceof SiteLimited || error instanceof BrowserWorkspaceWebsiteAuthRequired) throw error
+          // Allow transient unload errors while a page redirects or reloads during wait_for.
+          if (!workspace.current()) throw new BrowserOperationDenied('当前标签页已关闭，请重新打开网页。')
+        }
+        const pauseMs = Math.min(200, deadline - Date.now())
+        if (pauseMs <= 0) break
+        await delay(pauseMs, undefined, { signal })
+      }
+      if (!matched) throw new BrowserOperationDenied(text ? '未等到指定文字出现，请核对当前页面。' : '指定文字仍未消失，请核对当前页面。')
+    }
+    signal.throwIfAborted()
+    const after = current()
+    assertSite(after.url, after.status)
+    if (scheduled) {
+      try { await assertWebsiteAuth(after) }
+      catch (error) { return afterDispatchReadFailure(error, after, signal) }
+    }
+    const state = workspace.state()
+    const currentTab = state.tabs.find(tab => tab.id === state.activeId)
+    const receipt = { completed: true, url: currentTab?.url ?? browserWorkspaceDisplayUrl(after.url),
+      title: currentTab?.title, notice: currentTab?.notice, activeTab: state.tabs.findIndex(tab => tab.id === state.activeId),
+      switchedTab: state.activeId !== startPage.id, message: '请核对操作结果。' }
+    if (currentTab && !state.paused && !state.handoff) {
+      try {
+        const view = await snapshot(after, AbortSignal.any([signal, AbortSignal.timeout(1500)]))
+        return { ...receipt, observed: inlineView(view) }
+      } catch (error) {
+        if (error instanceof SiteLimited || error instanceof BrowserWorkspaceWebsiteAuthRequired) throw error
+        return { ...receipt, message: '等待已结束，请调用 browser_snapshot 读取当前页面。' }
+      }
+    }
+    return receipt
+  })
   tool('scroll', '滚动指定网页容器。', z.object({
     container: selector, direction: z.enum(['up', 'down']).optional(),
   }).strict(), async (input, signal) => { const page = current(); assertSite(page.url, page.status); return (await session(page, signal)).extension({ action: 'scroll', ...input }) })
@@ -1027,10 +1126,16 @@ export function createEmbeddedBrowserRuntime(
     tool('take_screenshot', '将活动网页截图保存为当前对话成果。', noInput, async (_, signal) => {
       const page = current()
       assertSite(page.url, page.status)
-      const mcp = await session(page, signal)
-      const image = (await mcp.call('take_screenshot', { type: 'png' })).find(item => item.type === 'image')
-      if (!image) throw new Error('Screenshot unavailable')
-      const bytes = Buffer.from(image.data, 'base64')
+      let bytes = page.screenshot ? await page.screenshot(signal).catch(error => {
+        if (signal.aborted || error instanceof BrowserWorkspaceActionDenied) throw error
+        return new Uint8Array(0)
+      }) : undefined
+      if (!bytes?.length) {
+        const mcp = await session(page, signal)
+        const image = (await mcp.call('take_screenshot', { type: 'png' })).find(item => item.type === 'image')
+        if (!image) throw new Error('Screenshot unavailable')
+        bytes = Buffer.from(image.data, 'base64')
+      }
       return store.save('网页截图', bytes, 'png', signal)
     })
   }
