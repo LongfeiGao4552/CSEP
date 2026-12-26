@@ -12,6 +12,8 @@ import {
   type VirtualDesktopAction,
   type VirtualDesktopConfig,
   type VirtualDesktopDiagnostics,
+  type VirtualDesktopUiElement,
+  type VirtualDesktopUiSnapshot,
 } from '../../../src/shared/virtual-desktop'
 import {
   VirtualDesktopCredentialRequiredError,
@@ -326,12 +328,15 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
   }
 
   async captureFrame(signal?: AbortSignal, options?: VirtualDesktopCaptureOptions): Promise<VirtualDesktopCapturedFrame> {
+    const targetW = options?.targetWidth ?? this.dimensions.width
+    const targetH = options?.targetHeight ?? this.dimensions.height
     const raw = await this.rpc({
       cmd: 'screenshot',
-      width: this.dimensions.width,
-      height: this.dimensions.height,
+      width: targetW,
+      height: targetH,
       ...(typeof options?.quality === 'number' ? { quality: options.quality } : {}),
       ...(options?.knownHash ? { knownHash: options.knownHash } : {}),
+      ...(options?.crop ? { crop: options.crop } : {}),
     }, 10_000, signal) as Record<string, unknown>
     if (raw?.unchanged === true) {
       return {
@@ -340,12 +345,50 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
       }
     }
     return {
-      width: typeof raw?.width === 'number' ? raw.width : this.dimensions.width,
-      height: typeof raw?.height === 'number' ? raw.height : this.dimensions.height,
+      width: typeof raw?.width === 'number' ? raw.width : targetW,
+      height: typeof raw?.height === 'number' ? raw.height : targetH,
       mimeType: raw?.mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
       data: typeof raw?.data === 'string' ? raw.data : '',
       capturedAt: typeof raw?.capturedAt === 'number' ? raw.capturedAt : Date.now(),
       ...(typeof raw?.hash === 'string' ? { hash: raw.hash } : {}),
+    }
+  }
+
+  async inspectUiElements(signal?: AbortSignal): Promise<VirtualDesktopUiSnapshot | null> {
+    try {
+      const raw = await this.rpc({ cmd: 'ui_tree' }, 2500, signal) as Record<string, unknown>
+      if (!raw || !Array.isArray(raw.elements)) return null
+      const elements: VirtualDesktopUiElement[] = []
+      for (const item of raw.elements) {
+        if (!item || typeof item !== 'object') continue
+        const rec = item as Record<string, unknown>
+        const role = typeof rec.role === 'string' ? rec.role.trim() : ''
+        const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+        const x = typeof rec.x === 'number' ? Math.round(rec.x) : -1
+        const y = typeof rec.y === 'number' ? Math.round(rec.y) : -1
+        const width = typeof rec.width === 'number' ? Math.max(1, Math.round(rec.width)) : 0
+        const height = typeof rec.height === 'number' ? Math.max(1, Math.round(rec.height)) : 0
+        if (!role || x < 0 || y < 0 || width <= 0 || height <= 0) continue
+        elements.push({
+          id: `e${elements.length + 1}`,
+          role,
+          name,
+          x,
+          y,
+          width,
+          height,
+          ...(typeof rec.value === 'string' && rec.value ? { value: rec.value } : {}),
+          ...(typeof rec.enabled === 'boolean' ? { enabled: rec.enabled } : {}),
+        })
+      }
+      return {
+        ...(typeof raw.windowTitle === 'string' && raw.windowTitle ? { windowTitle: raw.windowTitle } : {}),
+        ...(typeof raw.processName === 'string' && raw.processName ? { processName: raw.processName } : {}),
+        elements,
+        ...(raw.truncated === true ? { truncated: true } : {}),
+      }
+    } catch {
+      return null
     }
   }
 

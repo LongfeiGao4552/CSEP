@@ -296,3 +296,20 @@ test('Windows live compilation builds and verifies real host and worker PE64 exe
   const probe = JSON.parse(stdout.trim())
   assert.equal(probe.helperCompiled, true)
 })
+
+test('macOS VirtualDesktopHelper enforces un-mirrored extended display isolation and forbids main-display fallback', async () => {
+  const swiftSrc = await readFile(resolve(root, 'native/macos-virtual-desktop/VirtualDesktopHelper.swift'), 'utf8')
+  // Must never silently fall back to the physical primary display when ScreenCaptureKit misses the virtual display.
+  assert.doesNotMatch(swiftSrc, /\?\?\s*content\.displays\.first/)
+  // Must explicitly break display mirroring and place the virtual display at a disjoint extended origin.
+  assert.match(swiftSrc, /CGConfigureDisplayMirrorOfDisplay\s*\(\s*config,\s*displayId,\s*kCGNullDirectDisplay\s*\)/)
+  assert.match(swiftSrc, /CGConfigureDisplayOrigin\s*\(\s*config,\s*displayId,/)
+  assert.match(swiftSrc, /CGCompleteDisplayConfiguration\s*\(\s*config,\s*\.forSession\s*\)/)
+  assert.match(swiftSrc, /CGDisplayIsInMirrorSet/)
+  assert.match(swiftSrc, /!vBounds\.intersects\(mainBounds\)/)
+  // Must keep top-level bridge binding private (Swift 5 access control against private VirtualDisplayBridge).
+  assert.match(swiftSrc, /^private let bridge = VirtualDisplayBridge\(\)/m)
+  // Must protect host app PIDs and main display during shutdown cleanup.
+  assert.match(swiftSrc, /protectedHostPids\(\)/)
+  assert.match(swiftSrc, /bounds\.contains\(center\)\s*&&\s*!mainBounds\.contains\(center\)/)
+})

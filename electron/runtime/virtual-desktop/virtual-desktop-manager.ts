@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { logger } from '../../common/logger'
 import { describeError, redactText } from '../../common/redact'
 import {
+  VIRTUAL_DESKTOP_MAX_SEQUENCE_STEPS,
   defaultVirtualDesktopConfig,
   describeVirtualDesktopAction,
   findBlockedLaunchArg,
@@ -13,10 +14,15 @@ import {
   type VirtualDesktopCommand,
   type VirtualDesktopCommandResponse,
   type VirtualDesktopConfig,
+  type VirtualDesktopCropRect,
   type VirtualDesktopDiagnostics,
   type VirtualDesktopFrame,
+  type VirtualDesktopScreenshotDetail,
+  type VirtualDesktopScreenshotOptions,
   type VirtualDesktopState,
   type VirtualDesktopStatus,
+  type VirtualDesktopUiElement,
+  type VirtualDesktopUiSnapshot,
 } from '../../../src/shared/virtual-desktop'
 import {
   VirtualDesktopBlockedError,
@@ -24,13 +30,28 @@ import {
   VirtualDesktopCredentialRequiredError,
   VirtualDesktopStopped,
   type VirtualDesktopAgent,
+  type VirtualDesktopCaptureOptions,
   type VirtualDesktopDriver,
+  type VirtualDesktopObservation,
   type VirtualDesktopRuntimePort,
   type VirtualDesktopSettingsPort,
 } from '../../domain/virtual-desktop'
 import { LocalVirtualDesktopStreamServer } from './local-stream-server'
 
 const log = logger.child('virtual-desktop')
+
+const STANDARD_MAX_WIDTH = 1024
+const STANDARD_JPEG_QUALITY = 62
+const HIGH_JPEG_QUALITY = 86
+const CROP_JPEG_QUALITY = 88
+const SEQUENCE_STEP_SETTLE_MS = 90
+const FILL_FOCUS_SETTLE_MS = 60
+
+function safeUiText(value: string | undefined, maxLength: number): string | undefined {
+  if (!value) return undefined
+  const redacted = redactText(value, maxLength)
+  return redacted.length <= maxLength ? redacted : redacted.slice(0, maxLength)
+}
 
 interface PauseBarrier {
   promise: Promise<boolean>
@@ -63,6 +84,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   private status: VirtualDesktopStatus = 'disabled'
   private width: number = this.config.width
   private height: number = this.config.height
+  private activeCoordWidth: number = this.config.width
+  private activeCoordHeight: number = this.config.height
+  private lastNativeUiSnapshot: VirtualDesktopUiSnapshot | null = null
   private activeTaskId: string | null = null
   private currentActivity: string | null = null
   private handoffReason: string | null = null
@@ -95,6 +119,8 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     this.hasSavedCredential = stored.hasSavedCredential
     this.width = stored.config.width
     this.height = stored.config.height
+    this.activeCoordWidth = stored.config.width
+    this.activeCoordHeight = stored.config.height
     this.status = this.options.driver.platform === 'unsupported'
       ? 'disabled'
       : stored.config.enabled ? 'idle' : 'disabled'
@@ -179,6 +205,10 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         this.config = nextConfig
         this.width = nextConfig.width
         this.height = nextConfig.height
+        if (!this.connected) {
+          this.activeCoordWidth = nextConfig.width
+          this.activeCoordHeight = nextConfig.height
+        }
         this.errorMessage = null
 
         if (disabledNow || modeOrSizeChanged) {
@@ -394,7 +424,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     return {
       get width() { return readWidth() },
       get height() { return readHeight() },
-      screenshot: async (callSignal?: AbortSignal) => {
+      screenshot: async (callSignal?: AbortSignal, options?: VirtualDesktopScreenshotOptions) => {
         const opSignal = combinedSignal(callSignal)
         opSignal.throwIfAborted()
         this.claimTask(taskId, turnAbort)
@@ -402,12 +432,11 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         await this.ensureConnected(taskId, opSignal)
         opSignal.throwIfAborted()
         this.status = 'running'
-        this.currentActivity = '截取虚拟桌面画面'
+        this.currentActivity = options?.crop ? '放大查看虚拟桌面区域' : '截取虚拟桌面画面'
         this.notify()
-        const frame = await this.enqueueOp(() => this.captureInternal(opSignal))
-        return { frame, state: this.buildState() }
+        return this.enqueueOp(() => this.captureObservationInternal(opSignal, options))
       },
-      act: async (action: VirtualDesktopAction, callSignal?: AbortSignal) => {
+      act: async (action: VirtualDesktopAction, callSignal?: AbortSignal, options?: VirtualDesktopScreenshotOptions) => {
         const opSignal = combinedSignal(callSignal)
         opSignal.throwIfAborted()
         this.claimTask(taskId, turnAbort)
@@ -417,17 +446,80 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         opSignal.throwIfAborted()
         this.status = 'running'
         this.currentActivity = describeVirtualDesktopAction(action)
-        this.trackCursor(action)
         this.notify()
         log.info('virtual desktop action', { taskId, action: action.action })
-        const frame = await this.enqueueOp(async () => {
-          await this.options.driver.performAction(action, opSignal)
+        return this.enqueueOp(async () => {
+          await this.executeSingleStep(action, opSignal)
           if (action.action !== 'wait' && this.settleMs > 0) {
             await delay(this.settleMs, undefined, { signal: opSignal })
           }
-          return this.captureInternal(opSignal)
+          return this.captureObservationInternal(opSignal, options)
         })
-        return { frame, state: this.buildState() }
+      },
+      actSequence: async (
+        steps: readonly VirtualDesktopAction[],
+        callSignal?: AbortSignal,
+        options?: VirtualDesktopScreenshotOptions,
+      ) => {
+        const opSignal = combinedSignal(callSignal)
+        opSignal.throwIfAborted()
+        this.claimTask(taskId, turnAbort)
+        if (!Array.isArray(steps) || steps.length === 0 || steps.length > VIRTUAL_DESKTOP_MAX_SEQUENCE_STEPS) {
+          throw new Error(`批量操作步数必须在 1 到 ${VIRTUAL_DESKTOP_MAX_SEQUENCE_STEPS} 之间。`)
+        }
+        for (const step of steps) {
+          this.assertActionAllowed(step)
+        }
+        await waitIfPaused(opSignal)
+        await this.ensureConnected(taskId, opSignal)
+        opSignal.throwIfAborted()
+        log.info('virtual desktop action sequence', { taskId, steps: steps.length })
+        let completedSteps = 0
+        for (let i = 0; i < steps.length; i++) {
+          opSignal.throwIfAborted()
+          await waitIfPaused(opSignal)
+          opSignal.throwIfAborted()
+          const step = steps[i]
+          this.status = 'running'
+          this.currentActivity = describeVirtualDesktopAction(step)
+          this.notify()
+          try {
+            await this.enqueueOp(() => this.executeSingleStep(step, opSignal))
+          } catch (error) {
+            if (
+              error instanceof VirtualDesktopStopped ||
+              error instanceof VirtualDesktopBlockedError ||
+              error instanceof VirtualDesktopBusyError ||
+              opSignal.aborted
+            ) {
+              throw error
+            }
+            const msg = error instanceof Error ? error.message : String(error)
+            throw new Error(`批量操作第 ${i + 1}/${steps.length} 步失败：${msg}`)
+          }
+          completedSteps = i + 1
+          if (i < steps.length - 1) {
+            const pacingMs = step.action === 'wait' || step.action === 'move'
+              ? 0
+              : Math.min(this.settleMs, SEQUENCE_STEP_SETTLE_MS)
+            if (pacingMs > 0) {
+              await delay(pacingMs, undefined, { signal: opSignal })
+            }
+          }
+        }
+        const lastStep = steps[steps.length - 1]
+        if (lastStep.action !== 'wait' && this.settleMs > 0) {
+          await delay(this.settleMs, undefined, { signal: opSignal })
+        }
+        opSignal.throwIfAborted()
+        await waitIfPaused(opSignal)
+        opSignal.throwIfAborted()
+        const observation = await this.enqueueOp(() => this.captureObservationInternal(opSignal, options))
+        return {
+          ...observation,
+          completedSteps,
+          totalSteps: steps.length,
+        }
       },
       requestHandoff: async (reason: string, callSignal?: AbortSignal) => {
         const opSignal = combinedSignal(callSignal)
@@ -467,8 +559,13 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         this.status = 'running'
         this.currentActivity = '人工已完成处理，刷新画面'
         this.notify()
-        const frame = await this.enqueueOp(() => this.captureInternal(opSignal))
-        return { resumed: true, frame, note: '用户已完成人工操作并交还控制权，请根据最新虚拟桌面截图核对状态后再继续。' }
+        const observation = await this.enqueueOp(() => this.captureObservationInternal(opSignal))
+        return {
+          resumed: true,
+          frame: observation.frame,
+          ...(observation.ui ? { ui: observation.ui } : {}),
+          note: '用户已完成人工操作并交还控制权，请根据最新虚拟桌面截图核对状态后再继续。',
+        }
       },
     }
   }
@@ -556,6 +653,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         }
         this.width = info.width
         this.height = info.height
+        this.activeCoordWidth = info.width
+        this.activeCoordHeight = info.height
+        this.lastNativeUiSnapshot = null
         this.connected = true
         this.authPrompt = null
         await this.ensureStreamServer()
@@ -620,7 +720,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
 
   private async captureMaybeUnchanged(
     signal?: AbortSignal,
-    options?: { quality?: number; knownHash?: string },
+    options?: VirtualDesktopCaptureOptions,
   ): Promise<{ unchanged: true } | { unchanged: false; frame: VirtualDesktopFrame }> {
     const raw = await this.options.driver.captureFrame(signal, options)
     if (raw.unchanged === true) return { unchanged: true }
@@ -633,20 +733,285 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       ...(raw.hash ? { hash: raw.hash } : {}),
       sequence: ++this.frameSequence,
     }
-    this.lastFrame = frame
-    if (this.streamServer && frame.mimeType === 'image/jpeg' && frame.data) {
-      this.streamServer.pushFrame(frame.width, frame.height, Buffer.from(frame.data, 'base64'))
+    const isNativeFullFrame = !options?.crop && frame.width === this.width && frame.height === this.height
+    if (isNativeFullFrame) {
+      this.lastFrame = frame
+      if (!this.driverStreamActive && this.streamServer && frame.mimeType === 'image/jpeg' && frame.data) {
+        this.streamServer.pushFrame(frame.width, frame.height, Buffer.from(frame.data, 'base64'))
+      }
     }
     return { unchanged: false, frame }
   }
 
-  private async captureInternal(signal?: AbortSignal): Promise<VirtualDesktopFrame> {
-    const result = await this.captureMaybeUnchanged(signal, { quality: 80 })
+  private async captureInternal(
+    signal?: AbortSignal,
+    options?: VirtualDesktopCaptureOptions,
+  ): Promise<VirtualDesktopFrame> {
+    const result = await this.captureMaybeUnchanged(signal, options ?? { quality: 80 })
     if (result.unchanged) {
-      if (this.lastFrame) return this.lastFrame
+      if (this.lastFrame && !options?.crop) return this.lastFrame
       throw new Error('无法获取虚拟桌面画面。')
     }
     return result.frame
+  }
+
+  private computeTierDimensions(detail: VirtualDesktopScreenshotDetail): { width: number; height: number; quality: number } {
+    if (detail === 'high') {
+      return { width: this.width, height: this.height, quality: HIGH_JPEG_QUALITY }
+    }
+    const width = Math.min(this.width, STANDARD_MAX_WIDTH)
+    const height = Math.max(32, Math.round(this.height * (width / Math.max(1, this.width))))
+    return { width, height, quality: STANDARD_JPEG_QUALITY }
+  }
+
+  private clampCropRect(crop: VirtualDesktopCropRect, boundW: number, boundH: number): VirtualDesktopCropRect {
+    const safeBoundW = Math.max(32, boundW)
+    const safeBoundH = Math.max(32, boundH)
+    const w = Math.max(32, Math.min(Math.round(crop.width), safeBoundW))
+    const h = Math.max(32, Math.min(Math.round(crop.height), safeBoundH))
+    const x = Math.max(0, Math.min(Math.round(crop.x), Math.max(0, safeBoundW - w)))
+    const y = Math.max(0, Math.min(Math.round(crop.y), Math.max(0, safeBoundH - h)))
+    return { x, y, width: w, height: h }
+  }
+
+  private sanitizeNativeUiSnapshot(snapshot: VirtualDesktopUiSnapshot): VirtualDesktopUiSnapshot {
+    return {
+      ...(snapshot.windowTitle ? { windowTitle: safeUiText(snapshot.windowTitle, 160) } : {}),
+      ...(snapshot.processName ? { processName: safeUiText(snapshot.processName, 80) } : {}),
+      elements: snapshot.elements.map(el => ({
+        id: el.id,
+        role: el.role,
+        name: safeUiText(el.name, 120) ?? '',
+        x: Math.max(0, Math.min(this.width, Math.round(el.x))),
+        y: Math.max(0, Math.min(this.height, Math.round(el.y))),
+        width: Math.max(1, Math.min(this.width, Math.round(el.width))),
+        height: Math.max(1, Math.min(this.height, Math.round(el.height))),
+        ...(el.value ? { value: safeUiText(el.value, 120) } : {}),
+        ...(typeof el.enabled === 'boolean' ? { enabled: el.enabled } : {}),
+      })),
+      ...(snapshot.truncated ? { truncated: true } : {}),
+    }
+  }
+
+  private projectUiSnapshot(
+    nativeSnapshot: VirtualDesktopUiSnapshot,
+    logicalCrop?: VirtualDesktopCropRect,
+  ): VirtualDesktopUiSnapshot {
+    const scaleX = this.activeCoordWidth / Math.max(1, this.width)
+    const scaleY = this.activeCoordHeight / Math.max(1, this.height)
+    const clamp = (val: number, min: number, max: number) => Math.max(min, Math.min(max, Math.round(val)))
+    const elements: VirtualDesktopUiElement[] = []
+    for (const el of nativeSnapshot.elements) {
+      const x = clamp(el.x * scaleX, 0, this.activeCoordWidth)
+      const y = clamp(el.y * scaleY, 0, this.activeCoordHeight)
+      const w = clamp(el.width * scaleX, 1, this.activeCoordWidth)
+      const h = clamp(el.height * scaleY, 1, this.activeCoordHeight)
+      if (logicalCrop) {
+        const insideX = x >= logicalCrop.x && x <= logicalCrop.x + logicalCrop.width
+        const insideY = y >= logicalCrop.y && y <= logicalCrop.y + logicalCrop.height
+        if (!insideX || !insideY) continue
+      }
+      elements.push({
+        id: el.id,
+        role: el.role,
+        name: el.name,
+        x,
+        y,
+        width: w,
+        height: h,
+        ...(el.value ? { value: el.value } : {}),
+        ...(typeof el.enabled === 'boolean' ? { enabled: el.enabled } : {}),
+      })
+    }
+    return {
+      ...(nativeSnapshot.windowTitle ? { windowTitle: nativeSnapshot.windowTitle } : {}),
+      ...(nativeSnapshot.processName ? { processName: nativeSnapshot.processName } : {}),
+      elements,
+      ...(nativeSnapshot.truncated ? { truncated: true } : {}),
+    }
+  }
+
+  private async captureObservationInternal(
+    opSignal: AbortSignal,
+    options?: VirtualDesktopScreenshotOptions,
+  ): Promise<VirtualDesktopObservation> {
+    const hasCrop = Boolean(options?.crop)
+    const detail: VirtualDesktopScreenshotDetail = hasCrop ? 'high' : (options?.detail ?? 'standard')
+    let logicalCrop: VirtualDesktopCropRect | undefined
+    let captureOpts: VirtualDesktopCaptureOptions
+
+    if (options?.crop) {
+      logicalCrop = this.clampCropRect(options.crop, this.activeCoordWidth, this.activeCoordHeight)
+      const scaleX = this.width / Math.max(1, this.activeCoordWidth)
+      const scaleY = this.height / Math.max(1, this.activeCoordHeight)
+      const nativeCrop = this.clampCropRect({
+        x: Math.round(logicalCrop.x * scaleX),
+        y: Math.round(logicalCrop.y * scaleY),
+        width: Math.round(logicalCrop.width * scaleX),
+        height: Math.round(logicalCrop.height * scaleY),
+      }, this.width, this.height)
+      captureOpts = {
+        quality: CROP_JPEG_QUALITY,
+        crop: nativeCrop,
+        targetWidth: nativeCrop.width,
+        targetHeight: nativeCrop.height,
+      }
+    } else {
+      const tier = this.computeTierDimensions(detail)
+      captureOpts = {
+        quality: tier.quality,
+        targetWidth: tier.width,
+        targetHeight: tier.height,
+      }
+    }
+
+    const frame = await this.captureInternal(opSignal, captureOpts)
+    if (!hasCrop && frame.width > 0 && frame.height > 0) {
+      this.activeCoordWidth = frame.width
+      this.activeCoordHeight = frame.height
+    }
+
+    let ui: VirtualDesktopUiSnapshot | null = null
+    if (options?.includeElements !== false && this.options.driver.inspectUiElements) {
+      const rawUi = await this.options.driver.inspectUiElements(opSignal).catch(() => null)
+      if (rawUi) {
+        this.lastNativeUiSnapshot = this.sanitizeNativeUiSnapshot(rawUi)
+        ui = this.projectUiSnapshot(this.lastNativeUiSnapshot, logicalCrop)
+      }
+    }
+
+    return {
+      frame,
+      state: this.buildState(),
+      detail,
+      desktopWidth: this.width,
+      desktopHeight: this.height,
+      coordWidth: this.activeCoordWidth,
+      coordHeight: this.activeCoordHeight,
+      ...(logicalCrop ? { crop: logicalCrop } : {}),
+      ...(ui ? { ui } : {}),
+    }
+  }
+
+  private scaleCoordX(x: number): number {
+    if (this.activeCoordWidth === this.width || this.activeCoordWidth <= 0) {
+      return Math.max(0, Math.min(this.width, Math.round(x)))
+    }
+    return Math.max(0, Math.min(this.width, Math.round((x * this.width) / this.activeCoordWidth)))
+  }
+
+  private scaleCoordY(y: number): number {
+    if (this.activeCoordHeight === this.height || this.activeCoordHeight <= 0) {
+      return Math.max(0, Math.min(this.height, Math.round(y)))
+    }
+    return Math.max(0, Math.min(this.height, Math.round((y * this.height) / this.activeCoordHeight)))
+  }
+
+  private scaleActionToNative(action: VirtualDesktopAction): VirtualDesktopAction {
+    switch (action.action) {
+      case 'click':
+      case 'mouse_down':
+      case 'mouse_up':
+      case 'double_click':
+      case 'right_click':
+      case 'move':
+      case 'scroll':
+        return { ...action, x: this.scaleCoordX(action.x), y: this.scaleCoordY(action.y) }
+      case 'drag':
+        return {
+          ...action,
+          fromX: this.scaleCoordX(action.fromX),
+          fromY: this.scaleCoordY(action.fromY),
+          toX: this.scaleCoordX(action.toX),
+          toY: this.scaleCoordY(action.toY),
+        }
+      default:
+        return action
+    }
+  }
+
+  private findMatchingUiElement(
+    snapshot: VirtualDesktopUiSnapshot | null,
+    query: { elementId?: string; name?: string; role?: string },
+    allowIdMatch: boolean,
+  ): VirtualDesktopUiElement | undefined {
+    if (!snapshot || snapshot.elements.length === 0) return undefined
+    const targetId = allowIdMatch ? query.elementId?.trim().toLowerCase() : undefined
+    if (targetId) {
+      const byId = snapshot.elements.find(el => el.id.toLowerCase() === targetId)
+      if (byId) return byId
+    }
+    const targetName = query.name?.trim().toLowerCase()
+    if (!targetName) return undefined
+    const targetRole = query.role?.trim().toLowerCase()
+    const roleMatches = (el: VirtualDesktopUiElement) =>
+      !targetRole || el.role.toLowerCase() === targetRole || el.role.toLowerCase().includes(targetRole)
+    const sortByEnabled = (list: VirtualDesktopUiElement[]) =>
+      [...list].sort((a, b) => Number(b.enabled !== false) - Number(a.enabled !== false))
+    const exact = sortByEnabled(snapshot.elements.filter(el => roleMatches(el) && el.name.trim().toLowerCase() === targetName))
+    if (exact.length > 0) return exact[0]
+    const partial = sortByEnabled(snapshot.elements.filter(el => roleMatches(el) && el.name.trim().toLowerCase().includes(targetName)))
+    return partial[0]
+  }
+
+  private async resolveNativeUiElement(
+    query: { elementId?: string; name?: string; role?: string },
+    opSignal: AbortSignal,
+  ): Promise<VirtualDesktopUiElement> {
+    const cached = this.findMatchingUiElement(this.lastNativeUiSnapshot, query, true)
+    if (cached) return cached
+    if (query.name?.trim() && this.options.driver.inspectUiElements) {
+      const fresh = await this.options.driver.inspectUiElements(opSignal).catch(() => null)
+      if (fresh) {
+        this.lastNativeUiSnapshot = this.sanitizeNativeUiSnapshot(fresh)
+        const matched = this.findMatchingUiElement(this.lastNativeUiSnapshot, query, false)
+        if (matched) return matched
+      }
+    }
+    const label = safeUiText(query.elementId || query.name || '', 60) ?? ''
+    const count = this.lastNativeUiSnapshot?.elements.length ?? 0
+    throw new Error(
+      count > 0
+        ? `未在当前窗口控件树中找到目标控件「${label}」（当前可见 ${count} 个控件），请先查看最新截图或改用像素坐标操作。`
+        : `未在当前窗口读取到匹配控件「${label}」，请改用截图坐标操作。`,
+    )
+  }
+
+  private async executeSingleStep(action: VirtualDesktopAction, opSignal: AbortSignal): Promise<void> {
+    if (action.action === 'click_element') {
+      const el = await this.resolveNativeUiElement(action, opSignal)
+      const nativeAction: VirtualDesktopAction = action.doubleClick
+        ? { action: 'double_click', x: el.x, y: el.y }
+        : action.button === 'right'
+          ? { action: 'right_click', x: el.x, y: el.y }
+          : { action: 'click', x: el.x, y: el.y, ...(action.button ? { button: action.button } : {}) }
+      this.trackCursor(nativeAction)
+      await this.options.driver.performAction(nativeAction, opSignal)
+      return
+    }
+    if (action.action === 'fill_element') {
+      const el = await this.resolveNativeUiElement(action, opSignal)
+      const focusClick: VirtualDesktopAction = { action: 'click', x: el.x, y: el.y, button: 'left' }
+      this.trackCursor(focusClick)
+      await this.options.driver.performAction(focusClick, opSignal)
+      const focusSettleMs = Math.min(this.settleMs, FILL_FOCUS_SETTLE_MS)
+      if (focusSettleMs > 0) {
+        await delay(focusSettleMs, undefined, { signal: opSignal })
+      }
+      if (action.clear !== false) {
+        const selectAllKey = this.options.driver.platform === 'darwin' ? 'cmd' : 'ctrl'
+        await this.options.driver.performAction({ action: 'hotkey', keys: [selectAllKey, 'a'] }, opSignal)
+        await this.options.driver.performAction({ action: 'press_key', key: 'Backspace' }, opSignal)
+      }
+      await this.options.driver.performAction({ action: 'type_text', text: action.text }, opSignal)
+      if (action.submit === true) {
+        await this.options.driver.performAction({ action: 'press_key', key: 'Enter' }, opSignal)
+      }
+      return
+    }
+    const nativeAction = this.scaleActionToNative(action)
+    this.trackCursor(nativeAction)
+    await this.options.driver.performAction(nativeAction, opSignal)
   }
 
   private async stopSession(reason?: Error): Promise<void> {
@@ -668,6 +1033,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     }
     this.connected = false
     this.lastFrame = null
+    this.lastNativeUiSnapshot = null
+    this.activeCoordWidth = this.width
+    this.activeCoordHeight = this.height
     this.stopDriverStream()
     const streamServer = this.streamServer
     this.streamServer = null
@@ -735,6 +1103,9 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     if (this.status !== 'takeover' && this.status !== 'handoff') {
       throw new Error('请先点击「接管操作」再手动操作虚拟桌面。')
     }
+    if (event.action === 'click_element' || event.action === 'fill_element') {
+      throw new Error('人工手动操作请直接在虚拟桌面画面中点击或输入。')
+    }
     this.assertActionAllowed(event)
     this.trackCursor(event)
     if (this.options.driver.sendFastInput && event.action !== 'launch_app') {
@@ -749,6 +1120,12 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   }
 
   private assertActionAllowed(action: VirtualDesktopAction): void {
+    if (action.action === 'click_element' || action.action === 'fill_element') {
+      if (!action.elementId?.trim() && !action.name?.trim()) {
+        throw new Error('控件定位操作必须提供 elementId 或 name。')
+      }
+      return
+    }
     if (action.action !== 'launch_app') return
     const unsafeReason = findUnsafeLaunchReason(action.target, action.args)
     if (unsafeReason) throw new Error(unsafeReason)

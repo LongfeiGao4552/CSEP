@@ -9,11 +9,14 @@ export const VIRTUAL_DESKTOP_MAX_HEIGHT = 1200
 
 export const VIRTUAL_DESKTOP_SCREENSHOT_TOOL = 'virtual_desktop_screenshot'
 export const VIRTUAL_DESKTOP_ACTION_TOOL = 'virtual_desktop_action'
+export const VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL = 'virtual_desktop_action_sequence'
 export const VIRTUAL_DESKTOP_HANDOFF_TOOL = 'virtual_desktop_handoff'
+export const VIRTUAL_DESKTOP_MAX_SEQUENCE_STEPS = 12
 
 export const VIRTUAL_DESKTOP_TOOLS = [
   VIRTUAL_DESKTOP_SCREENSHOT_TOOL,
   VIRTUAL_DESKTOP_ACTION_TOOL,
+  VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL,
   VIRTUAL_DESKTOP_HANDOFF_TOOL,
 ] as const
 
@@ -164,6 +167,45 @@ const coordX = z.number().int().min(0).max(VIRTUAL_DESKTOP_MAX_WIDTH)
 const coordY = z.number().int().min(0).max(VIRTUAL_DESKTOP_MAX_HEIGHT)
 const keyName = z.string().trim().min(1).max(32)
 
+export const virtualDesktopScreenshotDetailSchema = z.enum(['standard', 'high'])
+export type VirtualDesktopScreenshotDetail = z.infer<typeof virtualDesktopScreenshotDetailSchema>
+
+export const virtualDesktopCropRectSchema = z.object({
+  x: coordX,
+  y: coordY,
+  width: z.number().int().min(32).max(VIRTUAL_DESKTOP_MAX_WIDTH),
+  height: z.number().int().min(32).max(VIRTUAL_DESKTOP_MAX_HEIGHT),
+}).strict()
+export type VirtualDesktopCropRect = z.infer<typeof virtualDesktopCropRectSchema>
+
+export const virtualDesktopScreenshotOptionsSchema = z.object({
+  detail: virtualDesktopScreenshotDetailSchema.optional(),
+  crop: virtualDesktopCropRectSchema.optional(),
+  includeElements: z.boolean().optional(),
+}).strict()
+export type VirtualDesktopScreenshotOptions = z.infer<typeof virtualDesktopScreenshotOptionsSchema>
+
+export const virtualDesktopUiElementSchema = z.object({
+  id: z.string().min(1).max(24),
+  role: z.string().min(1).max(32),
+  name: z.string().max(120),
+  x: coordX,
+  y: coordY,
+  width: z.number().int().min(1).max(VIRTUAL_DESKTOP_MAX_WIDTH),
+  height: z.number().int().min(1).max(VIRTUAL_DESKTOP_MAX_HEIGHT),
+  value: z.string().max(120).optional(),
+  enabled: z.boolean().optional(),
+}).strict()
+export type VirtualDesktopUiElement = z.infer<typeof virtualDesktopUiElementSchema>
+
+export const virtualDesktopUiSnapshotSchema = z.object({
+  windowTitle: z.string().max(160).optional(),
+  processName: z.string().max(80).optional(),
+  elements: z.array(virtualDesktopUiElementSchema).max(60),
+  truncated: z.boolean().optional(),
+}).strict()
+export type VirtualDesktopUiSnapshot = z.infer<typeof virtualDesktopUiSnapshotSchema>
+
 export const virtualDesktopActionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('click'), x: coordX, y: coordY, button: z.enum(['left', 'right', 'middle']).optional() }).strict(),
   z.object({ action: z.literal('double_click'), x: coordX, y: coordY }).strict(),
@@ -178,9 +220,33 @@ export const virtualDesktopActionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('hotkey'), keys: z.array(keyName).min(1).max(4) }).strict(),
   z.object({ action: z.literal('launch_app'), target: z.string().trim().min(1).max(260), args: z.array(z.string().max(512)).max(16).optional() }).strict(),
   z.object({ action: z.literal('wait'), ms: z.number().int().min(100).max(10_000) }).strict(),
+  z.object({
+    action: z.literal('click_element'),
+    elementId: z.string().trim().min(1).max(24).optional(),
+    name: z.string().trim().min(1).max(120).optional(),
+    role: z.string().trim().min(1).max(32).optional(),
+    button: z.enum(['left', 'right', 'middle']).optional(),
+    doubleClick: z.boolean().optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('fill_element'),
+    elementId: z.string().trim().min(1).max(24).optional(),
+    name: z.string().trim().min(1).max(120).optional(),
+    role: z.string().trim().min(1).max(32).optional(),
+    text: z.string().min(1).max(2000),
+    clear: z.boolean().optional(),
+    submit: z.boolean().optional(),
+  }).strict(),
 ])
 
 export type VirtualDesktopAction = z.infer<typeof virtualDesktopActionSchema>
+
+export const virtualDesktopActionSequenceSchema = z.object({
+  steps: z.array(virtualDesktopActionSchema).min(1).max(VIRTUAL_DESKTOP_MAX_SEQUENCE_STEPS),
+  detail: virtualDesktopScreenshotDetailSchema.optional(),
+  includeElements: z.boolean().optional(),
+}).strict()
+export type VirtualDesktopActionSequence = z.infer<typeof virtualDesktopActionSequenceSchema>
 
 export const virtualDesktopConfigPatchSchema = z.object({
   enabled: z.boolean().optional(),
@@ -340,5 +406,9 @@ export function describeVirtualDesktopAction(action: VirtualDesktopAction): stri
       return '正在打开应用'
     case 'wait':
       return '正在等待页面响应'
+    case 'click_element':
+      return action.doubleClick ? '正在双击控件' : action.button === 'right' ? '正在右键点击控件' : '正在点击控件'
+    case 'fill_element':
+      return '正在填写输入框'
   }
 }

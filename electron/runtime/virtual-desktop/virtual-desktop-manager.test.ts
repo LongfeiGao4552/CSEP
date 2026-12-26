@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import {
+  VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL,
   VIRTUAL_DESKTOP_ACTION_TOOL,
   VIRTUAL_DESKTOP_HANDOFF_TOOL,
   VIRTUAL_DESKTOP_SCREENSHOT_TOOL,
@@ -8,6 +9,7 @@ import {
   type VirtualDesktopAction,
   type VirtualDesktopConfig,
   type VirtualDesktopState,
+  type VirtualDesktopUiSnapshot,
 } from '../../../src/shared/virtual-desktop'
 import { trackToolProgress } from '../arrangement-tool-progress'
 import {
@@ -15,6 +17,7 @@ import {
   VirtualDesktopBusyError,
   VirtualDesktopCredentialRequiredError,
   VirtualDesktopStopped,
+  type VirtualDesktopCaptureOptions,
   type VirtualDesktopDriver,
   type VirtualDesktopSettingsPort,
 } from '../../domain/virtual-desktop'
@@ -573,5 +576,295 @@ describe('VirtualDesktopManager', () => {
     assert.deepEqual(start('6', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'launch_app', target: 'https://www.taobao.com/item?token=secret' }).toolDetail, { label: '打开虚拟桌面网页 www.taobao.com' })
     assert.deepEqual(start('7', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'launch_app', target: 'chrome' }, '打开浏览器搜索选品').toolDetail, { summary: '打开浏览器搜索选品', label: '打开虚拟桌面应用' })
     assert.deepEqual(start('8', VIRTUAL_DESKTOP_HANDOFF_TOOL, { reason: '请扫码' }).toolDetail, { label: '等待你接管虚拟桌面' })
+    assert.deepEqual(start('9', VIRTUAL_DESKTOP_SCREENSHOT_TOOL, { detail: 'high' }).toolDetail, { label: '高清查看虚拟桌面画面' })
+    assert.deepEqual(start('10', VIRTUAL_DESKTOP_SCREENSHOT_TOOL, { crop: { x: 100, y: 120, width: 200, height: 150 } }).toolDetail, { label: '放大查看虚拟桌面区域' })
+    assert.deepEqual(start('11', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'click_element', elementId: 'e2', detail: 'high' }).toolDetail, { label: '点击虚拟桌面控件' })
+    assert.deepEqual(start('12', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'click_element', name: '确认', doubleClick: true }).toolDetail, { label: '双击虚拟桌面控件' })
+    assert.deepEqual(start('13', VIRTUAL_DESKTOP_ACTION_TOOL, { action: 'fill_element', name: '搜索', text: 'secret-text' }).toolDetail, { label: '填写虚拟桌面输入框' })
+    assert.deepEqual(start('14', VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL, {
+      steps: [
+        { action: 'fill_element', elementId: 'e1', text: '敏感词' },
+        { action: 'press_key', key: 'Enter' },
+        { action: 'wait', ms: 500 },
+      ],
+    }).toolDetail, { label: '连续执行 3 步虚拟桌面操作' })
+  })
+
+  it('scales standard/high/cropped screenshots, maps AI coordinates back to native desktop pixels, and redacts UI snapshots', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const captureCalls: Array<VirtualDesktopCaptureOptions | undefined> = []
+    const performedActions: VirtualDesktopAction[] = []
+    let uiSnapshot: VirtualDesktopUiSnapshot = {
+      windowTitle: 'ERP 控制台 https://erp.internal/?token=topsecret123',
+      processName: 'chrome',
+      elements: [
+        { id: 'e1', role: 'edit', name: '搜索框', x: 640, y: 200, width: 400, height: 40, value: 'https://a.test/?api_key=abc999', enabled: true },
+        { id: 'e2', role: 'button', name: '查询', x: 1120, y: 720, width: 100, height: 40, enabled: true },
+      ],
+    }
+
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() { return { ready: true, summary: 'ready' } },
+      async start(options) { return { width: options.width, height: options.height, transport: 'in-session-pipe' } },
+      async captureFrame(_signal, options) {
+        captureCalls.push(options)
+        const w = options?.crop ? options.crop.width : (options?.targetWidth ?? 1280)
+        const h = options?.crop ? options.crop.height : (options?.targetHeight ?? 800)
+        return { width: w, height: h, mimeType: 'image/jpeg', data: Buffer.from(`${w}x${h}`).toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction(action) { performedActions.push(action) },
+      async inspectUiElements() { return uiSnapshot },
+      async stop() { return },
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-scale', abort.signal)
+    assert.ok(agent)
+
+    // Default standard tier: captures 1024x640 at quality 62 and projects UI elements into 1024x640 space
+    const standardObs = await agent.screenshot()
+    assert.equal(standardObs.detail, 'standard')
+    assert.equal(standardObs.frame.width, 1024)
+    assert.equal(standardObs.frame.height, 640)
+    assert.equal(standardObs.coordWidth, 1024)
+    assert.equal(standardObs.coordHeight, 640)
+    assert.equal(standardObs.desktopWidth, 1280)
+    assert.equal(standardObs.desktopHeight, 800)
+    assert.equal(captureCalls[0]?.quality, 62)
+    assert.equal(captureCalls[0]?.targetWidth, 1024)
+    assert.equal(captureCalls[0]?.targetHeight, 640)
+    assert.equal(standardObs.ui?.elements[0]?.x, 512)
+    assert.equal(standardObs.ui?.elements[0]?.y, 160)
+    assert.doesNotMatch(standardObs.ui?.windowTitle ?? '', /topsecret123/u)
+    assert.doesNotMatch(standardObs.ui?.elements[0]?.value ?? '', /abc999/u)
+
+    // Clicking at (512, 320) in 1024x640 space maps accurately to (640, 400) in native 1280x800 desktop
+    await agent.act({ action: 'click', x: 512, y: 320 })
+    assert.deepEqual(performedActions[0], { action: 'click', x: 640, y: 400 })
+    assert.deepEqual((await manager.getState()).lastCursor, { x: 640, y: 400 })
+
+    // Regional crop maps logical (400, 100, 240, 120) -> native (500, 125, 300, 150) at quality 88,
+    // preserves 1024x640 full-screen coord space, and filters UI elements inside the crop
+    const cropObs = await agent.screenshot(undefined, { crop: { x: 400, y: 100, width: 240, height: 120 } })
+    assert.equal(cropObs.detail, 'high')
+    assert.deepEqual(captureCalls.at(-1)?.crop, { x: 500, y: 125, width: 300, height: 150 })
+    assert.equal(captureCalls.at(-1)?.quality, 88)
+    assert.equal(cropObs.frame.width, 300)
+    assert.equal(cropObs.frame.height, 150)
+    assert.equal(cropObs.coordWidth, 1024)
+    assert.equal(cropObs.coordHeight, 640)
+    assert.deepEqual(cropObs.ui?.elements.map(e => e.id), ['e1'])
+
+    // High-res full screenshot switches active coord space to 1280x800 at quality 86
+    const highObs = await agent.screenshot(undefined, { detail: 'high' })
+    assert.equal(highObs.frame.width, 1280)
+    assert.equal(highObs.frame.height, 800)
+    assert.equal(highObs.coordWidth, 1280)
+    assert.equal(highObs.coordHeight, 800)
+    assert.equal(captureCalls.at(-1)?.quality, 86)
+
+    await agent.act({ action: 'click', x: 640, y: 400 })
+    assert.deepEqual(performedActions[1], { action: 'click', x: 640, y: 400 })
+
+    // Downscaled standard (1024x640) and cropped AI screenshots must never replace the native preview frame
+    await agent.screenshot(undefined, { detail: 'standard' })
+    const takeoverAfterStandard = await manager.command({ action: 'takeover' })
+    assert.equal(takeoverAfterStandard.frame?.width, 1280)
+    assert.equal(takeoverAfterStandard.frame?.height, 800)
+    await manager.command({ action: 'resume' })
+
+    // Silence unused-assignment lint
+    uiSnapshot = { elements: [] }
+    assert.equal(uiSnapshot.elements.length, 0)
+    await manager.stopAll()
+  })
+
+  it('resolves click_element and fill_element from UIA/AX control trees with live refresh fallback and exact native coordinates', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const performedActions: VirtualDesktopAction[] = []
+    let inspectCalls = 0
+    let currentUi: VirtualDesktopUiSnapshot = {
+      windowTitle: '采购系统',
+      elements: [
+        { id: 'e1', role: 'edit', name: '商品搜索', x: 641, y: 183, width: 320, height: 34, enabled: true },
+        { id: 'e2', role: 'button', name: '筛选', x: 960, y: 183, width: 80, height: 34, enabled: true },
+      ],
+    }
+
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() { return { ready: true, summary: 'ready' } },
+      async start(options) { return { width: options.width, height: options.height, transport: 'in-session-pipe' } },
+      async captureFrame(_signal, options) {
+        const w = options?.targetWidth ?? 1280
+        const h = options?.targetHeight ?? 800
+        return { width: w, height: h, mimeType: 'image/jpeg', data: Buffer.from('img').toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction(action) { performedActions.push(action) },
+      async inspectUiElements() {
+        inspectCalls++
+        return currentUi
+      },
+      async stop() { return },
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-ui', abort.signal)
+    assert.ok(agent)
+
+    await agent.screenshot()
+    assert.equal(inspectCalls, 1)
+
+    // fill_element by elementId hits cached exact native coordinates (641, 183) without an extra inspect call
+    await agent.act({ action: 'fill_element', elementId: 'e1', text: '笔记本电脑', clear: true, submit: true })
+    assert.deepEqual(performedActions.slice(0, 5), [
+      { action: 'click', x: 641, y: 183, button: 'left' },
+      { action: 'hotkey', keys: ['ctrl', 'a'] },
+      { action: 'press_key', key: 'Backspace' },
+      { action: 'type_text', text: '笔记本电脑' },
+      { action: 'press_key', key: 'Enter' },
+    ])
+
+    // Dynamic dialog appears with a new button not in the cached snapshot: name lookup triggers live UI refresh once
+    currentUi = {
+      windowTitle: '确认弹窗',
+      elements: [{ id: 'e1', role: 'button', name: '确认导出', x: 700, y: 480, width: 90, height: 32, enabled: true }],
+    }
+    await agent.act({ action: 'click_element', name: '确认导出', doubleClick: true })
+    assert.deepEqual(performedActions[5], { action: 'double_click', x: 700, y: 480 })
+
+    // Missing selector fields or unknown element rejects cleanly
+    await assert.rejects(
+      () => agent.act({ action: 'click_element' }),
+      /elementId 或 name/u,
+    )
+    await assert.rejects(
+      () => agent.act({ action: 'click_element', name: '不存在的按钮' }),
+      /未在当前窗口控件树中找到目标控件/u,
+    )
+
+    // Human input rejects element-selector actions
+    await manager.command({ action: 'takeover' })
+    await assert.rejects(
+      () => manager.command({ action: 'input', event: { action: 'click_element', elementId: 'e1' } }),
+      /人工手动操作/u,
+    )
+
+    await manager.stopAll()
+  })
+
+  it('executes actSequence in one capture, validates all steps up front, and pauses cleanly mid-batch on takeover', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const performedActions: VirtualDesktopAction[] = []
+    let captureCount = 0
+    let onStep1!: () => void
+    const step1Started = new Promise<void>(resolve => { onStep1 = resolve })
+    let releaseStep1!: () => void
+    const step1Gate = new Promise<void>(resolve => { releaseStep1 = resolve })
+
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() { return { ready: true, summary: 'ready' } },
+      async start(options) { return { width: options.width, height: options.height, transport: 'in-session-pipe' } },
+      async captureFrame(_signal, options) {
+        captureCount++
+        const w = options?.targetWidth ?? 1280
+        const h = options?.targetHeight ?? 800
+        return { width: w, height: h, mimeType: 'image/jpeg', data: Buffer.from(`f-${captureCount}`).toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction(action) {
+        performedActions.push(action)
+        if (action.action === 'type_text' && action.text === 'hold-step') {
+          onStep1()
+          await step1Gate
+        }
+      },
+      async inspectUiElements() {
+        return {
+          windowTitle: '搜索页',
+          elements: [{ id: 'e1', role: 'edit', name: '关键词', x: 500, y: 120, width: 280, height: 32, enabled: true }],
+        }
+      },
+      async stop() { return },
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abortA = new AbortController()
+    const abortB = new AbortController()
+    const agentA = await manager.acquireAgent('task-seq-a', abortA.signal)
+    const agentB = await manager.acquireAgent('task-seq-b', abortB.signal)
+    assert.ok(agentA && agentB)
+
+    await agentA.screenshot()
+    assert.equal(captureCount, 1)
+
+    // Pre-validation rejects a batch containing a blocked app BEFORE step 1 runs
+    await assert.rejects(
+      () => agentA.actSequence([
+        { action: 'click', x: 100, y: 100 },
+        { action: 'launch_app', target: '1Password.exe' },
+      ]),
+      VirtualDesktopBlockedError,
+    )
+    assert.equal(performedActions.length, 0)
+    assert.equal(captureCount, 1)
+
+    // Normal 3-step sequence executes all steps and takes only ONE final screenshot
+    const seqRes = await agentA.actSequence([
+      { action: 'fill_element', elementId: 'e1', text: '收纳盒', clear: false },
+      { action: 'press_key', key: 'Enter' },
+      { action: 'wait', ms: 100 },
+    ])
+    assert.equal(seqRes.completedSteps, 3)
+    assert.equal(seqRes.totalSteps, 3)
+    assert.equal(captureCount, 2)
+    assert.deepEqual(performedActions, [
+      { action: 'click', x: 500, y: 120, button: 'left' },
+      { action: 'type_text', text: '收纳盒' },
+      { action: 'press_key', key: 'Enter' },
+      { action: 'wait', ms: 100 },
+    ])
+
+    // Concurrent task B cannot run actSequence while task A owns the virtual desktop
+    await assert.rejects(
+      () => agentB.actSequence([{ action: 'wait', ms: 100 }]),
+      VirtualDesktopBusyError,
+    )
+
+    // Mid-batch takeover pauses between steps without deadlocking manual human input
+    performedActions.length = 0
+    const batchPromise = agentA.actSequence([
+      { action: 'type_text', text: 'hold-step' },
+      { action: 'press_key', key: 'Enter' },
+    ])
+    await step1Started
+    await manager.command({ action: 'takeover' })
+    releaseStep1()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    // Step 2 must not have run yet while taken over
+    assert.deepEqual(performedActions, [{ action: 'type_text', text: 'hold-step' }])
+
+    // Manual human input succeeds cleanly without deadlocking behind the paused batch
+    await manager.command({ action: 'input', event: { action: 'press_key', key: 'Tab' } })
+    assert.deepEqual(performedActions, [
+      { action: 'type_text', text: 'hold-step' },
+      { action: 'press_key', key: 'Tab' },
+    ])
+
+    // Resuming finishes step 2 and captures the single final screenshot
+    await manager.command({ action: 'resume' })
+    const resumedRes = await batchPromise
+    assert.equal(resumedRes.completedSteps, 2)
+    assert.deepEqual(performedActions, [
+      { action: 'type_text', text: 'hold-step' },
+      { action: 'press_key', key: 'Tab' },
+      { action: 'press_key', key: 'Enter' },
+    ])
+    assert.equal(captureCount, 3)
+
+    await manager.stopAll()
   })
 })

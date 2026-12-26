@@ -14,17 +14,140 @@ import UniformTypeIdentifiers
 // so no private SDK headers are needed).
 private final class VirtualDisplayBridge {
     private var displayObject: AnyObject?
+    private let displayQueue = DispatchQueue(label: "cn.longdao.csep.virtual-desktop.display", qos: .userInteractive)
     private(set) var displayId: CGDirectDisplayID = 0
     private(set) var width: Int = 1280
     private(set) var height: Int = 800
+    private(set) var lastError: String = ""
+
+    private static func onlineDisplays() -> [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success, count > 0 else {
+            return []
+        }
+        return Array(ids.prefix(Int(count)))
+    }
+
+    static func isIsolatedFromMain(_ displayId: CGDirectDisplayID) -> Bool {
+        guard displayId != 0 else { return false }
+        let mainId = CGMainDisplayID()
+        guard displayId != mainId else { return false }
+        guard CGDisplayIsOnline(displayId) != 0 else { return false }
+        if CGDisplayIsInMirrorSet(displayId) != 0 || CGDisplayMirrorsDisplay(displayId) != kCGNullDirectDisplay {
+            return false
+        }
+        let vBounds = CGDisplayBounds(displayId)
+        let mainBounds = CGDisplayBounds(mainId)
+        guard vBounds.width > 0, vBounds.height > 0 else { return false }
+        return !vBounds.intersects(mainBounds)
+    }
+
+    private static func overlapsAnyOtherDisplay(_ displayId: CGDirectDisplayID) -> Bool {
+        let vBounds = CGDisplayBounds(displayId)
+        guard vBounds.width > 0, vBounds.height > 0 else { return true }
+        let mainId = CGMainDisplayID()
+        if vBounds.intersects(CGDisplayBounds(mainId)) {
+            return true
+        }
+        for otherId in onlineDisplays() where otherId != displayId && otherId != mainId {
+            if CGDisplayMirrorsDisplay(otherId) == displayId { continue }
+            let otherBounds = CGDisplayBounds(otherId)
+            if otherBounds.width > 0, otherBounds.height > 0, vBounds.intersects(otherBounds) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func configureAsIndependentExtendedDisplay(_ displayId: CGDirectDisplayID) -> Bool {
+        let mainId = CGMainDisplayID()
+        guard displayId != 0, displayId != mainId else { return false }
+        let mainBounds = CGDisplayBounds(mainId)
+        var maxRightX = Int32(ceil(mainBounds.maxX))
+        let online = onlineDisplays()
+        for otherId in online where otherId != displayId {
+            if CGDisplayMirrorsDisplay(otherId) == displayId { continue }
+            let otherBounds = CGDisplayBounds(otherId)
+            if otherBounds.width > 0 && otherBounds.height > 0 {
+                maxRightX = max(maxRightX, Int32(ceil(otherBounds.maxX)))
+            }
+        }
+        if maxRightX <= 0 {
+            maxRightX = max(1, Int32(ceil(mainBounds.width)))
+        }
+        let originY = Int32(round(mainBounds.origin.y))
+
+        var configRef: CGDisplayConfigRef? = nil
+        guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
+            return false
+        }
+        if CGConfigureDisplayMirrorOfDisplay(config, displayId, kCGNullDirectDisplay) != .success {
+            _ = CGCancelDisplayConfiguration(config)
+            return false
+        }
+        for otherId in online where otherId != displayId {
+            if CGDisplayMirrorsDisplay(otherId) == displayId {
+                _ = CGConfigureDisplayMirrorOfDisplay(config, otherId, kCGNullDirectDisplay)
+            }
+        }
+        if CGConfigureDisplayOrigin(config, displayId, maxRightX, originY) != .success {
+            _ = CGCancelDisplayConfiguration(config)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+    }
+
+    func isIsolated() -> Bool {
+        return VirtualDisplayBridge.isIsolatedFromMain(displayId) && CGDisplayIsActive(displayId) != 0
+    }
+
+    func ensureIsolated(timeoutSeconds: Double = 1.5) -> Bool {
+        guard displayId != 0 else { return false }
+        if isIsolated() && !VirtualDisplayBridge.overlapsAnyOtherDisplay(displayId) {
+            syncLogicalDimensions()
+            return true
+        }
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if CGDisplayIsOnline(displayId) != 0 {
+                let needsConfig =
+                    CGDisplayIsInMirrorSet(displayId) != 0 ||
+                    CGDisplayMirrorsDisplay(displayId) != kCGNullDirectDisplay ||
+                    CGDisplayIsActive(displayId) == 0 ||
+                    VirtualDisplayBridge.overlapsAnyOtherDisplay(displayId)
+                if needsConfig {
+                    _ = VirtualDisplayBridge.configureAsIndependentExtendedDisplay(displayId)
+                    usleep(180_000)
+                }
+                if isIsolated() && !VirtualDisplayBridge.overlapsAnyOtherDisplay(displayId) {
+                    syncLogicalDimensions()
+                    return true
+                }
+            }
+            usleep(120_000)
+        }
+        return false
+    }
+
+    private func syncLogicalDimensions() {
+        guard displayId != 0 else { return }
+        let b = CGDisplayBounds(displayId)
+        if b.width >= 320 && b.height >= 240 {
+            self.width = Int(round(b.width))
+            self.height = Int(round(b.height))
+        }
+    }
 
     func create(width: Int, height: Int) -> Bool {
+        lastError = ""
         guard
             let descriptorClass = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
             let settingsClass = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
             let modeClass = NSClassFromString("CGVirtualDisplayMode") as? NSObject.Type,
             let displayClass = NSClassFromString("CGVirtualDisplay") as? NSObject.Type
         else {
+            lastError = "当前 macOS 设备不支持 CGVirtualDisplay，建议改用「本机屏幕共享 (VNC)」模式。"
             return false
         }
 
@@ -32,17 +155,21 @@ private final class VirtualDisplayBridge {
         descriptor.setValue("CSEP Virtual Desktop", forKey: "name")
         descriptor.setValue(NSNumber(value: width), forKey: "maxPixelsWide")
         descriptor.setValue(NSNumber(value: height), forKey: "maxPixelsHigh")
-        descriptor.setValue(NSValue(size: NSSize(width: 340, height: 212)), forKey: "sizeInMillimeters")
+        descriptor.setValue(
+            NSValue(size: NSSize(width: Double(width) * 0.265, height: Double(height) * 0.265)),
+            forKey: "sizeInMillimeters"
+        )
         descriptor.setValue(NSNumber(value: 0x0001), forKey: "productID")
         descriptor.setValue(NSNumber(value: 0xC5E9), forKey: "vendorID")
         descriptor.setValue(NSNumber(value: 0x0001), forKey: "serialNum")
-        descriptor.setValue(DispatchQueue.main, forKey: "queue")
+        descriptor.setValue(displayQueue, forKey: "queue")
 
         let initSel = NSSelectorFromString("initWithDescriptor:")
         guard let allocated = displayClass.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject,
               allocated.responds(to: initSel),
               let display = allocated.perform(initSel, with: descriptor)?.takeUnretainedValue() as? NSObject
         else {
+            lastError = "无法初始化 macOS 虚拟显示器，建议改用「本机屏幕共享 (VNC)」模式。"
             return false
         }
 
@@ -50,38 +177,72 @@ private final class VirtualDisplayBridge {
         guard let modeAlloc = modeClass.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject,
               modeAlloc.responds(to: modeSel)
         else {
+            lastError = "无法配置 macOS 虚拟显示器分辨率模式。"
             return false
         }
 
         typealias ModeInitIMP = @convention(c) (AnyObject, Selector, UInt, UInt, Double) -> AnyObject?
         let imp = unsafeBitCast(modeAlloc.method(for: modeSel), to: ModeInitIMP.self)
         guard let mode = imp(modeAlloc, modeSel, UInt(width), UInt(height), 60.0) else {
+            lastError = "无法创建 macOS 虚拟显示器分辨率模式。"
             return false
         }
 
         let settings = settingsClass.init()
-        settings.setValue(NSNumber(value: 1), forKey: "hiDPI")
+        // Use 1x logical-to-pixel scaling so display bounds, CGEvent coordinates, and screenshots align 1:1.
+        settings.setValue(NSNumber(value: 0), forKey: "hiDPI")
         settings.setValue([mode], forKey: "modes")
 
         let applySel = NSSelectorFromString("applySettings:")
-        guard display.responds(to: applySel) else { return false }
+        guard display.responds(to: applySel) else {
+            lastError = "当前 macOS 版本不支持应用虚拟显示器配置。"
+            return false
+        }
         _ = display.perform(applySel, with: settings)
 
-        if let idNum = display.value(forKey: "displayID") as? NSNumber, idNum.uint32Value != 0 {
-            self.displayObject = display
-            self.displayId = CGDirectDisplayID(idNum.uint32Value)
-            self.width = width
-            self.height = height
-            return true
+        guard let idNum = display.value(forKey: "displayID") as? NSNumber, idNum.uint32Value != 0 else {
+            lastError = "无法获取新建 macOS 虚拟显示器标识，建议改用「本机屏幕共享 (VNC)」模式。"
+            return false
         }
-        return false
+        let createdId = CGDirectDisplayID(idNum.uint32Value)
+        guard createdId != CGMainDisplayID() else {
+            lastError = "虚拟显示器标识与物理主屏冲突，已中止以防误操作主屏幕。"
+            return false
+        }
+
+        self.displayObject = display
+        self.displayId = createdId
+        self.width = width
+        self.height = height
+
+        // Force un-mirroring and place the virtual display as a disjoint extended screen to the right of existing displays.
+        guard ensureIsolated(timeoutSeconds: 4.5) else {
+            let mirrored = CGDisplayIsInMirrorSet(createdId) != 0 || CGDisplayMirrorsDisplay(createdId) != kCGNullDirectDisplay
+            destroy()
+            lastError = mirrored
+                ? "macOS 虚拟副屏仍处于镜像主屏状态，已中止连接以防误操作主屏幕。请在「系统设置 → 显示器」关闭镜像，或切换「本机屏幕共享 (VNC)」模式。"
+                : "macOS 虚拟副屏未能以独立扩展屏模式上线，已中止连接以防回退到主屏幕。"
+            return false
+        }
+
+        // Wait until ScreenCaptureKit explicitly exposes this exact virtual display ID (never falling back to main display).
+        if #available(macOS 12.3, *) {
+            do {
+                _ = try findSCDisplay(displayId: createdId, timeoutSeconds: 4.0, maxAttempts: 8)
+            } catch {
+                destroy()
+                lastError = error.localizedDescription
+                return false
+            }
+        }
+        return true
     }
 
     func bounds() -> CGRect {
         if displayId != 0 {
             return CGDisplayBounds(displayId)
         }
-        return CGRect(x: 0, y: 0, width: width, height: height)
+        return CGRect.zero
     }
 
     func destroy() {
@@ -142,13 +303,14 @@ private func resizeIfNeeded(_ image: CGImage, width: Int, height: Int) -> CGImag
     return ctx.makeImage() ?? image
 }
 
-private func encodeJpeg(_ cgImage: CGImage, width: Int, height: Int) throws -> String {
+private func encodeJpeg(_ cgImage: CGImage, width: Int, height: Int, quality: Double = 0.8) throws -> String {
     let finalImage = resizeIfNeeded(cgImage, width: width, height: height)
     let mutableData = NSMutableData()
     guard let destination = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
         throw NSError(domain: "CsepVirtualDesktop", code: 2, userInfo: [NSLocalizedDescriptionKey: "JPEG 编码器初始化失败。"])
     }
-    let options = [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary
+    let clampedQuality = max(0.35, min(0.95, quality))
+    let options = [kCGImageDestinationLossyCompressionQuality: clampedQuality] as CFDictionary
     CGImageDestinationAddImage(destination, finalImage, options)
     guard CGImageDestinationFinalize(destination) else {
         throw NSError(domain: "CsepVirtualDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: "截图编码失败。"])
@@ -157,28 +319,38 @@ private func encodeJpeg(_ cgImage: CGImage, width: Int, height: Int) throws -> S
 }
 
 @available(macOS 12.3, *)
-private func findSCDisplay(displayId: CGDirectDisplayID, timeoutSeconds: Double = 6.0) throws -> SCDisplay {
-    let sem = DispatchSemaphore(value: 0)
-    var found: SCDisplay?
-    var capturedError: Error?
-    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
-        if let error = error {
-            capturedError = error
-        } else if let content = content {
-            found = content.displays.first(where: { $0.displayID == displayId }) ?? content.displays.first
+private func findSCDisplay(displayId: CGDirectDisplayID, timeoutSeconds: Double = 6.0, maxAttempts: Int = 5) throws -> SCDisplay {
+    guard VirtualDisplayBridge.isIsolatedFromMain(displayId) else {
+        throw NSError(domain: "CsepVirtualDesktop", code: 10, userInfo: [NSLocalizedDescriptionKey: "虚拟副屏未处于独立扩展屏状态，已禁止回退到物理主屏。"])
+    }
+    var lastError: Error?
+    for attempt in 0..<max(1, maxAttempts) {
+        let sem = DispatchSemaphore(value: 0)
+        var found: SCDisplay?
+        var capturedError: Error?
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
+            if let error = error {
+                capturedError = error
+            } else if let content = content {
+                // Strictly require the exact virtual display ID; never fall back to the primary physical display.
+                found = content.displays.first(where: { $0.displayID == displayId })
+            }
+            sem.signal()
         }
-        sem.signal()
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            lastError = NSError(domain: "CsepVirtualDesktop", code: 4, userInfo: [NSLocalizedDescriptionKey: "获取虚拟显示器列表超时。"])
+        } else if let err = capturedError {
+            throw err
+        } else if let display = found {
+            return display
+        } else {
+            lastError = NSError(domain: "CsepVirtualDesktop", code: 1, userInfo: [NSLocalizedDescriptionKey: "未在 ScreenCaptureKit 中找到独立的虚拟副屏（已禁止回退到物理主屏），请检查「屏幕录制」权限或重试。"])
+        }
+        if attempt + 1 < maxAttempts {
+            usleep(250_000)
+        }
     }
-    if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-        throw NSError(domain: "CsepVirtualDesktop", code: 4, userInfo: [NSLocalizedDescriptionKey: "获取虚拟显示器列表超时。"])
-    }
-    if let err = capturedError {
-        throw err
-    }
-    guard let display = found else {
-        throw NSError(domain: "CsepVirtualDesktop", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到可用的虚拟显示器。"])
-    }
-    return display
+    throw lastError ?? NSError(domain: "CsepVirtualDesktop", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到独立的 macOS 虚拟副屏。"])
 }
 
 @available(macOS 14.0, *)
@@ -327,10 +499,12 @@ private func stopActiveCapturer() {
     }
 }
 
-private func captureDisplayJpeg(displayId: CGDirectDisplayID, width: Int, height: Int) throws -> String {
+private func captureDisplayImage(displayId: CGDirectDisplayID, width: Int, height: Int) throws -> CGImage {
+    guard VirtualDisplayBridge.isIsolatedFromMain(displayId) else {
+        throw NSError(domain: "CsepVirtualDesktop", code: 10, userInfo: [NSLocalizedDescriptionKey: "虚拟副屏已脱离独立扩展屏状态，已阻止截屏以防采集到物理主屏。"])
+    }
     if #available(macOS 14.0, *) {
-        let image = try captureDisplayViaScreenshotManager(displayId: displayId, width: width, height: height)
-        return try encodeJpeg(image, width: width, height: height)
+        return try captureDisplayViaScreenshotManager(displayId: displayId, width: width, height: height)
     }
     if #available(macOS 12.3, *) {
         let capturer: PersistentSCStreamCapturer
@@ -342,21 +516,219 @@ private func captureDisplayJpeg(displayId: CGDirectDisplayID, width: Int, height
             capturer = created
         }
         do {
-            let image = try capturer.captureImage(displayId: displayId, width: width, height: height)
-            return try encodeJpeg(image, width: width, height: height)
+            return try capturer.captureImage(displayId: displayId, width: width, height: height)
         } catch {
             capturer.stop()
             streamCapturerStorage = nil
             if let fallback = captureLegacyDisplayImage(displayId: displayId) {
-                return try encodeJpeg(fallback, width: width, height: height)
+                return fallback
             }
             throw error
         }
     }
     if let legacyImage = captureLegacyDisplayImage(displayId: displayId) {
-        return try encodeJpeg(legacyImage, width: width, height: height)
+        return legacyImage
     }
     throw NSError(domain: "CsepVirtualDesktop", code: 9, userInfo: [NSLocalizedDescriptionKey: "无法截取当前 macOS 虚拟显示器画面，请检查「屏幕录制」权限。"])
+}
+
+private func captureDisplayJpeg(
+    displayId: CGDirectDisplayID,
+    logicalWidth: Int,
+    logicalHeight: Int,
+    targetWidth: Int,
+    targetHeight: Int,
+    quality: Double,
+    crop: [String: Any]?
+) throws -> (base64: String, width: Int, height: Int) {
+    let rawImage = try captureDisplayImage(displayId: displayId, width: logicalWidth, height: logicalHeight)
+    if let crop = crop {
+        let cx = max(0, min(logicalWidth - 32, crop["x"] as? Int ?? 0))
+        let cy = max(0, min(logicalHeight - 32, crop["y"] as? Int ?? 0))
+        let cw = max(32, min(logicalWidth - cx, crop["width"] as? Int ?? 320))
+        let ch = max(32, min(logicalHeight - cy, crop["height"] as? Int ?? 240))
+        let scaleX = Double(rawImage.width) / Double(max(1, logicalWidth))
+        let scaleY = Double(rawImage.height) / Double(max(1, logicalHeight))
+        let cropRect = CGRect(
+            x: Double(cx) * scaleX,
+            y: Double(cy) * scaleY,
+            width: Double(cw) * scaleX,
+            height: Double(ch) * scaleY
+        ).integral
+        let cropped = rawImage.cropping(to: cropRect) ?? rawImage
+        let outW = max(32, cw)
+        let outH = max(32, ch)
+        let b64 = try encodeJpeg(cropped, width: outW, height: outH, quality: quality)
+        return (b64, outW, outH)
+    }
+    let outW = max(64, targetWidth)
+    let outH = max(64, targetHeight)
+    let b64 = try encodeJpeg(rawImage, width: outW, height: outH, quality: quality)
+    return (b64, outW, outH)
+}
+
+private func normalizeAxRole(_ role: String) -> String {
+    switch role {
+    case "AXButton": return "button"
+    case "AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField": return "edit"
+    case "AXComboBox", "AXPopUpButton": return "combobox"
+    case "AXCheckBox": return "checkbox"
+    case "AXRadioButton": return "radio"
+    case "AXMenuItem": return "menuitem"
+    case "AXTabButton", "AXTab": return "tab"
+    case "AXLink": return "link"
+    case "AXRow": return "listitem"
+    case "AXCell": return "cell"
+    default: return ""
+    }
+}
+
+private func axStringAttr(_ el: AXUIElement, _ attr: String) -> String {
+    var val: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &val) == .success,
+          let str = val as? String
+    else { return "" }
+    return str.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func axRect(_ el: AXUIElement) -> CGRect? {
+    var posVal: CFTypeRef?
+    var sizeVal: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
+          AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeVal) == .success,
+          let posRef = posVal,
+          let sizeRef = sizeVal,
+          CFGetTypeID(posRef) == AXValueGetTypeID(),
+          CFGetTypeID(sizeRef) == AXValueGetTypeID()
+    else { return nil }
+    var pos = CGPoint.zero
+    var size = CGSize.zero
+    guard AXValueGetValue(posRef as! AXValue, .cgPoint, &pos),
+          AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+    else { return nil }
+    return CGRect(origin: pos, size: size)
+}
+
+private func inspectVirtualDisplayUiTree(displayId: CGDirectDisplayID, bounds: CGRect) -> [String: Any] {
+    guard VirtualDisplayBridge.isIsolatedFromMain(displayId) else {
+        return ["elements": [[String: Any]](), "truncated": false]
+    }
+    let mainBounds = CGDisplayBounds(CGMainDisplayID())
+    var targetApp: NSRunningApplication?
+    var targetWindow: AXUIElement?
+    var windowTitle = ""
+    let regularApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier != getpid() }
+    let orderedApps = regularApps.sorted { ($0.isActive ? 0 : 1) < ($1.isActive ? 0 : 1) }
+
+    for app in orderedApps {
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        var winsVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsVal) == .success,
+              let wins = winsVal as? [AXUIElement]
+        else { continue }
+        for win in wins {
+            guard let rect = axRect(win) else { continue }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            if bounds.contains(center) && !mainBounds.contains(center) {
+                targetApp = app
+                targetWindow = win
+                windowTitle = axStringAttr(win, kAXTitleAttribute)
+                break
+            }
+        }
+        if targetWindow != nil { break }
+    }
+
+    guard let rootWin = targetWindow else {
+        return ["elements": [[String: Any]](), "truncated": false]
+    }
+
+    var elements: [[String: Any]] = []
+    var seen = Set<String>()
+    var truncated = false
+    let deadline = Date().addingTimeInterval(0.35)
+    var queue: [(AXUIElement, Int)] = [(rootWin, 0)]
+    var cursor = 0
+    var visited = 0
+    let maxVisited = 400
+    let maxDepth = 8
+    let maxElements = 50
+    let bw = max(1, Int(bounds.width))
+    let bh = max(1, Int(bounds.height))
+
+    while cursor < queue.count {
+        if Date() >= deadline || visited >= maxVisited || elements.count >= maxElements {
+            truncated = true
+            break
+        }
+        let (node, depth) = queue[cursor]
+        cursor += 1
+        visited += 1
+
+        if depth > 0 {
+            let rawRole = axStringAttr(node, kAXRoleAttribute)
+            let role = normalizeAxRole(rawRole)
+            if !role.isEmpty, let rect = axRect(node), rect.width >= 8, rect.height >= 8 {
+                let left = max(0, min(bw, Int(round(rect.minX - bounds.origin.x))))
+                let top = max(0, min(bh, Int(round(rect.minY - bounds.origin.y))))
+                let right = max(0, min(bw, Int(round(rect.maxX - bounds.origin.x))))
+                let bottom = max(0, min(bh, Int(round(rect.maxY - bounds.origin.y))))
+                let w = right - left
+                let h = bottom - top
+                if w >= 8 && h >= 8 {
+                    var name = axStringAttr(node, kAXTitleAttribute)
+                    if name.isEmpty { name = axStringAttr(node, kAXDescriptionAttribute) }
+                    if name.isEmpty { name = axStringAttr(node, "AXPlaceholderValue") }
+                    if name.count > 100 { name = String(name.prefix(100)) }
+                    let isInput = role == "edit" || role == "combobox"
+                    if !name.isEmpty || isInput {
+                        let cx = max(0, min(bw - 1, left + w / 2))
+                        let cy = max(0, min(bh - 1, top + h / 2))
+                        let dedupeKey = "\(role)|\(name)|\(cx / 8)|\(cy / 8)"
+                        if seen.insert(dedupeKey).inserted {
+                            var enabledVal: CFTypeRef?
+                            let enabled = (AXUIElementCopyAttributeValue(node, kAXEnabledAttribute as CFString, &enabledVal) == .success)
+                                ? ((enabledVal as? Bool) ?? true) : true
+                            var entry: [String: Any] = [
+                                "role": role,
+                                "name": name,
+                                "x": cx,
+                                "y": cy,
+                                "width": w,
+                                "height": h,
+                                "enabled": enabled,
+                            ]
+                            let subrole = axStringAttr(node, kAXSubroleAttribute)
+                            if isInput && rawRole != "AXSecureTextField" && subrole != "AXSecureTextField" {
+                                var val = axStringAttr(node, kAXValueAttribute)
+                                if val.count > 100 { val = String(val.prefix(100)) }
+                                if !val.isEmpty { entry["value"] = val }
+                            }
+                            elements.append(entry)
+                        }
+                    }
+                }
+            }
+        }
+
+        if depth < maxDepth && Date() < deadline {
+            var childrenVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenVal) == .success,
+               let children = childrenVal as? [AXUIElement] {
+                for child in children.prefix(40) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+    }
+
+    var payload: [String: Any] = [
+        "elements": elements,
+        "truncated": truncated,
+    ]
+    if !windowTitle.isEmpty { payload["windowTitle"] = windowTitle }
+    if let appName = targetApp?.localizedName, !appName.isEmpty { payload["processName"] = appName }
+    return payload
 }
 
 private func keyCodeFor(_ raw: String) -> CGKeyCode? {
@@ -611,7 +983,7 @@ private func cleanupVirtualDisplayApps(displayId: CGDirectDisplayID, bounds: CGR
     // strictly inside the virtual display so we never touch the host client or main-screen apps.
     let mainDisplayId = CGMainDisplayID()
     let mainBounds = CGDisplayBounds(mainDisplayId)
-    let isIsolatedDisplay = displayId != 0 && displayId != mainDisplayId && !bounds.intersects(mainBounds)
+    let isIsolatedDisplay = VirtualDisplayBridge.isIsolatedFromMain(displayId) && displayId != mainDisplayId && !bounds.intersects(mainBounds)
     guard isIsolatedDisplay, !touchedPids.isEmpty else { return }
 
     for pid in touchedPids {
@@ -905,15 +1277,18 @@ guard bridge.create(width: width, height: height) else {
     writeJson([
         "type": "error",
         "code": "VIRTUAL_DISPLAY_FAILED",
-        "message": "无法创建 macOS 虚拟显示器，建议改用「本机屏幕共享 (VNC)」模式。",
+        "message": bridge.lastError.isEmpty ? "无法创建 macOS 虚拟显示器，建议改用「本机屏幕共享 (VNC)」模式。" : bridge.lastError,
     ])
     exit(1)
 }
 
+private let activeWidth = bridge.width
+private let activeHeight = bridge.height
+
 writeJson([
     "type": "ready",
-    "width": width,
-    "height": height,
+    "width": activeWidth,
+    "height": activeHeight,
     "transport": "macos-virtual-display",
     "displayId": Int(bridge.displayId),
 ])
@@ -932,22 +1307,46 @@ while let line = readLine() {
     }
     if cmd == "screenshot" {
         do {
-            let b64 = try captureDisplayJpeg(displayId: bridge.displayId, width: width, height: height)
+            guard bridge.ensureIsolated() else {
+                throw NSError(domain: "CsepVirtualDesktop", code: 10, userInfo: [NSLocalizedDescriptionKey: "macOS 虚拟副屏已脱离独立扩展屏状态（可能被系统镜像到主屏），已阻止截屏以防采集主屏幕。"])
+            }
+            let targetW = req["width"] as? Int ?? activeWidth
+            let targetH = req["height"] as? Int ?? activeHeight
+            let qualityInt = req["quality"] as? Int ?? 80
+            let cropObj = req["crop"] as? [String: Any]
+            let captured = try captureDisplayJpeg(
+                displayId: bridge.displayId,
+                logicalWidth: bridge.width,
+                logicalHeight: bridge.height,
+                targetWidth: targetW,
+                targetHeight: targetH,
+                quality: Double(qualityInt) / 100.0,
+                crop: cropObj
+            )
             writeJson([
                 "id": id,
                 "ok": true,
                 "data": [
-                    "width": width,
-                    "height": height,
+                    "width": captured.width,
+                    "height": captured.height,
                     "mimeType": "image/jpeg",
-                    "data": b64,
+                    "data": captured.base64,
                     "capturedAt": Int64(Date().timeIntervalSince1970 * 1000),
                 ],
             ])
         } catch {
             writeJson(["id": id, "ok": false, "error": error.localizedDescription])
         }
+    } else if cmd == "ui_tree" {
+        let snapshot: [String: Any] = bridge.ensureIsolated()
+            ? inspectVirtualDisplayUiTree(displayId: bridge.displayId, bounds: bridge.bounds())
+            : ["elements": [[String: Any]](), "truncated": false]
+        writeJson(["id": id, "ok": true, "data": snapshot])
     } else if cmd == "action", let action = req["action"] as? [String: Any] {
+        guard bridge.ensureIsolated() else {
+            writeJson(["id": id, "ok": false, "error": "macOS 虚拟副屏已脱离独立扩展屏状态（可能被系统镜像到主屏），已阻止本次操作以防误触主屏幕。"])
+            continue
+        }
         performAction(action, bounds: bridge.bounds())
         writeJson(["id": id, "ok": true, "data": [:]])
     } else {

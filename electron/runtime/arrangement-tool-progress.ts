@@ -4,10 +4,13 @@ import { conversationScheduleToolInput, CREATE_SCHEDULED_TASK_TOOL } from '../..
 import { selectScheduledDeliveryEvent } from '../../src/shared/scheduled-delivery-evidence'
 import { scheduledDingTalkActionLabels } from '../../src/shared/scheduled-tasks'
 import {
+  VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL,
   VIRTUAL_DESKTOP_ACTION_TOOL,
   VIRTUAL_DESKTOP_HANDOFF_TOOL,
   VIRTUAL_DESKTOP_SCREENSHOT_TOOL,
   virtualDesktopActionSchema,
+  virtualDesktopActionSequenceSchema,
+  virtualDesktopScreenshotOptionsSchema,
   type VirtualDesktopAction,
 } from '../../src/shared/virtual-desktop'
 import type { TaskExecutionEvent } from '../../src/shared/types'
@@ -141,7 +144,12 @@ export function trackToolProgress() {
 }
 
 function virtualDesktopActionLabel(input: unknown): string {
-  const parsed = virtualDesktopActionSchema.safeParse(input)
+  const actionInput = input && typeof input === 'object' ? { ...(input as Record<string, unknown>) } : input
+  if (actionInput && typeof actionInput === 'object') {
+    delete (actionInput as Record<string, unknown>).detail
+    delete (actionInput as Record<string, unknown>).includeElements
+  }
+  const parsed = virtualDesktopActionSchema.safeParse(actionInput)
   if (!parsed.success) return '操作虚拟桌面'
   const action: VirtualDesktopAction = parsed.data
   switch (action.action) {
@@ -173,6 +181,14 @@ function virtualDesktopActionLabel(input: unknown): string {
     }
     case 'wait':
       return '等待虚拟桌面响应'
+    case 'click_element':
+      return action.doubleClick
+        ? '双击虚拟桌面控件'
+        : action.button === 'right'
+          ? '右键点击虚拟桌面控件'
+          : '点击虚拟桌面控件'
+    case 'fill_element':
+      return '填写虚拟桌面输入框'
   }
 }
 
@@ -188,7 +204,13 @@ function describeArrangementTool(data: Record<string, unknown>, recipientName?: 
   }
   if (toolName === VIRTUAL_DESKTOP_SCREENSHOT_TOOL) {
     const summary = arrangementToolSummary.safeParse(displayText(data.toolSummary)).data
-    return { ...(summary ? { summary } : {}), label: '查看虚拟桌面画面' }
+    const parsed = virtualDesktopScreenshotOptionsSchema.safeParse(input ?? {})
+    const label = parsed.success && parsed.data.crop
+      ? '放大查看虚拟桌面区域'
+      : parsed.success && parsed.data.detail === 'high'
+        ? '高清查看虚拟桌面画面'
+        : '查看虚拟桌面画面'
+    return { ...(summary ? { summary } : {}), label }
   }
   if (toolName === VIRTUAL_DESKTOP_HANDOFF_TOOL) {
     const summary = arrangementToolSummary.safeParse(displayText(data.toolSummary)).data
@@ -197,6 +219,14 @@ function describeArrangementTool(data: Record<string, unknown>, recipientName?: 
   if (toolName === VIRTUAL_DESKTOP_ACTION_TOOL) {
     const summary = arrangementToolSummary.safeParse(displayText(data.toolSummary)).data
     return { ...(summary ? { summary } : {}), label: virtualDesktopActionLabel(input) }
+  }
+  if (toolName === VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL) {
+    const summary = arrangementToolSummary.safeParse(displayText(data.toolSummary)).data
+    const parsed = virtualDesktopActionSequenceSchema.safeParse(input)
+    const label = parsed.success
+      ? `连续执行 ${parsed.data.steps.length} 步虚拟桌面操作`
+      : '批量操作虚拟桌面'
+    return { ...(summary ? { summary } : {}), label }
   }
   if (toolName === 'read') {
     const name = typeof input?.path === 'string' && !/[\\/]$/.test(input.path) ? win32.basename(input.path) : ''

@@ -187,13 +187,17 @@ export class SharedPiSession {
       virtualDesktop: {
         get width() { return binding.agent.width },
         get height() { return binding.agent.height },
-        screenshot: async signal => {
+        screenshot: async (signal, options) => {
           if (this.virtualDesktopBinding !== binding) throw new Error('本轮无法使用本地虚拟桌面操控。')
-          return binding.agent.screenshot(signal)
+          return binding.agent.screenshot(signal, options)
         },
-        act: async (action, signal) => {
+        act: async (action, signal, options) => {
           if (this.virtualDesktopBinding !== binding) throw new Error('本轮无法使用本地虚拟桌面操控。')
-          return binding.agent.act(action, signal)
+          return binding.agent.act(action, signal, options)
+        },
+        actSequence: async (steps, signal, options) => {
+          if (this.virtualDesktopBinding !== binding) throw new Error('本轮无法使用本地虚拟桌面操控。')
+          return binding.agent.actSequence(steps, signal, options)
         },
         requestHandoff: async (reason, signal) => {
           if (this.virtualDesktopBinding !== binding) throw new Error('本轮无法使用本地虚拟桌面操控。')
