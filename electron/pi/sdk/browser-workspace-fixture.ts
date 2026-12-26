@@ -31,7 +31,7 @@ export function browserWorkspaceFixture(visualSnapshot: () => Promise<Buffer> = 
     async beginOperation(signal) {
       return { signal, finish() {} }
     },
-    navigationError: raw => allowsPage(raw) ? undefined : '浏览器工作区只允许打开公网 HTTPS 网页。',
+    navigationError: raw => allowsPage(raw) ? undefined : '浏览器工作区仅支持打开 HTTP/HTTPS 网页，且不允许访问本机地址。',
     state: () => ({ revision: 0, activeId, reveal: 0, handoff, paused, controlRevision, tabs: [tab(1), tab(2)] }),
     current: () => page,
     open: () => page,

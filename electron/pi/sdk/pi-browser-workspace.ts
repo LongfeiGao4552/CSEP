@@ -248,7 +248,7 @@ export function createEmbeddedBrowserRuntime(
       return { kind: 'blocked', reason: '请先调用 browser_snapshot 读取核对后的网页，勿重复提交。' }
     }
     if (action === 'navigate') {
-      const reason = !params.url || !browserWorkspaceUrl(params.url) ? '请输入有效的公网 HTTPS 网址。' : workspace.navigationError(params.url)
+      const reason = !params.url || !browserWorkspaceUrl(params.url) ? '请输入有效的 HTTP/HTTPS 网址。' : workspace.navigationError(params.url)
       if (reason) return { kind: 'blocked', reason }
     }
     const snapshot = page && snapshots.get(page.id)
@@ -816,7 +816,7 @@ export function createEmbeddedBrowserRuntime(
 
   tool('navigate', '在当前标签页打开指定网页。', z.object({ url: z.string().max(4096) }).strict(), async ({ url }, signal) => {
     const requested = browserWorkspaceUrl(url)
-    if (!requested) throw new BrowserOperationDenied('请输入有效的公网 HTTPS 网址。')
+    if (!requested) throw new BrowserOperationDenied('请输入有效的 HTTP/HTTPS 网址。')
     const reason = workspace.navigationError(requested.href)
     if (reason) throw new BrowserWorkspacePolicyDenied(reason)
     assertSite(url)

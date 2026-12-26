@@ -542,7 +542,7 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
         {tab?.loading ? <LoaderCircle size={13} className="ent-browser-url-icon is-loading" aria-hidden />
           : isSecureUrl && draft === null ? <Lock size={13} className="ent-browser-url-icon is-secure" aria-hidden />
             : <Globe size={13} className="ent-browser-url-icon" aria-hidden />}
-        <input ref={address} aria-label="网页地址" placeholder="输入公网 HTTPS 网址" type="text" inputMode="url" spellCheck={false}
+        <input ref={address} aria-label="网页地址" placeholder="输入网址" type="text" inputMode="url" spellCheck={false}
           maxLength={4096} autoComplete="off" value={draft ?? tab?.url ?? ''} onFocus={event => event.currentTarget.select()}
           onKeyDown={event => { if (event.key === 'Escape') setDraft(null) }}
           onChange={event => setDraft(event.target.value)} />
@@ -631,7 +631,7 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
         </> : <>
           <BrowserEmptyIllustration />
           <strong>输入网址，或等待 AI 打开网页</strong>
-          <p className="ent-browser-empty-sub">支持公网 HTTPS 网页，按 <kbd className="ent-browser-kbd">{addressShortcut}</kbd> 快速聚焦地址栏</p>
+          <p className="ent-browser-empty-sub">支持 HTTP / HTTPS 网页，按 <kbd className="ent-browser-kbd">{addressShortcut}</kbd> 快速聚焦地址栏</p>
         </>}
       </div> : null}
     </div>

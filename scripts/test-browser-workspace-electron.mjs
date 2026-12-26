@@ -43,7 +43,7 @@ const server = createServer((request, response) => {
   if (request.url === '/next' || request.url === '/next?ref=canonical') return response.end('<title>Next page</title><h1>Second page</h1>')
   if (request.url === '/qr') return response.end('<main>扫码登录</main>')
   if (request.url === '/auth-error') return response.end('<main>登录异常，请返回后重试</main>')
-  if (request.url === '/cross-site') return response.writeHead(302, { Location: 'https://example.org/elsewhere' }).end()
+  if (request.url === '/cross-site') return response.writeHead(302, { Location: 'http://127.0.0.1:1/rejected' }).end()
   if (request.url === '/canonical') return response.writeHead(302, { Location: '/next?ref=canonical' }).end()
   if (request.url === '/data') return response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"sample":42}')
   if (request.url === '/download') {
@@ -397,7 +397,8 @@ try {
               const contents = nativeView()?.webContents
               const { sandbox, contextIsolation, nodeIntegration, webSecurity, preload } = contents?.getLastWebPreferences() ?? {}
               return { sandbox, contextIsolation, nodeIntegration, webSecurity, preload: !!preload,
-                webRTC: contents?.getWebRTCIPHandlingPolicy() }
+                webRTC: contents?.getWebRTCIPHandlingPolicy(),
+                userAgent: contents?.getUserAgent() }
             },
             isolated: () => host.agent({ ...owner, memberId: 'b' }, 'chat').state(),
             clear: () => host.clear(),
@@ -643,9 +644,12 @@ try {
   assert.equal(retained.tabs.length, 1, 'manual tab survives a completed browser turn')
   await waitAttached(true)
   process.stdout.write('PASS: completed turns close AI tabs and preserve manual tabs\n')
-  assert.deepEqual(await electron.evaluate(() => globalThis.browserTest.security()), {
+  const security = await electron.evaluate(() => globalThis.browserTest.security())
+  assert.match(security.userAgent, /Chrome\/\d+/)
+  assert.doesNotMatch(security.userAgent, /Electron\/|longsilicon\/|元机AI\//i)
+  assert.deepEqual({ ...security, userAgent: undefined }, {
     sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, preload: false,
-    webRTC: 'disable_non_proxied_udp',
+    webRTC: 'disable_non_proxied_udp', userAgent: undefined,
   })
   const divider = app.getByRole('separator', { name: '调整浏览器宽度' })
   const initialWidth = (await panel.boundingBox()).width
@@ -1381,18 +1385,12 @@ try {
   assert.match(runs.anonymous.result, /anonymous fixture/)
   assert.match(runs.separate.result, /anonymous fixture/)
   assert.equal(runs.released, true)
-  const redirect = await tool('navigate', { url: `${base}/cross-site` })
-  assert.equal(redirect.details.isError, true)
-  assert.match(redirect.content[0].text, /跨站跳转到 https:\/\/example\.org 已拦截/)
-  assert.doesNotMatch(redirect.content[0].text, /elsewhere/)
+  const blockedLoopback = await tool('navigate', { url: `${base}/cross-site` })
+  assert.equal(blockedLoopback.details.isError, true)
   await tool('navigate', { url: base + '/next' })
   const data = await tool('navigate', { url: base + '/data' })
-  assert.equal(data.details.isError, true, data.content[0].text)
-  assert.equal(data.details.browserWorkspaceRetained, undefined, data.content[0].text)
-  assert.match(data.content[0].text, /原始数据/)
-  const restored = await electron.evaluate(() => globalThis.browserTest.tabState())
-  assert.equal(restored.error, null)
-  assert.equal(restored.title, 'Next page')
+  assert.equal(data.details.isError, false, data.content[0].text)
+  assert.equal(JSON.parse(data.content[0].text).text, '{"sample":42}')
   const canonical = await tool('navigate', { url: base + '/canonical' })
   assert.equal(canonical.details.isError, false)
   const confirmation = await electron.evaluate(() => globalThis.browserTest.confirmWebsite())

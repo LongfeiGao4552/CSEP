@@ -307,11 +307,12 @@ test('discard invalid, oversized or stale frames after capture', async () => {
 
 test('rejects unsupported navigation before approval and preserves host policy errors', async () => {
   const f = fixture()
-  for (const url of ['http://example.com', 'https://192.168.1.1', 'https://localhost', 'https://intranet', 'https://[::1]']) {
+  for (const url of ['https://127.0.0.1', 'https://localhost', 'http://169.254.169.254/latest/meta-data/', 'https://[::1]', 'file:///tmp/a']) {
     const admission = f.prepare('navigate', url, { url })
-    assert.equal(admission?.kind, 'blocked')
-    assert.match(admission.reason, /公网 HTTPS/)
+    assert.equal(admission?.kind, 'blocked', url)
+    assert.match(admission.reason, /HTTP\/HTTPS/)
   }
+  assert.equal(f.prepare('navigate', 'http-ok', { url: 'http://example.com' })?.kind, 'allow')
   const page = f.workspace.current()!
   page.navigate = async () => { throw new BrowserWorkspacePolicyDenied('目标地址被网络策略拒绝。') }
   const permission = f.prepare('navigate', 'denied', { url: 'https://example.com' })

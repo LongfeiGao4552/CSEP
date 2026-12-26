@@ -9,7 +9,7 @@ import { BrowserWorkspaceActionDenied, BrowserWorkspaceDataResponse, BrowserWork
 import { browserWorkspaceAllowsRedirect, browserWorkspaceLoadError, sameLoginSite } from '../common/browser-workspace-navigation'
 import { redactText } from '../common/redact'
 import { appError } from '../errors/app-error'
-import { browserWorkspaceAllowsFrame, browserWorkspaceAllowsPage, installBrowserWorkspaceNetworkGuard, validateBrowserFixtureOrigin } from './browser-workspace-network'
+import { browserWorkspaceAllowsFrame, browserWorkspaceAllowsPage, browserWorkspaceUserAgent, installBrowserWorkspaceNetworkGuard, isAboutBlankUrl, validateBrowserFixtureOrigin } from './browser-workspace-network'
 import { connectWorkspacePage } from './browser-workspace-cdp'
 import { browserPageScript } from './browser-workspace-page'
 import { updateCursor } from './browser-workspace-cursor'
@@ -71,6 +71,8 @@ function workspaceSession(owner: BrowserWorkspaceOwner, fixtureOrigin?: string, 
   if (!partitions.has(isolated)) {
     const tabs = new Set<number>()
     partitions.set(isolated, tabs)
+    const standardUserAgent = browserWorkspaceUserAgent(isolated.getUserAgent())
+    if (standardUserAgent !== isolated.getUserAgent()) isolated.setUserAgent(standardUserAgent)
     isolated.setPermissionCheckHandler(() => false)
     isolated.setPermissionRequestHandler((_contents, _permission, reply) => reply(false))
     isolated.setDevicePermissionHandler(() => false)
@@ -203,7 +205,7 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
         const address = /^[a-z][a-z\d+.-]*:\/\//i.test(input) ? input : `https://${input}`
         const url = browserWorkspaceUrl(address)
         if (!url || !browserWorkspaceAllowsPage(url.href, this.fixtureOrigin)) {
-          throw appError('INVALID_ARGUMENT', { message: '浏览器工作区只允许打开公网 HTTPS 网页。' })
+          throw appError('INVALID_ARGUMENT', { message: '浏览器工作区仅支持打开 HTTP/HTTPS 网页，且不允许访问本机地址。' })
         }
         if (command.action === 'navigate' && command.tabId !== work.activeId) throw appError('INVALID_STATE', { message: '标签页已切换，请重试。' })
         const tab = work.activeId === null ? this.open(work) : this.requireTab(work, work.activeId)
@@ -316,7 +318,7 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
         } catch (error) { finish(); throw error }
       },
       navigationError: raw => !browserWorkspaceAllowsPage(raw, this.fixtureOrigin)
-        ? '浏览器工作区只允许打开公网 HTTPS 网页，HTTP、IP 地址和内网地址均不受支持。'
+        ? '浏览器工作区仅支持打开 HTTP/HTTPS 网页，不支持本机回环或非法地址。'
         : scheduledSources?.length && !scheduledSources.some(source => browserWorkspaceAllowsRedirect(source, raw))
           ? '此站点超出了该定时任务保存的网页来源。' : undefined,
       state: () => this.state(existing()),
@@ -659,7 +661,7 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
     if (work.scheduledSources?.length) {
       const sources = work.scheduledSources
       scheduledRequests.set(id, (url, mainFrame = true) => {
-        if (url === 'about:blank' || url === 'about:srcdoc') return true
+        if (isAboutBlankUrl(url) || url === 'about:srcdoc') return true
         if (!mainFrame && (url.startsWith('data:') || url.startsWith('blob:null/'))) return true
         const destination = url.replace(/^blob:/, '')
         const allowed = sources.some(source => browserWorkspaceAllowsRedirect(source, destination))
@@ -683,23 +685,11 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
     partitions.get(partition)!.add(id)
     const canNavigate = (url: string, mainFrame: boolean) => {
       if (!browserWorkspaceAllowsFrame(url, mainFrame, this.fixtureOrigin)) {
-        notify('导航已拦截。浏览器工作区只允许打开公网 HTTPS 网页。')
+        if (mainFrame) notify('导航已拦截。浏览器工作区仅支持打开 HTTP/HTTPS 网页，且不允许访问本机地址。')
         return false
       }
-      if (mainFrame && tab.agentNavigation) {
-        const destination = browserWorkspaceUrl(url)
-        if (destination && !browserWorkspaceAllowsRedirect(tab.agentNavigation.origin, destination.href)) {
-          tab.agentNavigation.blockedOrigin = destination.origin
-          tab.agentNavigation.authentication = isWebsiteLoginUrl(destination)
-          if ((!work.scheduledSources || work.taskId.startsWith(runLoginPrefix)) && tab.agentNavigation.authentication) {
-            tab.loginRedirect = destination
-            notify(`网站请求跳转到 ${destination.origin}，请核对登录站点。`)
-          } else notify(`跨站跳转已拦截，目标站点为 ${destination.origin}。请核对后在地址栏打开。`)
-          return false
-        }
-      }
       if (scheduledRequests.get(id)?.(url, mainFrame) === false) {
-        notify('导航已拦截，此站点超出了定时任务保存的网页来源。')
+        if (mainFrame) notify('导航已拦截，此站点超出了定时任务保存的网页来源。')
         return false
       }
       return true
@@ -858,7 +848,7 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
         // A newly created tab may still be blank at the first navigation.
         assertActive(true)
         const url = browserWorkspaceUrl(raw)
-        if (!url || !browserWorkspaceAllowsPage(url.href, this.fixtureOrigin)) throw new BrowserWorkspacePolicyDenied('浏览器工作区只允许打开公网 HTTPS 网页。')
+        if (!url || !browserWorkspaceAllowsPage(url.href, this.fixtureOrigin)) throw new BrowserWorkspacePolicyDenied('浏览器工作区仅支持打开 HTTP/HTTPS 网页，且不允许访问本机地址。')
         if (scheduledRequests.get(contents.id)?.(url.href) === false) throw new BrowserWorkspacePolicyDenied('目标站点超出定时任务的网页来源。')
         // Playwright needs a committed main frame before attaching to a fresh WebContentsView.
         if (!contents.getURL()) await contents.loadURL('about:blank')
