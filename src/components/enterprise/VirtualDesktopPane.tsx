@@ -1,4 +1,4 @@
-import { Eye, EyeOff, HelpCircle, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, RefreshCw, RotateCcw, Send, Square, X } from 'lucide-react'
+import { Eye, EyeOff, HelpCircle, Info, LoaderCircle, Lock, Maximize2, Minimize2, Monitor, RefreshCw, RotateCcw, Send, Square, X } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import type { VirtualDesktopAction, VirtualDesktopFrame, VirtualDesktopState } from '../../shared/virtual-desktop'
 import '../../styles/virtual-desktop.css'
@@ -959,6 +959,13 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
         </section>
       )}
 
+      {state?.platform === 'darwin' && state.backendMode === 'macos-virtual-display' && state.status === 'running' && (
+        <section className="ent-vd-mac-notice" role="status">
+          <Info size={13} aria-hidden />
+          <span>AI 操作中会临时占用键鼠，请暂勿操作；可随时接管或暂停</span>
+        </section>
+      )}
+
       {showGuide && (
         <section className="ent-vd-guide-popover" aria-label="虚拟桌面使用说明">
           <div className="ent-vd-guide-popover-head">
@@ -971,6 +978,9 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
             <li><strong>对话直接操控</strong>：在左侧对话框直接提出需求（例如“在虚拟桌面打开浏览器帮我查……”），AI 会自动连接并在右侧操作。</li>
             <li><strong>只读预览与接管</strong>：未接管前画面为只读预览；遇到登录、扫码或验证码时，点击右上角「接管操作」即可操作鼠键（输入中文可用底部输入框），完成后点「交还 AI」。</li>
             <li><strong>多开与隔离提示</strong>：点击虚拟桌面里的 Chrome / Edge / 夸克会自动以独立配置启动，不与主桌面冲突；钉钉、微信若需主桌面保持在线，建议在虚拟桌面浏览器中使用网页版。</li>
+            {state?.platform === 'darwin' && state.backendMode !== 'macos-vnc' && (
+              <li><strong>Mac 键鼠提示</strong>：AI 执行期间会临时占用鼠标与键盘，请暂勿同时操作；可随时点击「接管操作」或「暂停操作」。</li>
+            )}
           </ol>
         </section>
       )}

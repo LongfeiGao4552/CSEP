@@ -456,6 +456,26 @@
   color: var(--ent-ink);
 }
 
+.ent-vd-mac-notice {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 7px;
+  margin: 0 22px 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ent-line);
+  background: var(--ent-panel-subtle);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ent-ink-2);
+}
+
+.ent-vd-mac-notice svg {
+  flex: 0 0 auto;
+  color: var(--ent-ink-3, var(--ent-ink-2));
+}
+
 .ent-vd-error {
   flex-shrink: 0;
   margin: 0 22px 6px;
@@ -1580,6 +1600,7 @@
   }
 
   .ent-vd-handoff-bar,
+  .ent-vd-mac-notice,
   .ent-vd-error,
   .ent-vd-guide-popover {
     margin-inline: 16px;
@@ -1631,6 +1652,7 @@
   }
 
   .ent-vd-handoff-bar,
+  .ent-vd-mac-notice,
   .ent-vd-error,
   .ent-vd-guide-popover {
     margin-inline: 12px;
@@ -1676,6 +1698,7 @@
   }
 
   .ent-vd-handoff-bar,
+  .ent-vd-mac-notice,
   .ent-vd-error,
   .ent-vd-guide-popover {
     margin-inline: 10px;

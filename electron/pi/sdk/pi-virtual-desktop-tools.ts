@@ -20,7 +20,7 @@ const MAX_RETAINED_SCREENSHOTS = 3
 
 export const VIRTUAL_DESKTOP_GUIDELINES = [
   '【本地虚拟桌面电脑操控】',
-  `你已获得隔离的本地虚拟桌面操控工具（${VIRTUAL_DESKTOP_SCREENSHOT_TOOL}、${VIRTUAL_DESKTOP_ACTION_TOOL}、${VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL}、${VIRTUAL_DESKTOP_HANDOFF_TOOL}）。该虚拟桌面在用户本机隔离会话中运行，不会抢占用户主桌面的鼠标与键盘。`,
+  `你已获得隔离的本地虚拟桌面操控工具（${VIRTUAL_DESKTOP_SCREENSHOT_TOOL}、${VIRTUAL_DESKTOP_ACTION_TOOL}、${VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL}、${VIRTUAL_DESKTOP_HANDOFF_TOOL}）。该虚拟桌面在用户本机运行（Windows 隔离会话不抢占主桌面键鼠；macOS 默认虚拟副屏画面独立，但执行操作期间会临时占用键鼠输入焦点，向用户说明时请如实区分）。`,
   '【通道选择与连接器/内置工具兜底规则（通用）】',
   '1. 若用户目标可通过当前已接入的连接器或内置浏览器直接、完整完成，优先使用对应连接器或内置浏览器，无需拉起虚拟桌面。',
   '2. 若用户已明确要求操控电脑/桌面软件（如“打开电脑上的某软件”“在虚拟桌面里操作”），或目标属于无对应连接器的本地桌面应用，直接使用虚拟桌面工具执行。',

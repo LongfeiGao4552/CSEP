@@ -158,6 +158,8 @@ describe('pi-virtual-desktop-tools', () => {
 
   it('instructs the model on connector fallback, UI elements, batching, crop zoom, and busy/stopped states', () => {
     const prompt = VIRTUAL_DESKTOP_GUIDELINES.join('\n')
+    assert.match(prompt, /Windows 隔离会话不抢占主桌面键鼠/u)
+    assert.match(prompt, /macOS 默认虚拟副屏.*临时占用键鼠/u)
     assert.match(prompt, /连接器或内置浏览器/u)
     assert.match(prompt, /严禁仅以“连接器不支持 \/ 未连接 \/ 无法打开”为由直接结束/u)
     assert.match(prompt, /主动询问用户是否需要改用「电脑操控（本地虚拟桌面）」/u)
