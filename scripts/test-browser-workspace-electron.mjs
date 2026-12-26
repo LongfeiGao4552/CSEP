@@ -427,7 +427,7 @@ try {
         steps: [], deliverables: [], timeline: [], messages: [], activities: [], participants: [],
         sharedContext: { goal: '读取测试网页', confirmedInputs: [], previousResults: [], userNotes: [] },
       }
-      const workspace = { works: [work, { ...work, id: 'other', title: '新对话' }], employees: [], myEmployees: [], busy: false, canGoBack: false, attachmentScopeKey: 'fixture' }
+      const workspace = { works: [work, { ...work, id: 'other', title: '新对话' }], employees: [], myEmployees: [], busy: false, canGoBack: false, attachmentScopeKey: 'fixture', pendingEmployeeId: () => undefined, isSwitchingModel: () => false }
       function LoginFixture() {
         const taskId = 'schedule-login-fixture'
         const browser = useBrowserWorkspace(taskId)

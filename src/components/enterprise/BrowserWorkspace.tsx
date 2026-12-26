@@ -1,9 +1,36 @@
-import { ArrowLeft, ArrowRight, Globe2, Maximize2, Minimize2, Minus, Plus, RotateCw, Square, X } from 'lucide-react'
+import {
+  ArrowLeft, ArrowRight, CircleAlert, CircleCheck, CornerDownLeft, Globe, Globe2, Info, KeyRound,
+  LoaderCircle, Lock, Maximize2, Minimize2, Minus, PanelRightClose, Pause, Play, Plus, RotateCw, Square, WifiOff, X,
+} from 'lucide-react'
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { browserWorkspaceState, browserWorkspaceUrl, runLoginPrefix, type BrowserWorkspaceCommand, type BrowserWorkspaceState,
   type BrowserWorkspaceViewport } from '../../shared/browser-workspace'
 import type { ToolAuthorizationRequest } from '../../shared/types'
 import '../../styles/browser-workspace.css'
+
+function BrowserEmptyIllustration() {
+  return <svg className="ent-browser-empty-art" width="76" height="60" viewBox="0 0 76 60" fill="none" aria-hidden>
+    <rect x="6" y="8" width="64" height="44" rx="10" stroke="currentColor" strokeWidth="1.75" opacity="0.28" />
+    <rect x="6" y="8" width="64" height="13" rx="10" fill="currentColor" opacity="0.06" />
+    <path d="M6.8 21H69.2" stroke="currentColor" strokeWidth="1.4" opacity="0.18" />
+    <circle cx="15" cy="14.5" r="1.8" fill="currentColor" opacity="0.28" />
+    <circle cx="21" cy="14.5" r="1.8" fill="currentColor" opacity="0.22" />
+    <circle cx="27" cy="14.5" r="1.8" fill="currentColor" opacity="0.16" />
+    <rect x="34" y="12.2" width="26" height="4.6" rx="2.3" fill="currentColor" opacity="0.12" />
+    <circle cx="38" cy="36.5" r="8.5" stroke="currentColor" strokeWidth="1.6" opacity="0.34" />
+    <path d="M29.8 36.5H46.2" stroke="currentColor" strokeWidth="1.4" opacity="0.26" />
+    <ellipse cx="38" cy="36.5" rx="3.8" ry="8.5" stroke="currentColor" strokeWidth="1.4" opacity="0.26" />
+  </svg>
+}
+
+function noticeTone(notice: string, hasLogin?: boolean): 'ready' | 'attention' | 'neutral' {
+  if (notice.includes('已保存')) return 'ready'
+  if (hasLogin || notice.includes('拦截') || notice.includes('未完成') || notice.includes('不符合')) return 'attention'
+  return 'neutral'
+}
+
+const addressShortcut = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+  ? '⌘L' : 'Ctrl + L'
 
 export const BrowserHandoffs = createContext<{
   requests: ToolAuthorizationRequest[]
@@ -97,6 +124,7 @@ export function useBrowserWorkspace(taskId?: string) {
 
   return {
     available, open: open || !!handoff, expanded, state, error, busy, handoff, waiting: state?.handoff || !!handoff,
+    clearError: () => setError(undefined),
     toggle: () => {
       setOpen(value => !value)
       setExpanded(false)
@@ -134,22 +162,57 @@ function ScheduledLoginPanel({ taskId, browser }: { taskId: string; browser: Ret
   const { state, command, busy } = browser
   const tab = state?.tabs.find(item => item.id === state.activeId)
   const site = tab?.url && browserWorkspaceUrl(tab.url)?.host
+  const errorText = browser.error || tab?.error
+  const notice = !errorText ? tab?.notice : undefined
+  const tone = notice ? noticeTone(notice) : 'neutral'
   return <aside className="ent-browser-workspace ent-run-login" aria-label="定时任务网站登录">
-    <header className="ent-browser-header"><Globe2 size={16} aria-hidden /><strong>{site || '定时任务'} · 等待登录</strong></header>
+    <header className="ent-browser-header">
+      <span className="ent-browser-header-badge" aria-hidden><Globe2 size={14} /></span>
+      <strong>{site || '定时任务'} · 等待登录</strong>
+    </header>
     <section className="ent-browser-handoff">
-      <span role="status">请核对网站并完成登录或验证，返回业务页面后将自动继续。
-        {state?.handoffCanConfirm ? '若页面已登录完成，可点击“手动继续”。' : null}</span>
-      {state?.handoffCanConfirm && <button type="button" className="ent-btn sm" disabled={busy}
-        onClick={() => void command({ action: 'confirmHandoff' })}>手动继续</button>}
-      <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void command({ action: 'cancelRunLogin' })}>取消执行</button>
+      <div className="ent-browser-handoff-copy">
+        <KeyRound size={15} className="ent-browser-banner-icon" aria-hidden />
+        <span role="status">请核对网站并完成登录或验证，返回业务页面后将自动继续。
+          {state?.handoffCanConfirm ? '若页面已登录完成，可点击“手动继续”。' : null}</span>
+      </div>
+      <div className="ent-browser-banner-actions">
+        {state?.handoffCanConfirm && <button type="button" className="ent-btn primary sm" disabled={busy}
+          onClick={() => void command({ action: 'confirmHandoff' })}>手动继续</button>}
+        <button type="button" className="ent-btn sm" disabled={busy} onClick={() => void command({ action: 'cancelRunLogin' })}>取消执行</button>
+      </div>
     </section>
-    {state && state.tabs.length > 1 && <div className="ent-browser-tabs">{state.tabs.map(item =>
-      <button key={item.id} type="button" className="ent-browser-tab-label" aria-pressed={tab === item} disabled={busy}
-        onClick={() => void command({ action: 'select', tabId: item.id })}>{item.title || '网页'}</button>)}</div>}
-    {(browser.error || tab?.notice || tab?.error) && <p className="ent-browser-error" role="status">{browser.error || tab?.error || tab?.notice}</p>}
+    {state && state.tabs.length > 1 && <div className="ent-browser-tabs" aria-label="浏览器标签页">
+      <div className="ent-browser-tab-list">{state.tabs.map(item => <div key={item.id} className="ent-browser-tab" data-active={tab === item || undefined}>
+        <button type="button" className="ent-browser-tab-label" aria-pressed={tab === item} disabled={busy}
+          title={item.title || '网页'} onClick={() => void command({ action: 'select', tabId: item.id })}>
+          {item.loading ? <LoaderCircle size={13} className="ent-browser-tab-icon is-loading" aria-hidden />
+            : <Globe size={13} className="ent-browser-tab-icon" aria-hidden />}
+          <span className="ent-browser-tab-title">{item.title || '网页'}</span>
+        </button>
+      </div>)}</div>
+    </div>}
+    {errorText && <div className="ent-browser-banner ent-browser-error" role="status">
+      <CircleAlert size={14} className="ent-browser-banner-icon" aria-hidden />
+      <span className="ent-browser-banner-text">{errorText}</span>
+    </div>}
+    {notice && <div className={`ent-browser-banner ent-browser-notice${tone !== 'neutral' ? ` is-${tone}` : ''}`} role="status">
+      {tone === 'ready' ? <CircleCheck size={14} className="ent-browser-banner-icon" aria-hidden />
+        : tone === 'attention' ? <CircleAlert size={14} className="ent-browser-banner-icon" aria-hidden />
+          : <Info size={14} className="ent-browser-banner-icon" aria-hidden />}
+      <span className="ent-browser-banner-text">{notice}</span>
+    </div>}
     <div className="ent-browser-viewport" ref={host}>
-      {attachFailed ? '无法显示网页，请取消后重试。' : tab?.error &&
-        <button type="button" className="ent-btn sm" onClick={() => void command({ action: 'reload', tabId: tab.id })}>重新加载</button>}
+      {attachFailed ? <div className="ent-browser-empty" role="status">
+        <span className="ent-browser-empty-badge is-error" aria-hidden><WifiOff size={20} /></span>
+        <strong>无法显示网页，请取消后重试。</strong>
+      </div> : tab?.error ? <div className="ent-browser-empty" role="status">
+        <span className="ent-browser-empty-badge is-error" aria-hidden><WifiOff size={20} /></span>
+        <strong>{tab.error}</strong>
+        <button type="button" className="ent-btn sm" onClick={() => void command({ action: 'reload', tabId: tab.id })}>
+          <RotateCw size={13} aria-hidden />重新加载
+        </button>
+      </div> : null}
     </div>
   </aside>
 }
@@ -344,14 +407,23 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
   const zoomDisabled = !tab?.url || !!tab.error || busy
   const [draft, setDraft] = useState<string | null>(null)
   const address = useRef<HTMLInputElement>(null)
+  const tabList = useRef<HTMLDivElement>(null)
   const loginActive = useContext(RunLoginActive)
   const { host, attachFailed } = useNativeViewport(taskId, true, obscured || loginActive)
   const handoffHost = tab?.url && browserWorkspaceUrl(tab.url)?.host
+  const isSecureUrl = Boolean(tab?.url && browserWorkspaceUrl(tab.url)?.protocol === 'https:')
   const scheduleLogin = handoff?.input && typeof handoff.input === 'object' && 'scheduleLogin' in handoff.input && handoff.input.scheduleLogin === true
   useEffect(() => { setDraft(null) }, [tab?.id])
+  useEffect(() => {
+    tabList.current?.querySelector<HTMLElement>('.ent-browser-tab[data-active="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [tab?.id])
   const move = (action: 'back' | 'forward' | 'reload' | 'stop') => {
     if (tab) void command({ action, tabId: tab.id })
   }
+  const tabs = state?.tabs ?? []
+  const showRunStatus = Boolean(state?.aiRunning || state?.paused || (state?.handoff && !handoff))
+  const runTone = state?.paused ? 'paused' : state?.handoff || handoff ? 'handoff' : 'running'
+  const currentNoticeTone = tab?.notice ? noticeTone(tab.notice, Boolean(tab.loginOrigin)) : 'neutral'
 
   return <>
     {!expanded && <div ref={split.divider} className="ent-browser-divider" role="separator" tabIndex={0}
@@ -385,52 +457,68 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
         split.resize(next, true)
       }} />}
     <aside id={panelId} className={`ent-browser-workspace${expanded ? ' ent-browser-expanded' : ''}`}
-      style={expanded ? undefined : { width: split.width }} aria-label="浏览器工作区">
-    <header className="ent-browser-header">
-      <Globe2 size={16} aria-hidden />
-      <strong>浏览器</strong>
-      <span className="ent-browser-gap" />
-      <div className="ent-browser-zoom" role="group" aria-label="网页缩放">
-        <button type="button" className="ent-browser-icon" aria-label="缩小网页" title="缩小网页"
-          disabled={zoomDisabled || zoomOut === undefined} onClick={() => { if (zoomOut !== undefined) setZoom(zoomOut) }}>
-          <Minus size={14} aria-hidden />
-        </button>
-        <button type="button" className="ent-browser-zoom-value" aria-label={`网页缩放 ${zoom}%，恢复 100%`}
-          title="恢复网页缩放 100%" disabled={zoomDisabled || zoom === 100} onClick={() => setZoom(100)}>{zoom}%</button>
-        <button type="button" className="ent-browser-icon" aria-label="放大网页" title="放大网页"
-          disabled={zoomDisabled || zoomIn === undefined} onClick={() => { if (zoomIn !== undefined) setZoom(zoomIn) }}>
-          <Plus size={14} aria-hidden />
+      style={expanded ? undefined : { width: split.width }} aria-label="浏览器工作区"
+      onKeyDown={event => {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'l') {
+          event.preventDefault()
+          address.current?.focus()
+          address.current?.select()
+        }
+      }}>
+    <header className="ent-browser-tabs" aria-label="浏览器标签页">
+      <div className="ent-browser-tab-strip">
+        <div ref={tabList} className="ent-browser-tab-list" onWheel={event => {
+          if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
+          const list = event.currentTarget
+          if (list.scrollWidth <= list.clientWidth) return
+          event.preventDefault()
+          list.scrollLeft += event.deltaY
+        }}>
+          {tabs.length > 0 ? tabs.map(item => {
+            const active = item.id === tab?.id
+            return <div key={item.id} className="ent-browser-tab" data-active={active || undefined}>
+              <button type="button" className="ent-browser-tab-label" aria-pressed={active} disabled={busy}
+                title={item.title || '新标签页'}
+                onClick={() => { void command({ action: 'select', tabId: item.id }) }}
+                onAuxClick={event => {
+                  if (event.button === 1 && !busy) {
+                    event.preventDefault()
+                    void command({ action: 'close', tabId: item.id })
+                  }
+                }}>
+                {item.loading ? <LoaderCircle size={13} className="ent-browser-tab-icon is-loading" aria-hidden />
+                  : item.error ? <CircleAlert size={13} className="ent-browser-tab-icon is-error" aria-hidden />
+                    : <Globe size={13} className="ent-browser-tab-icon" aria-hidden />}
+                <span className="ent-browser-tab-title">{item.title || (item.url ? '网页' : '新标签页')}</span>
+              </button>
+              <button type="button" className="ent-browser-icon ent-browser-tab-close"
+                aria-label={`关闭标签页 ${item.title || '新标签页'}`} title="关闭标签页"
+                disabled={busy} onClick={() => { void command({ action: 'close', tabId: item.id }) }}>
+                <X size={12} aria-hidden />
+              </button>
+            </div>
+          }) : <div className="ent-browser-tab ent-browser-tab-placeholder" data-active="true"
+            onClick={() => address.current?.focus()}>
+            <Globe size={13} className="ent-browser-tab-icon" aria-hidden />
+            <span className="ent-browser-tab-title">新标签页</span>
+          </div>}
+        </div>
+        <button type="button" className="ent-browser-icon ent-browser-new-tab" aria-label="新建标签页" title="新建标签页" disabled={busy}
+          onClick={() => { void command({ action: 'new' }).then(() => address.current?.focus()) }}>
+          <Plus size={15} aria-hidden />
         </button>
       </div>
-      {!fullWidth && <button type="button" className="ent-browser-icon" aria-label={expanded ? '恢复并排' : '展开浏览器'}
-        title={expanded ? '恢复并排' : '展开浏览器'} onClick={browser.expand}>
-        {expanded ? <Minimize2 size={15} aria-hidden /> : <Maximize2 size={15} aria-hidden />}
-      </button>}
-      <button type="button" className="ent-browser-icon" aria-label="收起浏览器" title="收起浏览器"
-        disabled={browser.waiting || (fullWidth && busy)} onClick={() => { browser.close(); onClosed?.() }}><X size={16} aria-hidden /></button>
+      <div className="ent-browser-window-actions">
+        {!fullWidth && <button type="button" className="ent-browser-icon" aria-label={expanded ? '恢复并排' : '展开浏览器'}
+          title={expanded ? '恢复并排' : '展开浏览器'} onClick={browser.expand}>
+          {expanded ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
+        </button>}
+        <button type="button" className="ent-browser-icon" aria-label="收起浏览器" title="收起浏览器"
+          disabled={browser.waiting || (fullWidth && busy)} onClick={() => { browser.close(); onClosed?.() }}>
+          {fullWidth ? <X size={15} aria-hidden /> : <PanelRightClose size={15} aria-hidden />}
+        </button>
+      </div>
     </header>
-    {(state?.aiRunning || state?.paused || state?.handoff || !!handoff) && <div className="ent-browser-run-status" aria-label="浏览器运行状态">
-      <span role="status">{state?.paused ? '已暂停，您可操作此网页' : state?.handoff || handoff ? '等待您完成登录或验证'
-        : tab?.loading ? '正在加载网页' : state?.operating === false ? 'AI 正在分析下一步' : 'AI 正在操作此网页'}</span>
-      {!handoff && <button type="button" className="ent-btn ghost sm" disabled={busy}
-        onClick={() => { void command(state?.paused ? { action: 'resume' } : { action: 'pause' }) }}>
-        {state?.paused ? '继续 AI' : '暂停并接管'}
-      </button>}
-    </div>}
-    <div className="ent-browser-tabs" aria-label="浏览器标签页">
-      <div className="ent-browser-tab-list">
-        {state?.tabs.map(item => <div key={item.id} className="ent-browser-tab" data-active={item.id === tab?.id}>
-          <button type="button" className="ent-browser-tab-label" aria-pressed={item.id === tab?.id} disabled={busy}
-            title={item.title || '新标签页'} onClick={() => { void command({ action: 'select', tabId: item.id }) }}>
-            {item.title || (item.url ? '网页' : '新标签页')}
-          </button>
-          <button type="button" className="ent-browser-icon ent-browser-tab-close" aria-label={`关闭标签页 ${item.title || '新标签页'}`}
-            disabled={busy} onClick={() => { void command({ action: 'close', tabId: item.id }) }}><X size={12} aria-hidden /></button>
-        </div>)}
-      </div>
-      <button type="button" className="ent-browser-icon" aria-label="新建标签页" title="新建标签页" disabled={busy}
-        onClick={() => { void command({ action: 'new' }).then(() => address.current?.focus()) }}><Plus size={17} aria-hidden /></button>
-    </div>
     <form className="ent-browser-address-bar" onSubmit={event => {
       event.preventDefault()
       if (draft === null) {
@@ -442,38 +530,109 @@ export function BrowserWorkspacePanel({ taskId, browser, obscured, onClosed, ful
         if (accepted) setDraft(current => current === draft ? null : current)
       })
     }}>
-      <button type="button" className="ent-browser-icon" aria-label="后退" title="后退" disabled={!tab?.canGoBack || busy} onClick={() => move('back')}><ArrowLeft size={16} aria-hidden /></button>
-      <button type="button" className="ent-browser-icon" aria-label="前进" title="前进" disabled={!tab?.canGoForward || busy} onClick={() => move('forward')}><ArrowRight size={16} aria-hidden /></button>
-      <button type="button" className="ent-browser-icon" aria-label={tab?.loading ? '停止加载' : '刷新'} title={tab?.loading ? '停止加载' : '刷新'}
-        disabled={!tab?.url && !tab?.loading || busy} onClick={() => move(tab?.loading ? 'stop' : 'reload')}>
-        {tab?.loading ? <Square size={13} aria-hidden /> : <RotateCw size={15} aria-hidden />}
-      </button>
-      <input ref={address} aria-label="网页地址" placeholder="输入公网 HTTPS 网址" type="text" inputMode="url" spellCheck={false}
-        maxLength={4096} autoComplete="off" value={draft ?? tab?.url ?? ''} onFocus={event => event.currentTarget.select()}
-        onKeyDown={event => { if (event.key === 'Escape') setDraft(null) }}
-        onChange={event => setDraft(event.target.value)} />
-      <button type="submit" className="ent-browser-icon" aria-label="打开网址" title="打开网址" disabled={busy || !(draft ?? tab?.url)?.trim()}><ArrowRight size={17} aria-hidden /></button>
+      <div className="ent-browser-nav-group">
+        <button type="button" className="ent-browser-icon" aria-label="后退" title="后退" disabled={!tab?.canGoBack || busy} onClick={() => move('back')}>
+          <ArrowLeft size={15} aria-hidden />
+        </button>
+        <button type="button" className="ent-browser-icon" aria-label="前进" title="前进" disabled={!tab?.canGoForward || busy} onClick={() => move('forward')}>
+          <ArrowRight size={15} aria-hidden />
+        </button>
+      </div>
+      <div className="ent-browser-url-box" data-dirty={draft !== null && draft.trim().length > 0 ? 'true' : undefined}>
+        {tab?.loading ? <LoaderCircle size={13} className="ent-browser-url-icon is-loading" aria-hidden />
+          : isSecureUrl && draft === null ? <Lock size={13} className="ent-browser-url-icon is-secure" aria-hidden />
+            : <Globe size={13} className="ent-browser-url-icon" aria-hidden />}
+        <input ref={address} aria-label="网页地址" placeholder="输入公网 HTTPS 网址" type="text" inputMode="url" spellCheck={false}
+          maxLength={4096} autoComplete="off" value={draft ?? tab?.url ?? ''} onFocus={event => event.currentTarget.select()}
+          onKeyDown={event => { if (event.key === 'Escape') setDraft(null) }}
+          onChange={event => setDraft(event.target.value)} />
+        <button type="submit" className="ent-browser-url-submit" aria-label="打开网址" title="打开网址"
+          disabled={busy || !(draft ?? tab?.url)?.trim()}>
+          <CornerDownLeft size={13} aria-hidden />
+        </button>
+      </div>
+      <div className="ent-browser-toolbar-actions">
+        <button type="button" className="ent-browser-icon" aria-label={tab?.loading ? '停止加载' : '刷新'} title={tab?.loading ? '停止加载' : '刷新'}
+          disabled={(!tab?.url && !tab?.loading) || busy} onClick={() => move(tab?.loading ? 'stop' : 'reload')}>
+          {tab?.loading ? <Square size={12} aria-hidden /> : <RotateCw size={14} aria-hidden />}
+        </button>
+        <div className="ent-browser-zoom" role="group" aria-label="网页缩放" data-custom={zoom !== 100 || undefined}>
+          <button type="button" className="ent-browser-zoom-btn" aria-label="缩小网页" title="缩小网页"
+            disabled={zoomDisabled || zoomOut === undefined} onClick={() => { if (zoomOut !== undefined) setZoom(zoomOut) }}>
+            <Minus size={12} aria-hidden />
+          </button>
+          <button type="button" className="ent-browser-zoom-value" aria-label={`网页缩放 ${zoom}%，恢复 100%`}
+            title="恢复网页缩放 100%" disabled={zoomDisabled || zoom === 100} onClick={() => setZoom(100)}>{zoom}%</button>
+          <button type="button" className="ent-browser-zoom-btn" aria-label="放大网页" title="放大网页"
+            disabled={zoomDisabled || zoomIn === undefined} onClick={() => { if (zoomIn !== undefined) setZoom(zoomIn) }}>
+            <Plus size={12} aria-hidden />
+          </button>
+        </div>
+      </div>
+      {tab?.loading && <span className="ent-browser-loading-bar" aria-hidden />}
     </form>
+    {showRunStatus && <div className="ent-browser-run-status" data-tone={runTone} aria-label="浏览器运行状态">
+      <span className="ent-browser-run-status-label" role="status">
+        {state?.paused ? <Pause size={13} aria-hidden />
+          : state?.handoff || handoff ? <CircleAlert size={13} aria-hidden />
+            : <LoaderCircle size={13} aria-hidden />}
+        {state?.paused ? '已暂停，您可操作此网页' : state?.handoff || handoff ? '等待您完成登录或验证'
+          : tab?.loading ? '正在加载网页' : state?.operating === false ? 'AI 正在分析下一步' : 'AI 正在操作此网页'}
+      </span>
+      {!handoff && !state?.handoff && <button type="button" className="ent-browser-status-action" disabled={busy}
+        onClick={() => { void command(state?.paused ? { action: 'resume' } : { action: 'pause' }) }}>
+        {state?.paused ? <Play size={11} aria-hidden /> : <Pause size={11} aria-hidden />}
+        {state?.paused ? '继续 AI' : '暂停并接管'}
+      </button>}
+    </div>}
     {handoff && <section className="ent-browser-handoff" aria-label="浏览器人工接管">
-      <span role="status">{handoffHost ? `请在 ${handoffHost} 完成登录或验证，返回业务页面后会自动继续。` : '请打开目标网站，登录后会自动继续。'}
-        {scheduleLogin ? '定时任务将复用该网站的登录状态。' : null}
-        {state?.handoffCanConfirm ? '若页面已登录完成，可点击“手动继续”。' : null}</span>
-      {state?.handoffCanConfirm && <button type="button" className="ent-btn sm" disabled={busy}
-        onClick={() => void command({ action: 'confirmHandoff' })}>手动继续</button>}
-      <button type="button" className="ent-btn sm" onClick={browser.cancelHandoff}>取消</button>
+      <div className="ent-browser-handoff-copy">
+        <KeyRound size={15} className="ent-browser-banner-icon" aria-hidden />
+        <span role="status">{handoffHost ? <>请在 <strong>{handoffHost}</strong> 完成登录或验证，返回业务页面后会自动继续。</> : '请打开目标网站，登录后会自动继续。'}
+          {scheduleLogin ? '定时任务将复用该网站的登录状态。' : null}
+          {state?.handoffCanConfirm ? '若页面已登录完成，可点击“手动继续”。' : null}</span>
+      </div>
+      <div className="ent-browser-banner-actions">
+        {state?.handoffCanConfirm && <button type="button" className="ent-btn primary sm" disabled={busy}
+          onClick={() => void command({ action: 'confirmHandoff' })}>手动继续</button>}
+        <button type="button" className="ent-btn sm" onClick={browser.cancelHandoff}>取消</button>
+      </div>
     </section>}
-    {error && <p role="alert" className="ent-browser-error">{error}</p>}
-    {tab?.notice && <p role="status" className="ent-browser-error">{tab.notice}
+    {error && <div role="alert" className="ent-browser-banner ent-browser-error">
+      <CircleAlert size={14} className="ent-browser-banner-icon" aria-hidden />
+      <span className="ent-browser-banner-text">{error}</span>
+      <button type="button" className="ent-browser-banner-dismiss" aria-label="关闭提示" title="关闭提示" onClick={browser.clearError}>
+        <X size={13} aria-hidden />
+      </button>
+    </div>}
+    {tab?.notice && <div role="status" className={`ent-browser-banner ent-browser-notice${currentNoticeTone !== 'neutral' ? ` is-${currentNoticeTone}` : ''}`}>
+      {currentNoticeTone === 'ready' ? <CircleCheck size={14} className="ent-browser-banner-icon" aria-hidden />
+        : currentNoticeTone === 'attention' ? <CircleAlert size={14} className="ent-browser-banner-icon" aria-hidden />
+          : <Info size={14} className="ent-browser-banner-icon" aria-hidden />}
+      <span className="ent-browser-banner-text">{tab.notice}</span>
       {tab.loginOrigin && <button type="button" className="ent-btn sm" disabled={busy || state?.aiRunning}
         onClick={() => void command({ action: 'continueLogin', tabId: tab.id, origin: tab.loginOrigin! })}>前往登录</button>}
-    </p>}
+    </div>}
     <div className="ent-browser-viewport" ref={host}>
-      {tab?.error ? <div className="ent-browser-empty" role="status"><strong>{tab.error}</strong>
-        <button type="button" className="ent-btn sm" onClick={() => move('reload')}>重新加载</button>
-      </div> : attachFailed ? <div className="ent-browser-empty" role="status"><strong>无法显示网页，请重新打开浏览器工作区。</strong></div>
-        : !tab?.url ? <div className="ent-browser-empty">
-        <Globe2 size={30} strokeWidth={1.4} aria-hidden />
-        <strong>{tab?.loading ? '正在加载网页' : '输入网址打开网页'}</strong>
+      {tab?.error ? <div className="ent-browser-empty" role="status">
+        <span className="ent-browser-empty-badge is-error" aria-hidden><WifiOff size={20} /></span>
+        <strong>{tab.error}</strong>
+        <p className="ent-browser-empty-sub">请检查网址或网络连接后重试。</p>
+        <button type="button" className="ent-btn sm" onClick={() => move('reload')}>
+          <RotateCw size={13} aria-hidden />重新加载
+        </button>
+      </div> : attachFailed ? <div className="ent-browser-empty" role="status">
+        <span className="ent-browser-empty-badge is-error" aria-hidden><WifiOff size={20} /></span>
+        <strong>无法显示网页，请重新打开浏览器工作区。</strong>
+      </div> : !tab?.url ? <div className="ent-browser-empty">
+        {tab?.loading ? <>
+          <span className="ent-browser-empty-badge is-loading" aria-hidden><LoaderCircle size={20} /></span>
+          <strong>正在加载网页</strong>
+        </> : <>
+          <BrowserEmptyIllustration />
+          <strong>输入网址，或等待 AI 打开网页</strong>
+          <p className="ent-browser-empty-sub">支持公网 HTTPS 网页，按 <kbd className="ent-browser-kbd">{addressShortcut}</kbd> 快速聚焦地址栏</p>
+        </>}
       </div> : null}
     </div>
     </aside>
