@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test'
 import { EventEmitter } from 'node:events'
+import { randomUUID } from 'node:crypto'
 import { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias } from '../../src/shared/ipc'
 import * as assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -51,6 +52,7 @@ function harness(result = { canceled: false, filePaths: [join(process.cwd(), 'se
     '../../common/window-layout': windowLayout,
     '../../../src/shared/ipc': { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias },
     '../../pi/sdk/client-privacy': {},
+    '../privacy-preview-protocol': {},
     '../channels': { INVOKE_CHANNELS, SEND_CHANNELS },
     '../router': {
       NO_INPUT: z.undefined(),
@@ -159,41 +161,21 @@ describe('native window theme IPC', () => {
   })
 })
 
-for (const scenario of [
-  { name: 'login change', x: 0.25, width: 480 },
-  { name: 'inline toggle', x: 0.5, width: 480 },
-  { name: 'window blur and right edge clamp', x: 0.9, width: 120 },
-]) it(`positions and closes the isolated inline credential view: ${scenario.name}`, async () => {
-  const fixture = 'synthetic-credential-fixture:' + 'x'.repeat(4096 - 'synthetic-credential-fixture:'.length)
-  const scripts: string[] = []
-  let active = true
-  let loginChanged = () => {}
-  let unsubscribed = false
-  const valueNode = { textContent: '' }
-  let viewer!: Viewer
-  let shown!: () => void
-  const ready = new Promise<void>(resolve => { shown = resolve })
-  class Viewer {
-    url = ''
-    destroyed = false
-    attached = false
-    bounds?: Electron.Rectangle
-    webContents = Object.assign(new EventEmitter(), {
-      setWindowOpenHandler(handler: () => unknown) { assert.equal((handler() as { action: string }).action, 'deny') },
-      async loadURL(url: string) { viewer.url = url },
-      isDestroyed: () => viewer.destroyed,
-      close: () => { viewer.destroyed = true; viewer.webContents.emit('destroyed') },
-      async executeJavaScript(source: string) {
-        scripts.push(source)
-        runInNewContext(source, { document: { getElementById: () => valueNode } })
-      },
-    })
-    constructor(readonly options: Electron.WebContentsViewConstructorOptions) { viewer = this }
-    setBounds(bounds: Electron.Rectangle) { this.bounds = bounds }
-    setBorderRadius(radius: number) { assert.equal(radius, 6) }
-  }
+it('uses one inline preview contract for credentials and names without returning originals', async () => {
+  const fixture = 'synthetic-original <script> & text'
+  const compiled = ts.transpileModule(readFileSync(new URL('./privacy-preview-protocol.ts', import.meta.url), 'utf8'),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
+  const preview: typeof import('./privacy-preview-protocol') = {} as never
+  let handler!: (request: Request) => Response
+  runInNewContext(compiled, { exports: preview, URL, Response, setTimeout, clearTimeout, require: (name: string) => {
+    if (name === 'node:crypto') return { randomUUID }
+    assert.equal(name, 'electron')
+    return { protocol: { handle: (_scheme: string, fn: typeof handler) => { handler = fn }, unhandle() {} } }
+  } })
+  const dispose = preview.installPrivacyPreviewProtocol()
+  let active = true, loginChanged = () => {}
   const { routes } = harness(undefined, 'linux', undefined, {
-    electron: { WebContentsView: Viewer, nativeTheme: { shouldUseDarkColors: false } },
+    '../privacy-preview-protocol': preview,
     '../../pi/sdk/client-privacy': {
       async revealClientPrivacyMapping(_alias: string, show: (value: string, current: () => boolean) => Promise<void>) {
         await show(fixture, () => active)
@@ -201,51 +183,39 @@ for (const scenario of [
       },
     },
   })
-  const parent = Object.assign(new EventEmitter(), { isDestroyed: () => false, isFocused: () => true,
-    getContentBounds: () => ({ x: -960, y: 120, width: 1200, height: 600 }), setBackgroundColor() {},
-    contentView: {
-      addChildView(view: Viewer) { view.attached = true; shown() },
-      removeChildView(view: Viewer) { view.attached = false },
-    } })
-  const ctx = { window: () => parent, backend: { currentScope: () => ({}), authSession: {
-    subscribeAccessToken(callback: () => void) { loginChanged = callback; return () => { unsubscribed = true } },
+  const window = Object.assign(new EventEmitter(), { isDestroyed: () => false, isFocused: () => true })
+  const ctx = { window: () => window, backend: { currentScope: () => ({}), authSession: {
+    subscribeAccessToken(callback: () => void) { loginChanged = callback; return () => {} },
   } } }
-  const theme = routes.find(entry => entry.channel === INVOKE_CHANNELS.WINDOW_SET_THEME)!
-  await theme.handle(ctx, theme.schema.parse('dark'))
   const route = routes.find(entry => entry.channel === INVOKE_CHANNELS.CLIENT_PRIVACY)!
-  const alias = '[[SEP_CREDENTIAL_0123456789abcdef_0123456789ab]]'
-  const id = '31724b73-9482-4404-801d-afe73d91ed53'
-  const inline = { id, x: scenario.x, y: 0.5, width: 0.5, height: 0.2 }
-  assert.equal(route.schema.safeParse({ type: 'reveal', alias, inline: { ...inline, x: 2 } }).success, false)
-  const input = route.schema.parse({ type: 'reveal', alias, inline })
-  const result = route.handle(ctx, input)
-  await Promise.race([ready, result.then(() => assert.fail('inline value did not open'))])
-  assert.deepEqual({ ...viewer.bounds }, { x: scenario.x * 1200, y: 300, width: scenario.width, height: 84 })
-  assert.equal(viewer.options.webPreferences?.sandbox, true)
-  assert.equal(viewer.options.webPreferences?.nodeIntegration, false)
-  assert.equal(viewer.options.webPreferences?.preload, undefined)
-  const document = decodeURIComponent(viewer.url.slice(viewer.url.indexOf(',') + 1))
-  assert.match(document, /data-theme="dark"/)
-  assert.match(document, /default-src 'none'/)
-  assert.doesNotMatch(document, /aria-modal="true"/)
-  assert.ok(!document.includes(fixture))
-  assert.equal(scripts.length, 1)
-  assert.equal(valueNode.textContent, fixture)
-  assert.equal(viewer.attached, true)
-  if (scenario.x === 0.5) {
-    await route.handle(ctx, route.schema.parse({ type: 'hide-credential', id: '6807bf6e-139a-4dbe-932d-72bb8ee5f00f' }))
-    assert.equal(viewer.attached, true)
-    await route.handle(ctx, route.schema.parse({ type: 'hide-credential', id }))
-  } else if (scenario.x === 0.9) {
-    parent.emit('blur')
-  } else {
+  const open = async (kind: string) => {
+    const alias = `[[SEP_${kind}_0123456789abcdef_0123456789ab]]`
+    assert.equal(route.schema.safeParse({ type: 'reveal', alias, theme: 'dark', inline: {} }).success, false)
+    const response = await route.handle(ctx, route.schema.parse({ type: 'reveal', alias, theme: 'dark' }))
+    const data = (response as unknown as { data: { revealStatus: string; previewId: string } }).data
+    assert.equal(data.revealStatus, 'shown-locally')
+    assert.ok(data.previewId && !JSON.stringify(response).includes(fixture))
+    return data.previewId
+  }
+  const read = (id: string, dest = 'iframe') => handler(new Request(`sep-privacy-preview://local/${id}`, { headers: { 'sec-fetch-dest': dest, accept: 'text/html' } }))
+  try {
+    for (const kind of ['CREDENTIAL', 'PERSON']) {
+      const id = await open(kind)
+      assert.equal(read(id, 'empty').status, 404)
+      const page = read(id)
+      assert.equal(page.status, 200)
+      assert.match(page.headers.get('Content-Security-Policy')!, /sandbox; default-src 'none'/)
+      assert.match(await page.text(), /synthetic-original &lt;script&gt; &amp; text/)
+      assert.equal(read(id).status, 404)
+    }
+    const closed = await open('CREDENTIAL')
+    await route.handle(ctx, route.schema.parse({ type: 'close-preview', previewId: closed }))
+    assert.equal(read(closed).status, 404)
+    const stale = await open('PERSON')
     active = false
     loginChanged()
-  }
-  const response = await result
-  assert.equal(viewer.destroyed, true)
-  assert.equal(unsubscribed, true)
-  assert.equal(JSON.stringify(response), '{"success":true,"data":{"revealStatus":"shown-locally"}}')
+    assert.equal(read(stale).status, 404)
+  } finally { dispose() }
 })
 
 describe('directory selection IPC', () => {

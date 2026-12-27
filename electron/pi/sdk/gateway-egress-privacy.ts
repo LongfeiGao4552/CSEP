@@ -1,6 +1,6 @@
 // Personal-development policy: transform only the copy bound for the upstream model.
 import { createHmac, randomBytes } from 'node:crypto';
-import { privacyKinds as kinds, type Kind, type PrivacyProjectionCache, type ProjectionPlan } from './gateway-privacy-cache';
+import { privacyKinds as kinds, type Kind, PrivacyProjectionCache, type ProjectionPlan } from './gateway-privacy-cache';
 import { isIP } from 'node:net';
 import {
   closeSync,
@@ -848,24 +848,20 @@ export function smartTextEligible(text: string) {
   return true;
 }
 
-// Give NER the full address even if a rule already masked some of it. Other kinds
-// remain projected, and the rule aliases are replayed if NER cannot improve them.
-function smartAddressInput(text: string, addressValue: (alias: string) => string | undefined) {
-  const rules: { start: number; end: number; alias: string }[] = [];
+// Align rule edits with NER offsets on the original text. Existing aliases from
+// earlier messages are not rule edits of the current leaf.
+function originalForMerge(text: string, lookup: (alias: string) => { raw: string; kind: Kind } | undefined) {
+  const rules: { start: number; end: number; alias: string; kind: Kind }[] = [];
   let delta = 0;
-  const input = text.replace(tokenPattern, (alias: string, kind: string, index: number) => {
-    const value = kind.toUpperCase() === 'ADDRESS' ? addressValue(alias) : undefined;
+  const input = text.replace(tokenPattern, (alias: string, _kind: string, index: number) => {
+    const value = lookup(alias);
     if (!value) return alias;
     const start = index + delta;
-    rules.push({ start, end: start + value.length, alias });
-    delta += value.length - alias.length;
-    return value;
+    rules.push({ start, end: start + value.raw.length, alias, kind: value.kind });
+    delta += value.raw.length - alias.length;
+    return value.raw;
   });
   return { input, rules };
-}
-
-export function clientPrivacySmartInput(text: string, addressValue: (alias: string) => string | undefined) {
-  return smartAddressInput(text, addressValue).input;
 }
 
 // NER decides whether text is sensitive. Only a leading administrative region may
@@ -905,40 +901,23 @@ function checkedSmartSpans(text: string, spans: readonly SmartSpan[], maskAddres
 
 // Knowledge ingestion uses fixed labels, not the chat alias generator or reverse map.
 export function redactKnowledgeText(text: string, detected: readonly SmartSpan[], selected: readonly Kind[] = kinds.filter(kind => kind !== 'address'), replacement?: (kind: Kind, original: string) => string | undefined) {
-  const view = fold(text);
-  const enabled = new Set(selected);
-  const spans: SmartSpan[] = detected.flatMap(([start, end, kind]) => {
-    if (!enabled.has(kind) || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || end > text.length) return [];
-    const region = kind === 'address' ? addressRegionHead.exec(view.slice(start, end))![0].length : 0;
-    return [[start + region, end, kind] as const];
-  });
-  if (enabled.has('address')) {
-    for (const match of view.matchAll(labeledAddress)) {
-      const at = match.index!;
-      if (!publicAddressContext.test(view.slice(Math.max(0, at - 34), at)))
-        spans.push([at + match[1].length + match[2].length, addressEnd(view, at + match[0].length), 'address']);
-    }
-  }
-  for (const [kind, pattern] of [['phone', labeledMobile], ['phone', leftContactNumber],
-    ['identity', explicitIdentity], ['bank', bankLabel]] as const) {
-    for (const m of view.matchAll(pattern)) spans.push([m.index! + m[1].length, m.index! + m[0].length, kind]);
-  }
-  if (enabled.has('credential')) spans.push(...credentialSpans(view));
-  for (const { kind, pattern } of extraProse) for (const m of view.matchAll(pattern)) {
-    if (validExtra(kind, m[2])) spans.push([m.index! + m[1].length, m.index! + m[0].length, kind]);
-  }
-  const labels: Record<Kind, string> = { phone: '手机号', identity: '身份证号', bank: '金融账号', address: '地址',
-    email: '邮箱', account: '个人账号', ip_address: 'IP', url: '链接', credential: '凭证', private_date: '个人日期时间', person: '姓名' };
-  let cursor = 0, markdown = '', replacements = 0;
-  for (const [start, end, kind] of spans.sort((a, b) => a[0] - b[0] || b[1] - a[1])) {
-    if (!enabled.has(kind) || !Number.isInteger(start) || !Number.isInteger(end) ||
-        start < 0 || end > text.length || start >= end || end <= cursor) continue;
-    const left = Math.max(cursor, start);
-    markdown += text.slice(cursor, left) + (replacement?.(kind, text.slice(left, end)) ?? `[${labels[kind]}已隐藏]`);
-    cursor = end;
-    replacements++;
-  }
-  return { markdown: markdown + text.slice(cursor), replacements };
+  const plan = prepareGatewayPrivacyBody(JSON.stringify({ input: text }), undefined,
+    { cache: new PrivacyProjectionCache(), protocol: 'responses', types: selected }, source => source === text ? detected : undefined);
+  try {
+    if (plan.fallback) throw new Error('本机脱敏未完成');
+    const labels: Record<Kind, string> = { phone: '手机号', identity: '身份证号', bank: '金融账号', address: '地址',
+      email: '邮箱', account: '个人账号', ip_address: 'IP', url: '链接', credential: '凭证', private_date: '个人日期时间', person: '姓名' };
+    let replacements = 0;
+    const output = (JSON.parse(plan.body) as { input: string }).input;
+    const markdown = output.replace(tokenPattern, (alias: string, label: string) => {
+      const raw = plan.auditValue(alias);
+      if (raw === undefined) return alias;
+      const kind = label.toLowerCase() as Kind;
+      replacements++;
+      return replacement?.(kind, raw) ?? `[${labels[kind]}已隐藏]`;
+    });
+    return { markdown, replacements };
+  } finally { plan.dispose(); }
 }
 
 type SmartLookup = (text: string) => readonly SmartSpan[] | undefined;
@@ -997,21 +976,13 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
   const values = new Map<string, { kind: Kind; raw: string; numeric: boolean; mixed?: boolean }>()
   const lookupValues = new Map<string, { kind: Kind; raw: string; numeric: boolean; mixed?: boolean }>();
   let literals = new Map<string, string>();
-  let retained = 0;
-  let credentialLimitExceeded = false;
   function token(kind: Kind, raw: string, numeric = false) {
     if (!enabled.has(kind) || (kind === 'address' && !maskAddress)) return raw;
     const key = `${kind}:${numeric ? 'n' : 's'}:${raw}`;
     let alias = byValue.get(key);
     if (!alias) {
-      if (values.size >= 10000 || raw.length > 4096 || retained + raw.length > 1024 * 1024) {
-        if (kind === 'credential') {
-          credentialLimitExceeded = true;
-          throw new Error('credential projection exceeds local mapping limits');
-        }
-        incompleteCount++;
-        return raw;
-      }
+      // The encrypted history has its own retention policy. Request-local
+      // aliases must still mask and round-trip values that are too large to retain.
       if (aliasFor) alias = aliasFor(kind, raw);
       else {
         const entity = createHmac('sha256', context.key)
@@ -1029,7 +1000,6 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
         if (existing.kind !== kind || existing.raw !== raw) throw new Error('duplicate privacy alias');
         if (existing.numeric !== numeric) existing.mixed = true;
       } else {
-        retained += raw.length;
         values.set(alias, { kind, raw, numeric });
       }
       byValue.set(key, alias);
@@ -1039,10 +1009,11 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
   }
   // Cache only an exact splice recipe. Re-read values from this request, never from history.
   // Replaying token() also preserves numeric type, request limits, and the current reverse scope.
-  let task = '', role = '', group = '', userMessage = false;
-  function userAddressSlot(key: string, depth: number, embedded: number) {
+  let task = '', role = '', group = '';
+  function standaloneAddressSlot(key: string, depth: number, embedded: number) {
     if (embedded) return false;
-    return (group === 'input' && key === 'input' && depth === 0) || (userMessage && key === 'content' && depth === 2);
+    return (group === 'input' && key === 'input' && depth === 0) ||
+      ((group === 'input' || group === 'messages') && depth === 2 && (key === 'output' || key === 'content'));
   }
   function plainUserAddress(source: string) {
     if (!maskAddress || source.length > 160) return;
@@ -1148,7 +1119,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
           const raw = lookup?.(alias)
           if (!raw || !alias.startsWith(prefix)) return undefined
           const kind = alias.slice(prefix.length).split('_', 1)[0]!.toLowerCase() as Kind
-          if (!enabled.has(kind) || raw.length > 4096 || values.size >= 10000 || retained + raw.length > 1024 * 1024) return undefined
+          if (!enabled.has(kind)) return undefined
           const imported = { kind, raw, numeric: false }
           lookupValues.set(alias, imported)
           return imported
@@ -1473,7 +1444,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
         continue;
       }
       const joined = blocks.map((b) => b.text).join('');
-      const standalone = i === 0 && j === items.length && userAddressSlot(key, depth, embedded);
+      const standalone = i === 0 && j === items.length && standaloneAddressSlot(key, depth, embedded);
       const converted = embedded === 0
         ? reuse(joined, ['joined', key, first.type, depth, inAddress, standalone], false,
           () => (standalone ? plainUserAddress(joined) : undefined) ?? plain(joined))
@@ -1587,7 +1558,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
     if (typeof value === 'string' || typeof value === 'number') {
       const literal = typeof value === 'string' ? literals.get(value) : undefined;
       const numeric = typeof value === 'number' || literal !== undefined;
-      const standalone = standaloneText || userAddressSlot(k, depth, embedded);
+      const standalone = standaloneText || standaloneAddressSlot(k, depth, embedded);
       if (task && typeof value === 'string' && !numeric && !kind && !embedded && !inAddress &&
           ['content', 'text', 'input', 'output', 'system', 'instructions', 'arguments'].includes(k) &&
           !value.includes('\\u') && !value.includes('\\[') &&
@@ -1643,7 +1614,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
       return ['content', 'input', 'system'].includes(k) && value.length > 1
         ? walkBlocks(value, key, depth, embedded, inAddress)
         : value.map((item) => walk(item, key, depth + 1, embedded, inAddress,
-          value.length === 1 && userAddressSlot(k, depth, embedded)));
+          value.length === 1 && standaloneAddressSlot(k, depth, embedded)));
     if (value && typeof value === 'object') {
       // Keep the original schema/media exclusions, including inside embedded JSON.
       if (/^(?:tools|functions|toolchoice|responseformat|textformat|imageurl|inputaudio|file|metadata)$/.test(k)) return value;
@@ -1669,11 +1640,8 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
         incompleteCount++;
         return value;
       }
-      const parent = role, parentUser = userMessage;
-      if (!embedded && depth === 1) {
-        userMessage = (group === 'input' || group === 'messages') && record.role === 'user';
-        if (task) role = JSON.stringify([record.role, record.type, record.tool_call_id, record.call_id]);
-      }
+      const parent = role;
+      if (!embedded && depth === 1 && task) role = JSON.stringify([record.role, record.type, record.tool_call_id, record.call_id]);
       try {
         return Object.fromEntries(
           Object.entries(record).map(([field, item]) => [
@@ -1690,7 +1658,6 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
         );
       } finally {
         role = parent;
-        userMessage = parentUser;
       }
     }
     return value;
@@ -1813,10 +1780,8 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
         return [key, value];
       }),
     );
-    if (values.size) protectHistory(projected);
-    const beforeSmart = values.size;
     if (smart) visitClientPrivacyText(projected, text => {
-      const { input, rules } = smartAddressInput(text, alias => values.get(alias)?.raw);
+      const { input, rules } = originalForMerge(text, alias => values.get(alias));
       const candidates = smart(input)?.filter(([, , kind]) => enabled.has(kind));
       if (!candidates?.length) return text;
       const edits = [...rules];
@@ -1824,16 +1789,17 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
         if (start >= end) return false;
         const raw = input.slice(start, end), alias = token(kind, raw);
         if (alias === raw) return false;
-        edits.push({ start, end, alias });
+        edits.push({ start, end, alias, kind });
         return true;
       }
       for (const [start, end, kind] of checkedSmartSpans(input, candidates, maskAddress)) {
-        const overlaps = rules.filter(rule => start < rule.end && rule.start < end);
-        if (kind === 'address' && overlaps.every(rule => start <= rule.start && rule.end <= end)) {
-          if (overlaps.length === 1 && start === overlaps[0].start && end === overlaps[0].end) continue;
-          if (addSmartEdit(start, end, kind)) {
-            for (const rule of overlaps) edits.splice(edits.indexOf(rule), 1);
-            masked.address -= overlaps.length;
+        const overlaps = edits.filter(edit => start < edit.end && edit.start < end).sort((a, b) => a.start - b.start);
+        if (overlaps.length && overlaps.every(edit => edit.kind === kind)) {
+          const left = Math.min(start, overlaps[0].start), right = Math.max(end, overlaps[overlaps.length - 1].end);
+          if (overlaps.length === 1 && left === overlaps[0].start && right === overlaps[0].end) continue;
+          if (addSmartEdit(left, right, kind)) {
+            for (const edit of overlaps) edits.splice(edits.indexOf(edit), 1);
+            masked[kind] -= overlaps.length;
           }
           continue;
         }
@@ -1853,17 +1819,13 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
       }
       return maskedText + input.slice(cursor);
     }, maskTools);
-    if (credentialLimitExceeded) return result(original, true);
-    if (values.size > beforeSmart) protectHistory(projected);
+    if (values.size) protectHistory(projected);
     const body = values.size ? doc.encode(projected) : original;
     if (lookup) for (const match of body.matchAll(tokenPattern)) {
       const alias = match[0], kind = match[1].toLowerCase() as Kind;
       if (values.has(alias) || !enabled.has(kind)) continue;
       const raw = lookup(alias);
-      if (raw && raw.length <= 4096 && values.size < 10000 && retained + raw.length <= 1024 * 1024) {
-        values.set(alias, { kind, raw, numeric: false });
-        retained += raw.length;
-      }
+      if (raw) values.set(alias, { kind, raw, numeric: false });
     }
     return result(body);
   } catch {

@@ -40,7 +40,7 @@ export function createConversationAttachmentPrivacy(
   scan = scanDocumentPrivacyText,
   aliases = createAttachmentAliasRegistry(),
 ) {
-  const drafts = new Map<string, Promise<string | undefined>>()
+  const drafts = new Map<string, Promise<{ text: string; nerIncomplete: boolean } | undefined>>()
   const notifyDraft = (text: string) => {
     const kinds = new Map<string, string>()
     for (const match of text.matchAll(tokenPattern)) if (aliases.lookup(match[0]) !== undefined) {
@@ -81,12 +81,14 @@ export function createConversationAttachmentPrivacy(
       pending = (async () => {
         try {
           const deadline = AbortSignal.any([requestSignal, AbortSignal.timeout(45_000)])
-          const spans = await scan(text, deadline, undefined, settings.nerEnabled)
-          deadline.throwIfAborted()
+          let nerIncomplete = false
+          let spans: Awaited<ReturnType<typeof scanDocumentPrivacyText>> = []
+          try { spans = await scan(text, deadline, undefined, settings.nerEnabled, () => { nerIncomplete = true }) }
+          catch { requestSignal.throwIfAborted(); nerIncomplete = settings.nerEnabled }
           const current = await loadSettings()
-          deadline.throwIfAborted()
+          requestSignal.throwIfAborted()
           if (!current.enabled || current.nerEnabled !== settings.nerEnabled || current.types.join() !== settings.types.join()) return undefined
-          return redactKnowledgeText(text, spans, settings.types, aliases.replace).markdown
+          return { text: redactKnowledgeText(text, spans, settings.types, aliases.replace).markdown, nerIncomplete }
         } catch {
           requestSignal.throwIfAborted()
           return undefined
@@ -95,7 +97,7 @@ export function createConversationAttachmentPrivacy(
       drafts.set(key, pending)
       // Cache successful snapshots only; failures can be retried without ever returning the original.
       const discard = () => { if (drafts.get(key) === pending) drafts.delete(key) }
-      void pending.then(value => { if (value === undefined) discard() }, discard)
+      void pending.then(value => { if (!value || value.nerIncomplete) discard() }, discard)
     }
     const safe = await pending
     requestSignal.throwIfAborted()
@@ -103,8 +105,8 @@ export function createConversationAttachmentPrivacy(
     requestSignal.throwIfAborted()
     if (safe === undefined || !current.enabled || current.nerEnabled !== settings.nerEnabled || current.types.join() !== settings.types.join())
       return { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' } as const
-    notifyDraft(safe)
-    return { protected: true, text: safe } as const
+    notifyDraft(safe.text)
+    return { protected: true, text: safe.text, nerIncomplete: safe.nerIncomplete } as const
   }
   async function inlineContext(items: readonly ResolvedAttachmentInput[]) {
     const entries: string[] = []
@@ -125,7 +127,8 @@ export function createConversationAttachmentPrivacy(
         entries.push(`附件 ${displayName(item, true)}（ID: ${item.attachmentId}）：${message}`)
       } else if (result.text) {
         if (result.protected) inlineUnits -= item.extractedText?.length ?? 0
-        entries.push(`附件 ${displayName(item, result.protected)}：\n${result.text}`)
+        const coverage = 'nerIncomplete' in result && result.nerIncomplete ? '（本机智能识别未完整覆盖）' : ''
+        entries.push(`附件 ${displayName(item, result.protected)}${coverage}：\n${result.text}`)
       }
     }
     return entries.join('\n\n')
@@ -214,7 +217,8 @@ export async function prepareConversationAttachments(input: {
           mediaType: attachment.mediaType, extractionStatus: result.status ?? 'ready', offset,
           text: text.slice(offset, boundary), nextOffset: boundary < text.length ? boundary : null,
           ...(!offset && attachment.readPath ? { readOnlyPath: `@attachment/${id}` } : {}),
-          ...(result.status ? { message: '本机未能完整提取或脱敏，未返回附件原文。' } : {}),
+          ...(result.status ? { message: '本机未能完整提取或脱敏，未返回附件原文。' }
+            : 'nerIncomplete' in result && result.nerIncomplete ? { message: '本机智能识别未完整覆盖，已保留规则脱敏和已有识别结果。' } : {}),
         }) }
       }
       const text = result?.text ?? attachment.extractedText ?? ''

@@ -1991,8 +1991,7 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                   clientRestore?.dispose()
                   clientRestore = undefined
                   try {
-                    const checked = await preparePrivacy(wire, options?.signal, protocol, staticPrivacyPromptSections, config.conversationAttachmentAliasLookup,
-                      config.conversationProgress === true && !isolated && requestKind !== 'compaction' && !submit)
+                    const checked = await preparePrivacy(wire, options?.signal, protocol, staticPrivacyPromptSections, config.conversationAttachmentAliasLookup)
                     if (checked.nerIncomplete) void requestRecord({ phase: '', kind: 'status', text: '本机隐私保护：本次智能识别未完整覆盖，已保留规则脱敏和已有识别结果。' })
                     clientRestore = checked.restore
                     hidePrivacyTrace = checked.omitTrace

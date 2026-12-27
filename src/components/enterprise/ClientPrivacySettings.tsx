@@ -1,54 +1,66 @@
 import { useEffect, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import { ArrowLeft, ChevronLeft, ChevronRight, Lock, LockOpen, RefreshCw, Search, Trash2, X } from 'lucide-react'
+import { ArrowLeft, ChevronLeft, ChevronRight, LoaderCircle, Lock, LockOpen, RefreshCw, Search, ShieldCheck, Trash2, X } from 'lucide-react'
 import { CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_TYPES, type ClientPrivacyCommand, type ClientPrivacyMapping, type ClientPrivacyPreferences, type ClientPrivacyType } from '../../shared/ipc'
 import { useFeedback } from '../feedback/FeedbackProvider'
 
 const hidePrivacyAliases = 'csep:hide-privacy-aliases'
 
-export function PrivacyAlias({ alias, showPair = false }: { alias: string; showPair?: boolean }) {
-  const [original, setOriginal] = useState<string>()
+export function PrivacyAlias({ alias }: { alias: string }) {
+  const [previewId, setPreviewId] = useState<string>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const generation = useRef(0)
   useEffect(() => {
-    const hide = () => { generation.current++; setOriginal(undefined); setError(''); setBusy(false) }
-    window.addEventListener('blur', hide)
+    const hide = () => { generation.current++; setPreviewId(undefined); setError(''); setBusy(false) }
+    const onVisibility = () => { if (document.hidden) hide() }
     window.addEventListener(hidePrivacyAliases, hide)
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       generation.current++
-      window.removeEventListener('blur', hide)
       window.removeEventListener(hidePrivacyAliases, hide)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [])
   useEffect(() => {
-    if (original === undefined) return
-    const timer = window.setTimeout(() => setOriginal(undefined), 30_000)
-    return () => window.clearTimeout(timer)
-  }, [original])
-  const expanded = original !== undefined
-  const toggle = async () => {
+    if (!previewId) return
+    const timer = window.setTimeout(() => setPreviewId(undefined), 30_000)
+    return () => {
+      window.clearTimeout(timer)
+      void window.electronAPI.clientPrivacy({ type: 'close-preview', previewId }).catch(() => {})
+    }
+  }, [previewId])
+  const toggle = async (button: HTMLButtonElement) => {
     if (busy) return
-    if (expanded) { setOriginal(undefined); return }
+    setError('')
+    if (previewId) { setPreviewId(undefined); return }
+    window.dispatchEvent(new Event(hidePrivacyAliases))
     const version = ++generation.current
     setBusy(true)
-    setError('')
     try {
-      const result = await window.electronAPI.clientPrivacy({ type: 'reveal', alias })
-      if (version !== generation.current) return
+      const theme = getComputedStyle(button).colorScheme === 'dark' ? 'dark' : 'light'
+      const result = await window.electronAPI.clientPrivacy({ type: 'reveal', alias, theme })
+      const id = result.data?.previewId
+      if (version !== generation.current) {
+        if (id) void window.electronAPI.clientPrivacy({ type: 'close-preview', previewId: id }).catch(() => {})
+        return
+      }
       if (!result.success || !result.data) throw Error()
-      const { original: value, revealStatus } = result.data
-      if (revealStatus === 'missing') setError('本机没有这条原值记录（可能未保存、已删除或已不在保留范围内）')
-      else if (revealStatus === 'storage-unavailable') setError('本机安全存储不可用，无法查看原值')
-      else if (typeof value === 'string') setOriginal(value)
+      if (result.data.revealStatus === 'missing') setError('本机没有这条原值记录（可能未保存、已删除或已不在保留范围内）')
+      else if (result.data.revealStatus === 'storage-unavailable') setError('本机安全存储不可用，无法查看原值')
+      else if (id) setPreviewId(id)
       else throw Error()
     } catch { if (version === generation.current) setError('暂时无法查看原值，请重试') }
     finally { if (version === generation.current) setBusy(false) }
   }
-  return <span className="ent-privacy-alias"><button type="button" className="ent-btn sm ent-privacy-alias-button"
-    aria-expanded={expanded} aria-label={`${expanded ? '隐藏原值' : '查看原值'}：${alias}`} disabled={busy}
-    onClick={() => void toggle()}>{expanded ? <LockOpen size={13} aria-hidden="true" /> : <Lock size={13} aria-hidden="true" />}<code>{showPair ? alias : original ?? alias}</code></button>
-    {showPair && original !== undefined && <small>原值：<code>{original}</code></small>}
+  const Icon = busy ? LoaderCircle : previewId ? LockOpen : Lock
+  return <span className="ent-privacy-alias"><span className="ent-privacy-chip"><button type="button" className="ent-privacy-alias-button"
+    aria-expanded={!!previewId} aria-busy={busy} aria-label={`${previewId ? '隐藏原值' : '查看原值'}：${alias}`} aria-disabled={busy || undefined}
+    title={previewId ? '再次点击收起；按 Tab 可滚动查看完整原值' : undefined}
+    onClick={event => void toggle(event.currentTarget)}><Icon size={14} aria-hidden="true" />
+    <code aria-hidden={!!previewId} className={previewId ? 'ent-privacy-alias-placeholder' : undefined}>{alias}</code></button>
+    {previewId && <iframe className="ent-privacy-inline-value" title="原值（聚焦后可滚动查看完整内容）" sandbox="" referrerPolicy="no-referrer" src={`sep-privacy-preview://local/${previewId}`} />}
+    </span>
     {error && <small role="status">{error}</small>}</span>
 }
 
@@ -164,7 +176,7 @@ function PrivacyMappingsPanel({ available }: { available: boolean }) {
   }}>
     <header className="ent-privacy-manager-head">
       <Dialog.Close className="ent-btn sm" aria-label="返回隐私保护" disabled={confirming}><ArrowLeft size={17} aria-hidden /></Dialog.Close>
-      <Dialog.Title>敏感数据管理</Dialog.Title>
+      <Dialog.Title><span className="ent-privacy-manager-mark"><ShieldCheck size={17} aria-hidden /></span>敏感数据管理</Dialog.Title>
       <Dialog.Close className="ent-btn sm" aria-label="关闭敏感数据管理" disabled={confirming}><X size={17} aria-hidden /></Dialog.Close>
     </header>
     <Dialog.Description className="ent-privacy-manager-description">管理当前账号在本机生成的敏感映射。点击替代值可在本机查看原值。</Dialog.Description>
@@ -197,7 +209,7 @@ function PrivacyMappingsPanel({ available }: { available: boolean }) {
             <input type="checkbox" aria-label={`选择映射：${row.alias}`} checked={selected.has(row.alias)} disabled={busy}
               onChange={() => toggleSelected(row.alias)} />
             <strong>{row.category}</strong>
-            <PrivacyAlias alias={row.alias} showPair />
+            <PrivacyAlias alias={row.alias} />
           </div>
           <div className="ent-privacy-mapping-actions">
             <button type="button" className="ent-btn sm danger" aria-label={`删除映射：${row.alias}`}

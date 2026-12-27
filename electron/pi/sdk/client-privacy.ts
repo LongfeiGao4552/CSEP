@@ -2,14 +2,14 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias, type ClientPrivacyCategory, type ClientPrivacyNotice, type ClientPrivacyPreferences, type ClientPrivacyResult } from '../../../src/shared/ipc'
-import { clientPrivacyNerInput, clientPrivacySmartInput, prepareGatewayPrivacyBody, smartTextEligible, tokenPattern, visitClientPrivacyText } from './gateway-egress-privacy'
+import { clientPrivacyNerInput, prepareGatewayPrivacyBody, smartTextEligible, tokenPattern, visitClientPrivacyText } from './gateway-egress-privacy'
 import { PrivacyProjectionCache, type Kind } from './gateway-privacy-cache'
 import { writeJsonAtomic } from '../../data/atomic-file'
 import { ClientPrivacyMappingStore, privacyAliasFactory, type PrivacyAliasFactory, type PrivacyVaultCipher } from '../../data/client-privacy-records'
 import type { TaskOwnerScope } from '../../data/scope-path'
 import { WriteChain } from '../../data/write-chain'
 import { logger } from '../../common/logger'
-import { scanClientPrivacy, privacyNerStatus, stopClientPrivacyModel, privacyNerSegments, privacyNerMaxBatchTexts, privacyNerIpcBatchWindowBudget, privacyNerWindowCost as nerCost, type ModelSpan } from './client-privacy-model'
+import { scanClientPrivacy, privacyNerStatus, stopClientPrivacyModel, privacyNerContextSegments, privacyNerMaxBatchTexts, privacyNerIpcBatchWindowBudget, privacyNerWindowCost as nerCost, type ModelSpan } from './client-privacy-model'
 
 export type ClientPrivacySettings = Pick<ClientPrivacyPreferences, 'enabled' | 'nerEnabled' | 'types'>
 export const notifyClientPrivacyAttachment = (count: number, categories: readonly ClientPrivacyCategory[]) => {
@@ -92,16 +92,15 @@ async function withCurrentMappings<T>(operation: (store: ClientPrivacyMappingSto
   return result
 }
 export const listClientPrivacyMappings = () => withCurrentMappings((store, owner) => store.list(owner))
-export async function revealClientPrivacyMapping(alias: string, showCredential?: (original: string, current: () => boolean) => Promise<void>): Promise<ClientPrivacyResult> {
+export async function revealClientPrivacyMapping(alias: string, showOriginal?: (original: string, current: () => boolean) => Promise<void>): Promise<ClientPrivacyResult & { original?: string }> {
   return withCurrentMappings(async (store, owner, current) => {
     if (!store.available()) return { revealStatus: 'storage-unavailable' }
-    const credential = isClientPrivacyCredentialAlias(alias)
-    if (credential && !showCredential) throw Error('凭证只允许在本机原生窗口查看')
+    if (isClientPrivacyCredentialAlias(alias) && !showOriginal) throw Error('凭证只允许在本机原生窗口查看')
     const original = await store.reveal(owner, alias)
     if (!current()) throw Error('登录状态已变更')
     if (original === undefined) return { revealStatus: 'missing' }
-    if (credential && showCredential) {
-      await showCredential(original, current)
+    if (showOriginal) {
+      await showOriginal(original, current)
       return { revealStatus: 'shown-locally' }
     }
     return { original }
@@ -119,8 +118,7 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
   const fingerprint = (text: string) => createHmac('sha256', key).update(text, 'utf16le').digest('hex')
   const scope = { enterpriseId: 'local', userId: 'local', memberId: 'local', loginId: 'local', employeeId: 'local', subscriptionId: 'local', taskRef }
   return async (payload: unknown, signal?: AbortSignal, protocol: 'responses' | 'messages' | 'chat/completions' = 'responses',
-    staticPromptSections?: readonly string[], attachmentAlias?: import('./gateway-egress-privacy').PrivacyAliasLookup,
-    aliasesForCurrentTurn?: boolean): Promise<Prepared> => {
+    staticPromptSections?: readonly string[], attachmentAlias?: import('./gateway-egress-privacy').PrivacyAliasLookup): Promise<Prepared> => {
     signal?.throwIfAborted()
     const active = config
     if (!active) return { payload, omitTrace: false }
@@ -154,22 +152,21 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
     }
     signal?.throwIfAborted()
     if (owner && !current()) throw Error('登录状态已变更，本次未发送。')
-    let plan = prepareGatewayPrivacyBody(original, scope, options, undefined, aliasFor, attachmentAlias)
+    let plan: ClientRestore | undefined
     try {
-      if (plan.fallback) throw Error('本机脱敏未完成，本次未发送。')
       let nerIncomplete = false
+      const relevant = new Map<string, ModelSpan[]>()
       if (prefs.nerEnabled) {
         const candidates = new Map<string, { text: string; scanText: string; priority: number }>()
-        const relevant = new Map<string, ModelSpan[]>()
-        visitClientPrivacyText(JSON.parse(plan.body), (projected, source) => {
-          const text = clientPrivacySmartInput(projected, plan.auditValue)
+        visitClientPrivacyText(JSON.parse(original), (text, source) => {
           const scanText = clientPrivacyNerInput(text)
-          if (!smartTextEligible(scanText)) return projected
-          const priority = source === 'user' ? 0 : source === 'tool' ? 1 : 2
-          const previous = candidates.get(text)
-          if (!previous || priority < previous.priority) candidates.set(text, { text, scanText, priority })
-          return projected
-        }, options.maskTools && aliasesForCurrentTurn !== true)
+          if (smartTextEligible(scanText)) {
+            const priority = source === 'user' ? 0 : source === 'tool' ? 1 : 2
+            const previous = candidates.get(text)
+            if (!previous || priority < previous.priority) candidates.set(text, { text, scanText, priority })
+          }
+          return text
+        }, options.maskTools)
         type Piece = { target: string; start: number; end: number }
         const pending = new Map<string, { text: string; pieces: Piece[] }>()
         const attach = ({ target, start, end }: Piece, spans: ModelSpan[]) => {
@@ -200,14 +197,14 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
         // Give every user message its first window before spending more on any long leaf.
         for (const { text, scanText, priority } of ordered) {
           if (priority !== 0) break
-          const parts = privacyNerSegments(scanText)
+          const parts = privacyNerContextSegments(scanText)
           const first = parts.next()
           if (!first.done) collect(text, first.value)
           tails.push({ text, parts })
         }
         for (const { text, parts } of tails) for (const part of parts) collect(text, part)
         for (const { text, scanText, priority } of ordered) if (priority !== 0) {
-          for (const part of privacyNerSegments(scanText)) collect(text, part)
+          for (const part of privacyNerContextSegments(scanText)) collect(text, part)
         }
         const jobs = [...pending]
         // Batch size controls IPC only. Process every batch without a request-wide scanning quota or deadline.
@@ -220,7 +217,7 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
           const batch = jobs.slice(offset, end)
           const found = await scan(batch.map(([, job]) => job.text), taskRef, signal).catch(() => undefined)
           signal?.throwIfAborted()
-          if (found?.length !== batch.length) { nerIncomplete = true; break }
+          if (found?.length !== batch.length) { nerIncomplete = true; offset = end; continue }
           batch.forEach(([hash, job], i) => {
             const spans = found[i]
             if (!spans) { nerIncomplete = true; return }
@@ -230,12 +227,16 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
           offset = end
         }
         while (spansByText.size > 2048) spansByText.delete(spansByText.keys().next().value!)
-        if (version === preferenceVersion && [...relevant.values()].some(spans => spans.length)) {
-          const combined = prepareGatewayPrivacyBody(original, scope, options, text => relevant.get(text), aliasFor, attachmentAlias)
-          if (!combined.fallback) { plan.dispose(); plan = combined }
-          else { combined.dispose(); nerIncomplete = true }
-        }
       }
+      const smart = relevant.size ? (text: string) => relevant.get(text) : undefined
+      plan = prepareGatewayPrivacyBody(original, scope, options, smart, aliasFor, attachmentAlias)
+      if (plan.fallback && smart) {
+        plan.dispose()
+        nerIncomplete = true
+        plan = prepareGatewayPrivacyBody(original, scope, options, undefined, aliasFor, attachmentAlias)
+      }
+      if (plan.fallback) throw Error('本机脱敏未完成，本次未发送。')
+      const finalPlan = plan
       signal?.throwIfAborted()
       if (owner && !current()) throw Error('登录状态已变更，本次未发送。')
       if (version !== preferenceVersion) throw Error('隐私设置已变更，请重新发送。')
@@ -263,7 +264,7 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
         if (owner && durableAliases && active.store && aliases.size) {
           const at = Date.now()
           const entries = [...aliases].flatMap(([alias, category]) => {
-            const original = plan.auditValue(alias)
+            const original = finalPlan.auditValue(alias)
             return original ? [{ alias, category, original, at }] : []
           })
           await active.store.remember(owner, entries, () => active === config && sameOwner(owner, active.currentOwner?.()))
@@ -276,6 +277,6 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
           active.notify({ kind: 'masked', count: fresh.length, categories: [...new Set(fresh.map(([, category]) => category))] })
         } catch { /* A closed renderer never interrupts sending. */ }
       } }
-    } catch (error) { plan.dispose(); throw error }
+    } catch (error) { plan?.dispose(); throw error }
   }
 }

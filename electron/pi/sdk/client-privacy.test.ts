@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { configureClientPrivacyModel, privacyNerStatus, scanClientPrivacy, stopClientPrivacyModel, type ModelSpans } from './client-privacy-model'
+import { configureClientPrivacyModel, privacyNerStatus, scanClientPrivacy, stopClientPrivacyModel, type ModelSpan, type ModelSpans } from './client-privacy-model'
 import { CLIENT_PRIVACY_TYPES, type ClientPrivacyNotice } from '../../../src/shared/ipc'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,6 +19,68 @@ const nameEnabledTypes = [...CLIENT_PRIVACY_TYPES.filter(type => type !== 'priva
 const fixturePhone = '13900001234'
 const pattern = /\[\[SEP_PHONE_[a-f0-9]{16}_[a-f0-9]{12}\]\]/
 const payload = { instructions: '固定配置，不显示在对照中', input: [{ role: 'user', content: [{ type: 'input_text', text: `手机号：${fixturePhone}；订单号：A-001` }] }] }
+
+test('uses the original text for NER and merges rule-only, NER-only and duplicate matches across entrances', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'csep-privacy-original-'))
+  installClientPrivacy(dir, () => {})
+  const types = ['phone', 'person', 'credential'] as const
+  const name = '李小禾', key = 'fixture_secret_123456'
+  const source = `复述一遍5 ${name}要配置接口，API 密钥是 ${key}；手机号：${fixturePhone}`
+  const span = (value: string, kind: ModelSpan[2]): ModelSpan => [source.indexOf(value), source.indexOf(value) + value.length, kind]
+  const hits = [span(name, 'person'), span(fixturePhone, 'phone')]
+  const request = { input: [user(source), { type: 'function_call_output', call_id: 'fixture', output: source }] }
+  const before = JSON.stringify(request)
+  try {
+    await setClientPrivacySettings({ types: [...types], nerEnabled: true })
+    const run = createClientPrivacySession('original', async texts => {
+      assert.deepEqual(texts, [source])
+      return [hits]
+    })
+    const result = await run(request)
+    try {
+      const wire = (result.payload as typeof request).input
+      const chat = (wire[0] as ReturnType<typeof user>).content[0].text
+      const tool = (wire[1] as { output: string }).output
+      assert.equal(chat, tool)
+      assert.deepEqual([...chat.matchAll(tokenPattern)].map(match => match[1]), ['PERSON', 'CREDENTIAL', 'PHONE'])
+      const mask = (text: string) => text.replace(tokenPattern, (_, kind) => `[${kind}]`)
+      assert.equal(mask(chat), redactKnowledgeText(source, hits, types, kind => `[${kind.toUpperCase()}]`).markdown)
+      assert.equal(JSON.stringify(request), before)
+    } finally { result.restore?.dispose() }
+    const degraded = await createClientPrivacySession('unavailable', async () => undefined)(request)
+    try {
+      assert.equal(degraded.nerIncomplete, true)
+      const wire = JSON.stringify(degraded.payload)
+      assert.ok(wire.includes(name) && !wire.includes(key) && !wire.includes(fixturePhone))
+    } finally { degraded.restore?.dispose() }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('merges paragraph and full-context NER hits in original coordinates', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'csep-privacy-context-'))
+  installClientPrivacy(dir, () => {})
+  const first = '复述一遍：5 赵敏要配置接口。'
+  const second = '下一条记录：请联系林小禾。'
+  const text = `${first}\r\n \r\n${second}`
+  const batches: string[] = []
+  const run = createClientPrivacySession('paragraphs', async texts => texts.map(part => {
+    batches.push(part)
+    const name = part === first ? '赵敏' : part === text ? '林小禾' : ''
+    const start = part.indexOf(name)
+    return name ? [[start, start + name.length, 'person']] : []
+  }))
+  try {
+    await setClientPrivacySettings({ types: ['person'] })
+    const result = await run({ messages: [{ role: 'user', content: [{ type: 'text', text }] }] }, undefined, 'chat/completions')
+    try {
+      assert.deepEqual(batches, [text, first, second])
+      const wire = JSON.stringify(result.payload)
+      assert.doesNotMatch(wire, /赵敏|林小禾/u)
+      assert.equal([...wire.matchAll(tokenPattern)].length, 2)
+      assert.equal(result.nerIncomplete, false)
+    } finally { result.restore?.dispose() }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
 
 test('automatically masks by default, deduplicates notices, and preserves saved settings', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'csep-privacy-settings-'))
@@ -209,7 +271,7 @@ test('master switch gates tool and conversation masking on the model-facing copy
       assert.match(tool, pattern)
       assert.doesNotMatch(tool, new RegExp(`${toolPhone}|${name}`))
       assert.ok(scanned.some(text => text.includes('工具结果')))
-      assert.ok(scanned.every(text => !text.includes(toolPhone)))
+      assert.ok(scanned.some(text => text.includes(toolPhone) && text.includes('工具结果')))
       assert.ok(call.arguments.includes(toolPhone) && result.output.includes(name) && structured.output.includes(toolPhone))
       const count = scanned.length
       await setClientPrivacySettings({ enabled: false })
@@ -350,6 +412,54 @@ test('NER defaults on and disabling it preserves rules, existing preferences and
 })
 
 const bundledNerDir = process.env['SEP_TEST_BUNDLED_NER_DIR']
+test('real Chat Completions HTTP request masks names in a multi-paragraph interactive prompt', { skip: !bundledNerDir, timeout: 30000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'csep-privacy-chat-http-'))
+  const name = '赵敏', key = 'fixture_secret_123456', access = 'fixture_token_456789'
+  const text = `复述一遍：5 ${name}要配置接口，API 密钥是 ${key}，访问令牌是 ${access}\n\n${'业务记录：本周已核对设备与预算。'.repeat(72)}\n\n请复述第 5 条。`
+  const received: { path?: string; body: string }[] = []
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8')
+      received.push({ path: req.url, body })
+      const alias = [...body.matchAll(tokenPattern)].find(match => match[1] === 'PERSON')?.[0] ?? 'missing-person-alias'
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      for (const [delta, finish_reason] of [[{ role: 'assistant', content: alias }, null], [{}, 'stop']] as const) {
+        res.write(`data: ${JSON.stringify({ id: 'fixture-chat', object: 'chat.completion.chunk', created: 1,
+          model: 'deepseek-v4-flash', choices: [{ index: 0, delta, finish_reason }] })}\n\n`)
+      }
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  configureClientPrivacyModel(bundledNerDir!, true)
+  installClientPrivacy(dir, () => {})
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    await setClientPrivacySettings({ types: ['person', 'credential'], nerEnabled: true })
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    const session = await new PiCodingAgentAdapter().createSession({ runId: 'privacy-chat-http', modelId: 'deepseek-v4-flash',
+      gatewayProtocols: ['chat/completions'], gatewayUrl: `http://127.0.0.1:${address.port}/api/gateway/v1`,
+      workspaceDir: dir, agentDir: join(dir, 'agent'), sessionDir: join(dir, 'sessions'), getAccessToken: async () => 'fixture-token',
+      authorizeTool: async () => false, disableTools: true, disableSkills: true, mcpServers: [], conversationProgress: true })
+    try {
+      await session.prompt(text, { turnContext: '【本轮输入事实】这是本机集成测试。' })
+      assert.equal(received.length, 1)
+      assert.match(received[0].path ?? '', /\/chat\/completions$/)
+      const wire = received[0].body
+      assert.ok(![name, key, access].some(value => wire.includes(value)))
+      const alias = [...wire.matchAll(tokenPattern)].find(match => match[1] === 'PERSON')?.[0]
+      assert.ok(alias)
+      assert.equal(session.getSettledResponse?.().text, alias)
+    } finally { await session.dispose() }
+  } finally {
+    configureClientPrivacyModel(join(dir, 'absent'), false)
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 test('bundled NER masks a synthetic name and restores it without external runtime configuration', { skip: !bundledNerDir }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'csep-privacy-bundled-ner-'))
   configureClientPrivacyModel(bundledNerDir!, true)
@@ -568,9 +678,8 @@ test('scans a later mixed-format turn in the same conversation without changing 
       assert.doesNotMatch(wire, /林小禾|周宁|陈小夏/u)
       assert.ok(wire.includes(JSON.stringify(fenced).slice(1, -1)))
       assert.equal(out.nerIncomplete, false)
-      assert.equal(scans[1].length, 1)
       assert.equal(scans[1][0].length, second.length)
-      assert.ok(!scans[1][0].includes('示例姓名'))
+      assert.ok(scans[1].every(text => !text.includes('示例姓名') && text !== first))
     } finally { out.restore?.dispose() }
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
@@ -871,14 +980,20 @@ test('masks structured cookie and credential values while preserving their field
   } finally { plan.dispose(); }
 });
 
-test('blocks dispatch when an explicitly detected cookie exceeds the local mapping limit', async () => {
+test('masks and restores long cookies without depending on the historical mapping limit', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'csep-cookie-limit-'));
   installClientPrivacy(dir, () => {});
   try {
     const prepare = createClientPrivacySession('cookie-limit', async texts => texts.map(() => []));
     const value = `sid=${'x'.repeat(5000)}`;
     for (const output of [`Cookie: ${value}`, JSON.stringify({ cookie: value }), `{"cookie":"${value}",`]) {
-      await assert.rejects(prepare({ input: [{ type: 'function_call_output', output }] }), /本次未发送/u);
+      const result = await prepare({ input: [{ type: 'function_call_output', output }] });
+      try {
+        const wire = JSON.stringify(result.payload);
+        const alias = [...wire.matchAll(tokenPattern)].find(match => match[1] === 'CREDENTIAL')?.[0];
+        assert.ok(alias && !wire.includes(value));
+        assert.equal(result.restore?.restoreField('Cookie', alias), value);
+      } finally { result.restore?.dispose(); }
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -907,16 +1022,18 @@ test('preserves business prose and public or unrelated addresses; masks only det
   }
   const split = { role: 'user', content: [{ type: 'input_text', text: region + '合成柳岸路' }, { type: 'input_text', text: ' 81 号 2 栋。' }] }
   const mixed = { role: 'user', content: [{ type: 'input_text', text: '这是公开门店的地址：' }, { type: 'input_image', image_url: 'https://example.test/p.png' }, { type: 'input_text', text: detail }] }
-  const body = JSON.stringify({ input: [split, mixed, { type: 'function_call_output', output: detail }] })
+  const address = region + detail + '。'
+  const body = JSON.stringify({ input: [split, mixed, { type: 'function_call_output', output: address }] })
   const result = prepareGatewayPrivacyBody(body)
   try {
-    assert.equal(result.masked.address, 1)
+    assert.equal(result.masked.address, 2)
     const items = JSON.parse(result.body).input
     const masked = items[0].content.map((block: { text: string }) => block.text).join('')
     assert.equal(masked, `${region}${masked.match(addressPattern)?.[0]}。`)
     assert.equal(result.restoreText(masked), region + detail + '。')
     assert.deepEqual(items[1], mixed)
-    assert.equal(items[2].output, detail)
+    assert.equal(items[2].output, masked)
+    assert.equal(redactKnowledgeText(address, [], ['address']).markdown, `${region}[地址已隐藏]。`)
   } finally { result.dispose() }
 })
 

@@ -4,7 +4,8 @@
  * 原生目录弹框与主题同步由控制层持有窗口句柄；默认工作目录由任务服务准备。
  * 审批响应是执行层的控制信号。
  */
-import { app, WebContentsView, dialog, nativeTheme, shell } from 'electron'
+import { app, dialog, shell } from 'electron'
+import { closePrivacyPreview, createPrivacyPreview } from '../privacy-preview-protocol'
 import { logger } from '../../common/logger'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
@@ -17,7 +18,7 @@ import { fileStorageCommand } from '../../../src/shared/file-storage'
 import { windowsWechatShareStatusSchema } from '../../../src/shared/windows-wechat-share-contracts'
 import { WINDOW_CHROME_HEIGHT, WINDOW_THEME_COLORS } from '../../common/window-layout'
 import { INVOKE_CHANNELS, SEND_CHANNELS } from '../channels'
-import { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias } from '../../../src/shared/ipc'
+import { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_TYPES } from '../../../src/shared/ipc'
 import { clientPrivacySettings, deleteClientPrivacyMapping, deleteClientPrivacyMappings, listClientPrivacyMappings, revealClientPrivacyMapping, setClientPrivacySettings } from '../../pi/sdk/client-privacy'
 import { NO_INPUT, listener, route } from '../router'
 
@@ -37,91 +38,6 @@ const fileSelectionInput = z.object({ path: z.string().max(4096).refine(isAbsolu
 const windowTheme = z.enum(['light', 'dark'])
 const directorySelection = z.string().trim().max(32768).refine(path => !path || isAbsolute(path)).optional()
 const trusted = { trustedMainFrame: true } as const
-const revealingCredential = new WeakMap<Electron.BrowserWindow, { id: string; stop: () => void }>()
-const credentialInline = z.object({ id: z.string().uuid(), x: z.number().min(0).max(1), y: z.number().min(0).max(1),
-  width: z.number().gt(0).max(1), height: z.number().gt(0).max(1) }).strict()
-const windowThemes = new WeakMap<Electron.BrowserWindow, 'light' | 'dark'>()
-// The inline guest has no preload or access to the app renderer. The credential
-// is injected only as text, never placed in the URL or returned over app IPC.
-function credentialViewerDocument(theme: 'light' | 'dark'): string {
-  return `<!doctype html><html lang="zh-CN" data-theme="${theme}"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>原值</title>
-<style>
-:root{color-scheme:light;--panel:#fff;--ink:#302e34;--line:#e5dfe4;--accent:#9e343b}
-:root[data-theme=dark]{color-scheme:dark;--panel:#1a1d26;--ink:#f2f4f8;--line:#333948;--accent:#e58b90}
-*{box-sizing:border-box}body{margin:0;background:var(--panel);color:var(--ink)}
-pre{height:100dvh;margin:0;padding:8px 10px;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;border:1px solid var(--line);border-radius:6px;font:13px/1.55 ui-monospace,Consolas,monospace;user-select:text}
-pre:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
-</style></head><body><pre id="value" aria-label="原值" tabindex="0"></pre></body></html>`
-}
-
-async function showCredentialViewer(parent: Electron.BrowserWindow, original: string, current: () => boolean,
-  subscribe: (callback: () => void) => () => void, inline: z.infer<typeof credentialInline>, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || !current() || parent.isDestroyed() || !parent.isFocused()) return
-  const theme = windowThemes.get(parent) ?? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
-  const content = parent.getContentBounds()
-  const x = Math.floor(content.width * inline.x), y = Math.floor(content.height * inline.y)
-  const width = Math.min(480, Math.floor(content.width * inline.width), content.width - x)
-  const height = Math.min(84, Math.floor(content.height * inline.height), content.height - y)
-  if (width < 1 || height < 1) throw appError('INVALID_STATE')
-  const viewer = new WebContentsView({
-    webPreferences: { partition: 'client-credential-viewer', sandbox: true, contextIsolation: true, nodeIntegration: false,
-      devTools: false, webviewTag: false, navigateOnDragDrop: false, spellcheck: false },
-  })
-  const { webContents } = viewer
-  let attached = false, stopped = false
-  let resolveClosed!: () => void
-  const closed = new Promise<void>(resolve => { resolveClosed = resolve })
-  const stop = () => {
-    if (stopped) return
-    stopped = true
-    try {
-      if (attached && !parent.isDestroyed()) parent.contentView.removeChildView(viewer)
-      if (!webContents.isDestroyed()) webContents.close()
-    } finally { resolveClosed() }
-  }
-  const unsubscribe = subscribe(() => { if (!current()) stop() })
-  const timer = setTimeout(stop, 30_000)
-  parent.on('blur', stop)
-  parent.on('resize', stop)
-  parent.once('closed', stop)
-  signal.addEventListener('abort', stop, { once: true })
-  try {
-    webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-    webContents.on('will-navigate', event => event.preventDefault())
-    webContents.on('will-redirect', event => event.preventDefault())
-    webContents.on('before-input-event', (event, input) => {
-      if (input.type !== 'keyDown') return
-      if (input.key === 'Escape' || input.key === 'Tab') {
-        event.preventDefault()
-        stop()
-        if (!parent.isDestroyed() && parent.isFocused()) parent.webContents.focus()
-      } else if ((input.control || input.meta) && input.key.toLowerCase() === 'r') event.preventDefault()
-    })
-    webContents.once('render-process-gone', stop)
-    webContents.once('destroyed', stop)
-    await webContents.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(credentialViewerDocument(theme))}`)
-    if (stopped || !current() || parent.isDestroyed() || !parent.isFocused()) return
-    await webContents.executeJavaScript(`void (document.getElementById('value').textContent = ${JSON.stringify(original)})`)
-    if (stopped || !current() || parent.isDestroyed() || !parent.isFocused()) return
-    viewer.setBounds({ x, y, width, height })
-    viewer.setBorderRadius(6)
-    parent.contentView.addChildView(viewer)
-    attached = true
-    await closed
-  } catch {
-    if (!stopped) throw appError('INVALID_STATE')
-  } finally {
-    clearTimeout(timer)
-    unsubscribe()
-    signal.removeEventListener('abort', stop)
-    parent.removeListener('blur', stop)
-    parent.removeListener('resize', stop)
-    parent.removeListener('closed', stop)
-    stop()
-  }
-}
 
 export const systemRoutes = [
   route(INVOKE_CHANNELS.FILE_STORAGE, fileStorageCommand, async (ctx, input) => {
@@ -148,34 +64,29 @@ export const systemRoutes = [
     z.object({ type: z.literal('ner'), nerEnabled: z.boolean() }).strict(),
     z.object({ type: z.literal('scope'), types: z.array(z.enum(CLIENT_PRIVACY_TYPES)).max(CLIENT_PRIVACY_TYPES.length) }).strict(),
     z.object({ type: z.literal('list-mappings') }).strict(),
-    z.object({ type: z.literal('reveal'), alias: z.string().max(64).regex(new RegExp(`^(?:${CLIENT_PRIVACY_ALIAS})$`)),
-      inline: credentialInline.optional() }).strict(),
-    z.object({ type: z.literal('hide-credential'), id: credentialInline.shape.id }).strict(),
+    z.object({ type: z.literal('reveal'), alias: z.string().max(64).regex(new RegExp(`^(?:${CLIENT_PRIVACY_ALIAS})$`)), theme: windowTheme }).strict(),
+    z.object({ type: z.literal('close-preview'), previewId: z.string().uuid() }).strict(),
     z.object({ type: z.literal('delete-mapping'), alias: z.string().max(64).regex(new RegExp(`^(?:${CLIENT_PRIVACY_ALIAS})$`)) }).strict(),
     z.object({ type: z.literal('delete-mappings'), aliases: z.array(z.string().max(64).regex(new RegExp(`^(?:${CLIENT_PRIVACY_ALIAS})$`))).min(1).max(1000) }).strict(),
   ]), async (ctx, input) => {
     if (!ctx.backend.currentScope()) throw appError('AUTH_REQUIRED')
     switch (input.type) {
       case 'list-mappings': return { success: true, data: { mappings: await listClientPrivacyMappings() } }
-      case 'hide-credential': {
-        const window = ctx.window()
-        const entry = window && revealingCredential.get(window)
-        if (entry?.id === input.id) entry.stop()
-        return { success: true }
-      }
+      case 'close-preview': closePrivacyPreview(input.previewId); return { success: true }
       case 'reveal': {
-        if (!isClientPrivacyCredentialAlias(input.alias)) return { success: true, data: await revealClientPrivacyMapping(input.alias) }
-        const window = ctx.window(), inline = input.inline
-        if (!window || !inline || !window.isFocused()) throw appError('INVALID_STATE')
-        revealingCredential.get(window)?.stop()
-        const abort = new AbortController()
-        const entry = { id: inline.id, stop: () => abort.abort() }
-        revealingCredential.set(window, entry)
+        const window = ctx.window()
+        if (!window || window.isDestroyed() || !window.isFocused()) throw appError('INVALID_STATE')
+        let previewId: string | undefined
         try {
-          const data = await revealClientPrivacyMapping(input.alias, (original, current) =>
-            showCredentialViewer(window, original, current, callback => ctx.backend.authSession.subscribeAccessToken(callback), inline, abort.signal))
-          return { success: true, data }
-        } finally { if (revealingCredential.get(window) === entry) revealingCredential.delete(window) }
+          const data = await revealClientPrivacyMapping(input.alias, async (original, current) => {
+            previewId = createPrivacyPreview(window, original, input.theme, current,
+              callback => ctx.backend.authSession.subscribeAccessToken(callback))
+          })
+          return { success: true, data: { revealStatus: data.revealStatus, previewId } }
+        } catch (error) {
+          if (previewId) closePrivacyPreview(previewId)
+          throw error
+        }
       }
       case 'delete-mapping': await deleteClientPrivacyMapping(input.alias); return { success: true }
       case 'delete-mappings': await deleteClientPrivacyMappings(input.aliases); return { success: true }
@@ -265,7 +176,6 @@ export const systemRoutes = [
   route(INVOKE_CHANNELS.WINDOW_SET_THEME, windowTheme, async (ctx, input) => {
     const window = ctx.window()
     if (!window) throw appError('INTERNAL_ERROR', { details: { reason: 'main window unavailable' } })
-    windowThemes.set(window, input)
     const colors = WINDOW_THEME_COLORS[input]
     if (process.platform === 'win32') {
       window.setTitleBarOverlay({ color: `${colors.color}00`, symbolColor: colors.symbolColor, height: WINDOW_CHROME_HEIGHT })

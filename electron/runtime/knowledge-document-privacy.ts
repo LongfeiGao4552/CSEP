@@ -1,8 +1,8 @@
 import type { KnowledgeRequest } from '../../src/shared/knowledge-contracts'
 import { KnowledgeApiError, knowledgeAbortable } from '../common/platform/knowledge-api'
 import type { AttachmentExtractionRuntime } from './attachment-extraction-runtime'
-import { redactKnowledgeText } from '../pi/sdk/gateway-egress-privacy'
-import { privacyNerIpcTextUnits, privacyNerIpcBatchWindowBudget, privacyNerWindowCost, scanClientPrivacy, type ModelSpan } from '../pi/sdk/client-privacy-model'
+import { clientPrivacyNerInput, redactKnowledgeText } from '../pi/sdk/gateway-egress-privacy'
+import { privacyNerContextSegments, privacyNerIpcBatchWindowBudget, privacyNerMaxBatchTexts, privacyNerWindowCost, scanClientPrivacy, type ModelSpan } from '../pi/sdk/client-privacy-model'
 import { randomBytes } from 'node:crypto'
 import { clientPrivacySettings } from '../pi/sdk/client-privacy'
 
@@ -42,40 +42,34 @@ export async function prepareKnowledgeMarkdown(
   return { markdown, replacements: result.replacements, warnings }
 }
 
-export async function scanDocumentPrivacyText(text: string, signal: AbortSignal, scan = scanClientPrivacy, useNer = true) {
+export async function scanDocumentPrivacyText(text: string, signal: AbortSignal, scan = scanClientPrivacy, useNer = true,
+  onIncomplete?: () => void) {
+  if (!useNer) { signal.throwIfAborted(); return [] }
+  const source = clientPrivacyNerInput(text)
   const spans: ModelSpan[] = []
   const unique = new Set<string>()
   const scope = randomBytes(32).toString('hex')
-  const scalarBoundary = (at: number) => /[\uDC00-\uDFFF]/.test(text.charAt(at)) ? at - 1 : at
-  // The NER worker performs tokenizer-aware 512-token windows with a 128-token overlap.
-  // This outer IPC batching only bounds how many independently scanned texts are queued.
-  const overlapUnits = 512
-  const batchWindowBudget = privacyNerIpcBatchWindowBudget
-  let offset = 0
-  while (useNer && offset < text.length) {
+  const pieces = [...privacyNerContextSegments(source)].filter(piece => piece.text.trim())
+  for (let offset = 0; offset < pieces.length;) {
     signal.throwIfAborted()
-    const batch: { offset: number; text: string }[] = []
-    let estimatedWindows = 0
-    while (batch.length < 8 && offset < text.length) {
-      const end = scalarBoundary(Math.min(text.length, offset + privacyNerIpcTextUnits))
-      const content = text.slice(offset, end)
-      if (content.trim()) {
-        const cost = privacyNerWindowCost(content)
-        if (batch.length && estimatedWindows + cost > batchWindowBudget) break
-        batch.push({ offset, text: content })
-        estimatedWindows += cost
-      }
-      offset = end === text.length ? end : scalarBoundary(end - overlapUnits)
+    let end = offset, windows = 0
+    while (end < pieces.length && end - offset < privacyNerMaxBatchTexts &&
+      windows + privacyNerWindowCost(pieces[end].text) <= privacyNerIpcBatchWindowBudget) {
+      windows += privacyNerWindowCost(pieces[end++].text)
     }
-    if (!batch.length) continue
-    const recognised = await scan(batch.map(item => item.text), scope, signal)
+    const batch = pieces.slice(offset, end)
+    offset = end
+    const recognised = await scan(batch.map(item => item.text), scope, signal).catch(() => undefined)
     signal.throwIfAborted()
     if (!recognised || recognised.length !== batch.length || recognised.some(result => !result)) {
-      throw new KnowledgeApiError(422, 'DOCUMENT_REDACTION_INCOMPLETE')
+      if (!onIncomplete) throw new KnowledgeApiError(422, 'DOCUMENT_REDACTION_INCOMPLETE')
+      onIncomplete()
+      if (!recognised || recognised.length !== batch.length) continue
     }
     for (const [index, item] of batch.entries()) {
-      for (const [start, end, kind] of recognised[index]!) {
-        const absolute: ModelSpan = [item.offset + start, item.offset + end, kind]
+      for (const [start, end, kind] of recognised[index] ?? []) {
+        if (start < 0 || end <= start || end > item.text.length) continue
+        const absolute: ModelSpan = [item.start + start, item.start + end, kind]
         const key = `${absolute[0]}:${absolute[1]}:${absolute[2]}`
         if (!unique.has(key)) { unique.add(key); spans.push(absolute) }
       }

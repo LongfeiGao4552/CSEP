@@ -64,6 +64,24 @@ export function* privacyNerSegments(text: string) {
   }
 }
 
+// Keep the full-context pass, and also inspect distinct paragraphs on their own.
+// A nearby record in a long token window can suppress a valid entity even when
+// inference succeeds. Both views report offsets against the same original text.
+export function* privacyNerContextSegments(text: string) {
+  yield* privacyNerSegments(text)
+  const separator = /\r?\n[ \t]*(?:\r?\n[ \t]*)+/g
+  let start = 0
+  for (const match of text.matchAll(separator)) {
+    for (const part of privacyNerSegments(text.slice(start, match.index))) {
+      yield { text: part.text, start: start + part.start, end: start + part.end }
+    }
+    start = match.index + match[0].length
+  }
+  if (start) for (const part of privacyNerSegments(text.slice(start))) {
+    yield { text: part.text, start: start + part.start, end: start + part.end }
+  }
+}
+
 function acquire(signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false)
   if (!pending) { pending = true; return Promise.resolve(true) }

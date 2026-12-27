@@ -454,8 +454,10 @@ test('conversation text attachments share a protected copy and never fall back t
   const longDraft = await privacy.draft(large)
   assert.ok(longDraft.protected && longDraft.text?.endsWith(read.text))
   fail = true
-  const unavailable = await privacy.draft({ ...file, sha256: 'd'.repeat(64) })
-  assert.deepEqual(unavailable, { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' })
+  const degraded = await privacy.draft({ ...file, sha256: 'd'.repeat(64) })
+  assert.ok(degraded.protected && 'nerIncomplete' in degraded && degraded.nerIncomplete)
+  assert.match(degraded.text, /\[\[SEP_PHONE_/u)
+  assert.doesNotMatch(degraded.text, /13900001234/u)
   assert.deepEqual(await privacy.draft({ ...file, extractionStatus: 'partial' }), { protected: true, status: 'TEXT_ATTACHMENT_UNAVAILABLE' })
   enabled = false
   assert.deepEqual(await privacy.draft(file), { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' })

@@ -34,6 +34,7 @@ import { installFileLogging } from './common/file-log';
 import { recordWechatShare, wechatShareLogScope } from './common/wechat-share-log';
 import { createRequestContext } from './controller/request-context';
 import { registerRoutes } from './controller/router';
+import { installPrivacyPreviewProtocol } from './controller/privacy-preview-protocol';
 import { cleanExpiredMacWechatShares, discardMacWechatShare, receiveMacWechatShare } from './runtime/mac-wechat-share';
 import { receiveWindowsWechatShare } from './runtime/windows-wechat-share';
 import { listeners, routes } from './controller/routes';
@@ -189,6 +190,7 @@ if (deepLinks.primary) app.whenReady().then(async () => {
     bridge.setTaskObserver(taskDesktopNotifier);
     const uninstallResultFiles = installResultFileProtocol(backend.resultFiles);
     app.once('will-quit', uninstallResultFiles);
+    app.once('will-quit', installPrivacyPreviewProtocol());
     registerRoutes({ ...createRequestContext(backend, () => bridge.currentWindow(), updater), rendererDocument, windowClose }, { routes, listeners });
     const onSystemResume = () => {
       backend.wakeScheduledTasks();
