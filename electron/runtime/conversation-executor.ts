@@ -118,6 +118,10 @@ export interface ConversationExecutorOptions {
   workspaceXlsx?: import('../domain/xlsx-analysis').RunXlsxQuery
   convertSpreadsheet?: import('../domain/xlsx-analysis').ConvertSpreadsheet
   browserWorkspace?: import('../domain/browser-workspace').BrowserWorkspaceRuntimePort
+  virtualDesktop?: {
+    acquireAgent: (taskId: string, signal: AbortSignal) => Promise<import('../domain/virtual-desktop').VirtualDesktopAgent | undefined>
+    releaseTask: (taskId: string) => Promise<void> | void
+  }
   taskManager: TaskManager
   taskRunStore: TaskRunStorePort | null
   workPlanStore?: WorkPlanStorePort | null
@@ -261,6 +265,7 @@ export class ConversationExecutor {
     const mediaEvidence = modelEvidence ? trackMediaToolFailureEvidence() : undefined
     let artifactDirectory: ConversationArtifactDirectory | undefined
     let localMedia: BoundLocalMedia | undefined
+    let virtualDesktop: import('../domain/virtual-desktop').VirtualDesktopAgent | undefined
     let artifactsScanned = false
     const startedAt = Date.now()
     const receivedAt = queued.messageReceivedAt ?? (queued.messageId ? startedAt : task.createdAt)
@@ -720,6 +725,11 @@ export class ConversationExecutor {
               toolName: NATIVE_FIXTURE_EXTERNAL_WRITE, input: write, registeredTool: true }, signal) : Promise.resolve(false)
           },
         }) : undefined
+      const virtualDesktopAvailable = Boolean(
+        scope && interactiveConversation && !wechat && !wecom && !queued.scriptSummary && employee.vision !== false && this.options.virtualDesktop,
+      )
+      virtualDesktop = virtualDesktopAvailable && this.options.virtualDesktop
+        ? await this.options.virtualDesktop.acquireAgent(taskId, mediaSignal) : undefined
       worker = this.options.createWorker({
         context: {
           taskId,
@@ -762,6 +772,8 @@ export class ConversationExecutor {
           browserArtifactTaskId,
           browserWorkspace: scope && interactiveConversation && !wechat && !wecom
             ? this.options.browserWorkspace?.agent(scope, taskId) : undefined,
+          virtualDesktop,
+          virtualDesktopAvailable,
           browserProfileScopeDir: scope && interactiveConversation
             ? this.options.taskRunStore?.getBrowserProfileScopeDir(scope) : undefined,
           pythonExportStateDir: runPaths ? join(runPaths.taskDir, 'python-exports') : undefined,
@@ -1051,6 +1063,7 @@ export class ConversationExecutor {
       knowledgeCancellation.abort()
       await cleanupRun(taskId, runId, [
         ['browser-control', () => finishBrowserTurn?.(false)],
+        ['virtual-desktop', () => (virtualDesktop ? withTimeout(Promise.resolve(this.options.virtualDesktop?.releaseTask(taskId)), 5_000, 'virtual-desktop-release') : undefined)],
         ['video', () => this.options.video?.finishRun?.(taskId, runId)],
         ['events', () => this.options.events.forgetRun(runId)],
         ['worker', () => worker?.dispose()],

@@ -3,6 +3,16 @@ import { arrangementToolSummary, arrangementWebSearchQuery, connectorLookupActio
 import { conversationScheduleToolInput, CREATE_SCHEDULED_TASK_TOOL } from '../../src/shared/scheduled-creation'
 import { selectScheduledDeliveryEvent } from '../../src/shared/scheduled-delivery-evidence'
 import { scheduledDingTalkActionLabels } from '../../src/shared/scheduled-tasks'
+import {
+  VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL,
+  VIRTUAL_DESKTOP_ACTION_TOOL,
+  VIRTUAL_DESKTOP_HANDOFF_TOOL,
+  VIRTUAL_DESKTOP_SCREENSHOT_TOOL,
+  virtualDesktopActionSchema,
+  virtualDesktopActionSequenceSchema,
+  virtualDesktopScreenshotOptionsSchema,
+  type VirtualDesktopAction,
+} from '../../src/shared/virtual-desktop'
 import type { TaskExecutionEvent } from '../../src/shared/types'
 import { redactModelTraceText } from '../common/redact'
 import { normalizeConnectorJsonArgs } from './connector-command'
@@ -133,6 +143,55 @@ export function trackToolProgress() {
   }
 }
 
+function virtualDesktopActionLabel(input: unknown): string {
+  const actionInput = input && typeof input === 'object' ? { ...(input as Record<string, unknown>) } : input
+  if (actionInput && typeof actionInput === 'object') {
+    delete (actionInput as Record<string, unknown>).detail
+    delete (actionInput as Record<string, unknown>).includeElements
+  }
+  const parsed = virtualDesktopActionSchema.safeParse(actionInput)
+  if (!parsed.success) return '操作虚拟桌面'
+  const action: VirtualDesktopAction = parsed.data
+  switch (action.action) {
+    case 'click':
+      return action.button === 'right' ? '右键点击虚拟桌面' : '点击虚拟桌面页面'
+    case 'double_click':
+      return '双击虚拟桌面内容'
+    case 'right_click':
+      return '右键点击虚拟桌面'
+    case 'move':
+      return '移动虚拟桌面鼠标'
+    case 'mouse_down':
+    case 'mouse_up':
+      return '操作虚拟桌面鼠标'
+    case 'drag':
+      return '拖拽虚拟桌面内容'
+    case 'scroll':
+      return action.deltaY >= 0 ? '向下滚动虚拟桌面' : '向上滚动虚拟桌面'
+    case 'type_text':
+      return '向虚拟桌面输入文字'
+    case 'press_key':
+      return '向虚拟桌面发送按键'
+    case 'hotkey':
+      return '执行虚拟桌面快捷键'
+    case 'launch_app': {
+      const urlLabel = browserPageLabel(action.target, '打开虚拟桌面网页')
+      if (urlLabel) return urlLabel
+      return '打开虚拟桌面应用'
+    }
+    case 'wait':
+      return '等待虚拟桌面响应'
+    case 'click_element':
+      return action.doubleClick
+        ? '双击虚拟桌面控件'
+        : action.button === 'right'
+          ? '右键点击虚拟桌面控件'
+          : '点击虚拟桌面控件'
+    case 'fill_element':
+      return '填写虚拟桌面输入框'
+  }
+}
+
 /** Build display metadata from known inputs. Never copy an arbitrary tool input or message body. */
 function describeArrangementTool(data: Record<string, unknown>, recipientName?: (id: string) => string | undefined): ArrangementToolDetail {
   const { toolName, toolLabel } = data
@@ -142,6 +201,32 @@ function describeArrangementTool(data: Record<string, unknown>, recipientName?: 
   if (toolName === CREATE_SCHEDULED_TASK_TOOL) {
     const title = conversationScheduleToolInput.safeParse(input).data?.candidate?.task.title
     return { label: scheduleCreationToolLabel(displayText(title)) }
+  }
+  if (toolName === VIRTUAL_DESKTOP_SCREENSHOT_TOOL) {
+    const summary = arrangementToolSummary.safeParse(displayText(data.toolSummary)).data
+    const parsed = virtualDesktopScreenshotOptionsSchema.safeParse(input ?? {})
+    const label = parsed.success && parsed.data.crop
+      ? '放大查看虚拟桌面区域'
+      : parsed.success && parsed.data.detail === 'high'
+        ? '高清查看虚拟桌面画面'
+        : '查看虚拟桌面画面'
+    return { ...(summary ? { summary } : {}), label }
+  }
+  if (toolName === VIRTUAL_DESKTOP_HANDOFF_TOOL) {
+    const summary = arrangementToolSummary.safeParse(displayText(data.toolSummary)).data
+    return { ...(summary ? { summary } : {}), label: '等待你接管虚拟桌面' }
+  }
+  if (toolName === VIRTUAL_DESKTOP_ACTION_TOOL) {
+    const summary = arrangementToolSummary.safeParse(displayText(data.toolSummary)).data
+    return { ...(summary ? { summary } : {}), label: virtualDesktopActionLabel(input) }
+  }
+  if (toolName === VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL) {
+    const summary = arrangementToolSummary.safeParse(displayText(data.toolSummary)).data
+    const parsed = virtualDesktopActionSequenceSchema.safeParse(input)
+    const label = parsed.success
+      ? `连续执行 ${parsed.data.steps.length} 步虚拟桌面操作`
+      : '批量操作虚拟桌面'
+    return { ...(summary ? { summary } : {}), label }
   }
   if (toolName === 'read') {
     const name = typeof input?.path === 'string' && !/[\\/]$/.test(input.path) ? win32.basename(input.path) : ''

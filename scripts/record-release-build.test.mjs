@@ -28,8 +28,10 @@ async function fixture(t, { platform = 'darwin', channel = 'beta', version = VER
     : [`SEP-Client-${version}-win-x64.exe`]
   for (const name of artifacts) await writeFile(join(directory, name), `artifact:${name}`)
   if (platform === 'win32') {
-    await mkdir(join(directory, 'win-unpacked'))
+    await mkdir(join(directory, 'win-unpacked', 'resources', 'virtual-desktop'), { recursive: true })
     await writeFile(join(directory, 'win-unpacked', 'SEP.exe'), 'unpacked executable')
+    await writeFile(join(directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use.exe'), 'vd host executable')
+    await writeFile(join(directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use-worker.exe'), 'vd worker executable')
     await writeFile(join(directory, `${artifacts[0]}.blockmap`), 'required blockmap')
   }
   const manifestName = platform === 'darwin' ? 'latest-mac.yml' : 'latest.yml'
@@ -49,7 +51,14 @@ async function fixture(t, { platform = 'darwin', channel = 'beta', version = VER
       calls.push({ type: 'signature', channel: requestedChannel, options: supplied })
       return {
         channel, platform, version,
-        files: [...artifacts.map(name => join(directory, name)), ...(platform === 'win32' ? [join(directory, 'win-unpacked', 'SEP.exe')] : [])],
+        files: [
+          ...artifacts.map(name => join(directory, name)),
+          ...(platform === 'win32' ? [
+            join(directory, 'win-unpacked', 'SEP.exe'),
+            join(directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use.exe'),
+            join(directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use-worker.exe'),
+          ] : []),
+        ],
       }
     },
     manifestVerifier: async (...args) => {
@@ -413,7 +422,12 @@ test('Windows default signature verifier still checks installer AND win-unpacked
     return { stdout: JSON.stringify({ valid: true, publisherMatches: true, timestamped: true }), stderr: '' }
   }
   const result = await f.record()
-  assert.deepEqual(checked, [join(f.directory, f.artifacts[0]), join(f.directory, 'win-unpacked', 'SEP.exe')])
+  assert.deepEqual(checked, [
+    join(f.directory, f.artifacts[0]),
+    join(f.directory, 'win-unpacked', 'SEP.exe'),
+    join(f.directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use.exe'),
+    join(f.directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use-worker.exe'),
+  ])
   assert.equal(result.files.some(file => file.name.includes('win-unpacked')), false)
 })
 

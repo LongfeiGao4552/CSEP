@@ -95,6 +95,7 @@ function filePathFromInput(input: unknown): string | null {
 export interface TaskRuntimeOptions {
   wechatFullFileAccess?: ConversationExecutorOptions['wechatFullFileAccess']
   browserWorkspace?: ConversationExecutorOptions['browserWorkspace']
+  virtualDesktop?: ConversationExecutorOptions['virtualDesktop']
   wechatFiles?: ConversationExecutorOptions['wechatFiles']
   wechatOutbound?: ConversationExecutorOptions['wechatOutbound']
   wechatScheduledResults?: ConversationExecutorOptions['wechatScheduledResults']
@@ -304,6 +305,7 @@ export class TaskRuntime {
     this.scriptJobs?.enable()
     this.conversationExecutor = new ConversationExecutor({
       browserWorkspace: options.browserWorkspace,
+      virtualDesktop: options.virtualDesktop,
       taskManager: this.taskManager,
       taskRunStore: this.taskRunStore,
       conversationArtifacts: options.conversationArtifactStore ?? new ConversationArtifactStore(),

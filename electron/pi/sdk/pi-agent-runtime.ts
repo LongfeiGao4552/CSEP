@@ -99,6 +99,9 @@ export interface PiAgentSessionConfig {
   browserArtifactTaskId?: string
   browserProfileScopeDir?: string
   browserWorkspace?: import('../../domain/browser-workspace').BrowserWorkspaceAgent
+  virtualDesktop?: import('../../domain/virtual-desktop').VirtualDesktopAgent
+  /** True when the host supports local virtual desktop control even if currently toggled off by the user. */
+  virtualDesktopAvailable?: boolean
   employeeProfile?: import('../../domain/employee-profile').EmployeeProfile
   /** Host-owned instructions retained outside compacted conversation history. */
   fixedSystemPrompt?: string

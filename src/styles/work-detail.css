@@ -363,6 +363,7 @@
   .ent-transcript-node-heading .ent-chip { max-width: 90px; white-space: normal; }
 }
 .ent-wk-file-approval { margin: 0 16px 12px; padding: 12px; border: 1px solid currentColor; border-radius: 8px; overflow-wrap: anywhere; }
+.ent-conversation-foot > .ent-wk-file-approval { margin: 0 0 10px; padding: 10px 12px; border-color: var(--ent-line-strong); border-radius: 10px; background: var(--ent-panel); }
 .ent-wk-file-approval p { margin: 6px 0; }
 .ent-wk-file-approval summary { cursor: pointer; }
 .ent-wk-file-diff { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr)); gap: 12px; margin-top: 8px; }

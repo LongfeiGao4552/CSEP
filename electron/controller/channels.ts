@@ -8,6 +8,7 @@
 /** renderer -> main，`ipcRenderer.invoke` / `ipcMain.handle`。 */
 export const INVOKE_CHANNELS = {
   BROWSER_WORKSPACE_COMMAND: 'browser-workspace:command',
+  VIRTUAL_DESKTOP_COMMAND: 'virtual-desktop:command',
   MARKETPLACE_OPEN: 'marketplace:open',
   AUTH_OPEN_FORGOT_PASSWORD: 'auth:open-forgot-password',
   MULTIMEDIA_GET_SETTINGS: 'multimedia:get-settings',
@@ -244,6 +245,7 @@ export const SEND_CHANNELS = {
 /** main -> renderer，`webContents.send` / `ipcRenderer.on`。 */
 export const EVENT_CHANNELS = {
   BROWSER_WORKSPACE_CHANGED: 'browser-workspace:changed',
+  VIRTUAL_DESKTOP_CHANGED: 'virtual-desktop:changed',
   WINDOW_EXPANDED_CHANGED: 'window:expanded-changed',
   WINDOW_CLOSE_REQUESTED: 'window:close-requested',
   SKILL_IMPORT_STATE_CHANGED: 'skill-import:state-changed',

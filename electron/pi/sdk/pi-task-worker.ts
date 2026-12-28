@@ -58,6 +58,8 @@ export interface PiTaskWorkerContext {
   browserArtifactTaskId?: PiAgentSessionConfig['browserArtifactTaskId']
   browserProfileScopeDir?: PiAgentSessionConfig['browserProfileScopeDir']
   browserWorkspace?: PiAgentSessionConfig['browserWorkspace']
+  virtualDesktop?: PiAgentSessionConfig['virtualDesktop']
+  virtualDesktopAvailable?: PiAgentSessionConfig['virtualDesktopAvailable']
   employeeProfile?: PiAgentSessionConfig['employeeProfile']
   fixedSystemPrompt?: string
   arrangementNodeId?: string
@@ -233,6 +235,8 @@ export class PiTaskWorker {
         browserArtifactTaskId: this.context.browserArtifactTaskId,
         browserProfileScopeDir: this.context.browserProfileScopeDir,
         browserWorkspace: this.context.browserWorkspace,
+        virtualDesktop: this.context.virtualDesktop,
+        virtualDesktopAvailable: this.context.virtualDesktopAvailable,
         employeeProfile: this.context.employeeProfile,
         fixedSystemPrompt: this.context.fixedSystemPrompt,
         arrangementNodeId: this.context.arrangementNodeId,

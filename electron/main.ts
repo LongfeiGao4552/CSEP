@@ -22,6 +22,7 @@ import type { SkillImportService } from './service/skill-import-service';
 import { registerResultFileScheme, installResultFileProtocol } from './bootstrap/result-file-protocol';
 import { RendererBridge } from './bootstrap/renderer-bridge';
 import { BrowserWorkspace } from './bootstrap/browser-workspace';
+import { createVirtualDesktopRuntime } from './bootstrap/create-virtual-desktop';
 import { installShutdownHandler } from './bootstrap/shutdown';
 import { WindowCloseController } from './bootstrap/window-close';
 import { WindowCloseSettings } from './data/window-close-settings';
@@ -110,8 +111,14 @@ if (deepLinks.primary) app.whenReady().then(async () => {
       undefined,
       (taskId, active, site) => taskDesktopNotifier?.browserLoginChanged(taskId, active, site),
     );
+    const virtualDesktop = createVirtualDesktopRuntime({
+      userDataDir: app.getPath('userData'),
+      isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+      onStateChanged: state => bridge.virtualDesktopChanged(state),
+    });
     const backend = await createBackend({
       browserWorkspace,
+      virtualDesktop,
       userDataDir: app.getPath('userData'),
       renderer: bridge,
       isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
