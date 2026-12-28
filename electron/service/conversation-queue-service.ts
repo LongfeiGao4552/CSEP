@@ -177,7 +177,7 @@ export class ConversationQueueService {
 
   async enqueue(taskId: string, input: Pick<ConversationQueueEntry, 'id' | 'prompt' | 'requestKey' | 'wechat' | 'wecom'>, prepare: () => Promise<Partial<Prepared>>): Promise<ConversationQueueView & { queued: boolean }> {
     const lifecycle = this.controller.signal
-    const view = await this.access(taskId, async (record, task, assert) => {
+    const view = await this.access(taskId, async (record, task, assert, signal) => {
       const duplicate = record.entries.find(entry => entry.id === input.id)
       if (duplicate) {
         if (duplicate.prompt !== input.prompt || duplicate.requestKey !== input.requestKey || duplicate.wechat?.bindingId !== input.wechat?.bindingId ||
@@ -207,6 +207,9 @@ export class ConversationQueueService {
           record.paused = false
         }
       } else if (!task.activeRunId && !record.entries.some(entry => ['waiting', 'active', 'failed'].includes(entry.status)) && !['failed', 'interrupted'].includes(task.status) && task.executionHealth !== 'start-failed') {
+        if (!this.options.wechatBindingId && task.lastRunId && task.status === 'paused') {
+          record.skippedRunId = task.lastRunId
+        }
         record.paused = false
       }
       const queued = !!task.activeRunId || this.initialStarts.has(taskId) || !!this.options.isBusy?.(taskId)
@@ -215,9 +218,15 @@ export class ConversationQueueService {
       record.entries.push({ ...prepared, ...input, runId: input.id, createdAt: Date.now(), status: 'waiting', attachmentNames: prepared.attachmentNames ?? [] })
       await this.options.store.save(record.owner, record)
       assert()
+      if (!queued) {
+        await this.advance(record, task, assert, signal)
+        const latestTask = await this.options.getTask(taskId)
+        assert()
+        return { ...this.viewOf(record, latestTask ?? task), queued }
+      }
       return { ...this.viewOf(record, task), queued }
     })
-    if (!lifecycle.aborted) void this.drain(taskId).catch(error => {
+    if (view.queued && !lifecycle.aborted) void this.drain(taskId).catch(error => {
       if (!lifecycle.aborted) log.warn('queue scheduling failed', { taskId, error })
     })
     return view
@@ -582,6 +591,7 @@ export class ConversationQueueService {
         this.initialStarts.get(taskId)?.abort()
       }
       for (const entry of record.entries) if (['waiting', 'active', 'failed'].includes(entry.status)) entry.status = 'cancelled'
+      delete record.priorityInterruptRunId
       record.paused = true
       await this.options.store.save(record.owner, record)
       assert()

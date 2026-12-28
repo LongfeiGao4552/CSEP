@@ -1617,7 +1617,7 @@ class PiCodingAgentSession implements PiAgentSession {
     await this.persistActiveBranchToDisk()
   }
 
-  async preserveInterruptedTurnInContext(checkpoint: string | null, partialText?: string): Promise<void> {
+  async preserveInterruptedTurnInContext(checkpoint: string | null, partialText?: string, options?: { reason?: 'interrupted' | 'cancelled' }): Promise<void> {
     const sm = this.session.sessionManager
     const branch = sm.getLeafId() ? sm.getBranch() : []
     const checkpointIndex = checkpoint ? branch.findIndex(entry => entry.id === checkpoint) : -1
@@ -1691,19 +1691,27 @@ class PiCodingAgentSession implements PiAgentSession {
       return
     }
 
-    const lastSafeEntry = safeTurn.at(-1)!
-    sm.branch(lastSafeEntry.id)
-
     const lastMessageEntry = [...safeTurn].reverse().find(entry => entry.type === 'message')
     const alreadyClosedByAssistant = lastMessageEntry?.type === 'message'
       && lastMessageEntry.message.role === 'assistant'
       && lastMessageEntry.message.stopReason !== 'toolUse'
 
+    const reason = options?.reason ?? 'interrupted'
+    const preservedText = (partialText ?? '').trim() || abortedAssistantText.trim()
+    const dropUnansweredToolCalls = reason === 'cancelled' && !alreadyClosedByAssistant && !preservedText
+    const anchorEntry = dropUnansweredToolCalls
+      ? safeTurn.find(entry => entry.type === 'message' && entry.message.role === 'user')!
+      : safeTurn.at(-1)!
+    sm.branch(anchorEntry.id)
+
     if (!alreadyClosedByAssistant) {
-      const preservedText = (partialText ?? '').trim() || abortedAssistantText.trim()
-      const notice = preservedText
-        ? `${preservedText}\n\n[以上回复已被用户中途打断]`
-        : '[本轮回复尚未输出即被用户中途打断]'
+      const notice = reason === 'cancelled'
+        ? preservedText
+          ? `${preservedText}\n\n[以上回复已被用户主动终止。除非用户后续明确要求继续，否则不要继续上一轮未完成的任务。]`
+          : '[本轮回复尚未输出即被用户主动终止。除非用户后续明确要求继续，否则不要继续执行本轮已终止的任务。]'
+        : preservedText
+          ? `${preservedText}\n\n[以上回复已被用户中途打断]`
+          : '[本轮回复尚未输出即被用户中途打断]'
       const model = this.session.model
       const assistantMessage: AssistantMessage = {
         role: 'assistant',

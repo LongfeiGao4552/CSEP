@@ -54,7 +54,7 @@ export interface TaskWorkerPort {
   run(prompt: string): Promise<void>
   abort(): Promise<void>
   discardCurrentTurnFromContext?(): Promise<void>
-  preserveInterruptedTurnInContext?(partialText?: string): Promise<void>
+  preserveInterruptedTurnInContext?(partialText?: string, options?: { reason?: 'interrupted' | 'cancelled' }): Promise<void>
   dispose(): Promise<void>
 }
 

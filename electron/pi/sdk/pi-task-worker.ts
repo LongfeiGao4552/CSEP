@@ -474,10 +474,10 @@ export class PiTaskWorker {
     this.turnCheckpointCaptured = false
   }
 
-  async preserveInterruptedTurnInContext(partialText?: string): Promise<void> {
+  async preserveInterruptedTurnInContext(partialText?: string, options?: { reason?: 'interrupted' | 'cancelled' }): Promise<void> {
     if (!this.turnCheckpointCaptured) return
     if (this.session?.preserveInterruptedTurnInContext) {
-      await this.session.preserveInterruptedTurnInContext(this.turnCheckpoint, partialText)
+      await this.session.preserveInterruptedTurnInContext(this.turnCheckpoint, partialText, options)
     } else {
       await this.session?.restoreContextCheckpoint?.(this.turnCheckpoint)
     }

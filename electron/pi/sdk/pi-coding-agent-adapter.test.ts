@@ -521,6 +521,109 @@ it('persists checkpoint rollback and steer preservation across session dispose a
   }
 })
 
+it('cancel context preservation drops unanswered tool turns and marks partial replies as user-cancelled', async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'sep-pi-cancel-persist-'))
+  const restoreLog = setLogSink(() => {})
+  const bodies: Array<{ messages: Array<{ role: string; content: string | unknown[] | null }> }> = []
+  let requestCount = 0
+  let holdSecondRequest: (() => void) | null = null
+  const secondRequestEntered = new Promise<void>(resolve => { holdSecondRequest = resolve })
+  const server = createServer((request, response) => {
+    let body = ''
+    request.on('data', chunk => { body += String(chunk) })
+    request.on('end', () => {
+      requestCount++
+      bodies.push(fixtureTranscript(JSON.parse(body)) as { messages: Array<{ role: string; content: string | unknown[] | null }> })
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      if (requestCount === 1) {
+        // Turn 1 invokes a read-only built-in tool (ls) first.
+        writeResponseDelta(response, {
+          role: 'assistant',
+          tool_calls: [{ index: 0, id: 'call-ls-1', type: 'function', function: { name: 'ls', arguments: JSON.stringify({ path: '.' }) } }],
+        }, null)
+        writeResponseDelta(response, {}, 'tool_calls')
+        endResponse(response)
+        return
+      }
+      if (requestCount === 2) {
+        // After tool completion, Turn 1 is cancelled before producing any assistant text.
+        holdSecondRequest?.()
+        return
+      }
+      if (requestCount === 4) {
+        // Turn 3 streams partial text and is then cancelled.
+        writeResponseDelta(response, { role: 'assistant', content: '初步方案第一条' }, null)
+        return
+      }
+      writeResponseDelta(response, { role: 'assistant', content: `reply-${requestCount}` }, null)
+      writeResponseDelta(response, {}, 'stop')
+      endResponse(response)
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const adapter = new PiCodingAgentAdapter()
+  const baseConfig = (runId: string, resumeSessionFile?: string): PiAgentSessionConfig => ({
+    runId, modelId: 'model-a', gatewayUrl: `http://127.0.0.1:${address.port}/v1`,
+    workspaceDir: root, agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), mcpServers: [],
+    resumeSessionFile,
+    getAccessToken: async () => 'test-token',
+    authorizeTool: async () => true,
+  })
+  let session: Awaited<ReturnType<PiCodingAgentAdapter['createSession']>> | undefined
+  try {
+    // 1. Turn 1 finishes a tool call, then gets cancelled before emitting assistant text.
+    session = await adapter.createSession(baseConfig('cancel-run-1'))
+    const sessionFile = session.sessionFile
+    assert.ok(sessionFile)
+    const checkpointBeforeTurn1 = session.getContextCheckpoint?.() ?? null
+    const turn1 = session.prompt('推荐适合电商新手尝试的家居收纳类商品')
+    await secondRequestEntered
+    await session.abort()
+    await turn1.catch(() => undefined)
+    await session.preserveInterruptedTurnInContext?.(checkpointBeforeTurn1, '', { reason: 'cancelled' })
+    await session.dispose()
+    session = undefined
+
+    // 2. Turn 2 sends "你好": session carries explicit user-cancel closure and strips the unanswered tool batch.
+    session = await adapter.createSession(baseConfig('cancel-run-2', sessionFile))
+    await session.prompt('你好')
+    const turn2Messages = bodies.at(-1)!.messages
+    const turn2Json = JSON.stringify(turn2Messages)
+    assert.match(turn2Json, /推荐适合电商新手尝试的家居收纳类商品/)
+    assert.match(turn2Json, /本轮回复尚未输出即被用户主动终止/)
+    assert.match(turn2Json, /你好/)
+    assert.equal(turn2Messages.some(message => message.role === 'tool'), false)
+    const checkpointAfterTurn2 = session.getContextCheckpoint?.() ?? null
+    assert.ok(checkpointAfterTurn2)
+    await session.dispose()
+    session = undefined
+
+    // 3. Turn 3 emits partial text and is cancelled: partial text is preserved with user-cancel closure.
+    session = await adapter.createSession(baseConfig('cancel-run-3', sessionFile))
+    const turn3 = session.prompt('帮我写一份计划')
+    await new Promise(resolve => setTimeout(resolve, 60))
+    await session.abort()
+    await turn3.catch(() => undefined)
+    await session.preserveInterruptedTurnInContext?.(checkpointAfterTurn2, '初步方案第一条', { reason: 'cancelled' })
+    await session.dispose()
+    session = undefined
+
+    session = await adapter.createSession(baseConfig('cancel-run-4', sessionFile))
+    await session.prompt('换个话题，今天天气怎么样')
+    const turn4Json = JSON.stringify(bodies.at(-1)!.messages)
+    assert.match(turn4Json, /初步方案第一条/)
+    assert.match(turn4Json, /以上回复已被用户主动终止/)
+    assert.match(turn4Json, /换个话题，今天天气怎么样/)
+  } finally {
+    await session?.dispose()
+    server.close()
+    await rm(root, { recursive: true, force: true })
+    restoreLog()
+  }
+})
+
 const mediaNames: MediaToolName[] = ['media_get_capabilities', 'media_generate_image', 'media_get_job', 'media_cancel_job']
 const generationInput = {
   profileId: 'profile-a', operation: 'generate', localAssetIds: [], creativeBrief: 'A product photo',

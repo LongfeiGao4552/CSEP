@@ -1287,7 +1287,7 @@ export class ConversationExecutor {
     const firstInput = !!recovery.runId && !task.lastRunId && (task.status === TaskStatus.PENDING || task.status === TaskStatus.PAUSED) &&
       !task.prompt.trim() && !task.scheduledOrigin && arrangement?.mode === 'conversation' && !arrangement.inputSnapshot?.attachments.length
     const failedBeforeSession = !!recovery.runId && !sharedSession?.sessionFile && !task.scheduledOrigin
-      && (task.status === TaskStatus.FAILED || task.executionHealth === 'start-failed')
+      && (task.status === TaskStatus.FAILED || task.status === TaskStatus.PAUSED || task.status === TaskStatus.INTERRUPTED || task.executionHealth === 'start-failed')
       && !(await this.options.taskRunStore.list(scope, taskId)).some(run => run.outcome === 'completed')
     if (!sharedSession?.sessionFile && !firstInput && !failedBeforeSession && !recovery.wecomTurn?.group) throw new ConversationRecoveryError('SESSION_UNRECOVERABLE', 'No resumable Pi session is available for this conversation.')
 
@@ -1439,7 +1439,7 @@ export class ConversationExecutor {
       if (!finalizationFailure) {
         try {
           if (active.control === 'priority-interrupt' && active.worker.preserveInterruptedTurnInContext) {
-            await active.worker.preserveInterruptedTurnInContext(buffered)
+            await active.worker.preserveInterruptedTurnInContext(buffered, { reason: 'interrupted' })
           } else {
             if (!active.worker.discardCurrentTurnFromContext) throw new Error('The worker cannot restore its conversation checkpoint.')
             await active.worker.discardCurrentTurnFromContext()
@@ -1455,6 +1455,29 @@ export class ConversationExecutor {
       if (finalizationFailure) {
         outcome = 'failed'
         error = '中断后无法安全恢复对话上下文，队列已暂停。'
+      }
+    } else if ((active.control === 'cancel' || active.control === 'pause') && runCreated) {
+      await persist('event-drain-before-context-cleanup', () => this.options.events.drain(active.taskId))
+      buffered = this.options.events.takeResponse(active.runId)
+      if (active.worker.preserveInterruptedTurnInContext || active.worker.discardCurrentTurnFromContext) {
+        try {
+          if (active.worker.preserveInterruptedTurnInContext) {
+            await active.worker.preserveInterruptedTurnInContext(buffered, { reason: 'cancelled' })
+          } else if (!buffered) {
+            await active.worker.discardCurrentTurnFromContext?.()
+          }
+        } catch (cause) {
+          log.error('conversation context cleanup after cancel failed', { taskId: active.taskId, runId: active.runId,
+            error: cause instanceof Error ? cause.message : String(cause) })
+          if (active.worker.discardCurrentTurnFromContext) {
+            try {
+              await active.worker.discardCurrentTurnFromContext()
+            } catch (rollbackCause) {
+              log.error('conversation context fallback rollback after cancel failed', { taskId: active.taskId, runId: active.runId,
+                error: rollbackCause instanceof Error ? rollbackCause.message : String(rollbackCause) })
+            }
+          }
+        }
       }
     } else {
       buffered = this.options.events.takeResponse(active.runId)

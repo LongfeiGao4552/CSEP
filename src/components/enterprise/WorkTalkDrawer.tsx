@@ -479,7 +479,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
               onReorder={queued.reorder}
               onResume={queued.resume}
               onRecover={queued.recover}
-              onStopWork={() => void workspace.stopWork(work.id, '用户终止了这项工作')}
+              onStopWork={() => void workspace.stopWork(work.id, '用户终止了这项工作').then(() => queued.refresh())}
             />
             <AttachmentDropZone className="ent-ask" composerId={composerId} disabled={workspace.busy || sending || speech.busy || attachmentsBusy || mention.pending || !attachmentSession}>
           <div className="ent-composer-attachments" ref={setAttachmentListContainer} />
@@ -530,7 +530,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
                 </div>
                 <div className="ent-ask-actions">
                   {over || (!hasInitialInput && !work.lastRunId && !isReplying && queued.queue.items.length === 0) ? null : (
-                    <button type="button" className="ent-ask-stop" disabled={conversationBusy} onClick={() => { void workspace.stopWork(work.id, '用户终止了这项工作'); }}>
+                    <button type="button" className="ent-ask-stop" disabled={conversationBusy} onClick={() => { void workspace.stopWork(work.id, '用户终止了这项工作').then(() => queued.refresh()); }}>
                       <StopCircle size={13} aria-hidden />
                       终止
                     </button>
