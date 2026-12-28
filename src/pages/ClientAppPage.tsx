@@ -110,7 +110,8 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
   const profileWorkspace = useClientProfile();
   const { route, overview } = workspace;
   const connectorRequests = useContext(TaskConnectorRequests);
-  const pendingFileApproval = useContext(InlineFileApprovals)?.requests[0];
+  const pendingFileApproval = useContext(InlineFileApprovals)?.requests.find(request =>
+    route.name !== 'work' || request.taskId !== route.workId);
   const pendingBrowserHandoff = useContext(BrowserHandoffs)?.requests[0];
   const contentRoute = workspace.employeeBackgroundRoute;
   const contentWorkspace = route.name === 'employee' ? { ...workspace, route: contentRoute } : workspace;
@@ -230,7 +231,6 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
       }}
       actions={(
         <div className="ent-top-actions-group">
-          {pendingFileApproval && <IconHint label="查看待审批的文件操作" side="bottom"><button type="button" className="ent-btn ghost sm" aria-label="查看待审批的文件操作" onClick={() => openWorkspacePage({ name: 'work', workId: pendingFileApproval.taskId })}><ShieldCheck size={16} aria-hidden />待审批</button></IconHint>}
           {pendingBrowserHandoff && <IconHint label="打开等待人工接管的浏览器" side="bottom">
             <button type="button" className="ent-btn ghost sm" onClick={() => openWorkspacePage({ name: 'work', workId: pendingBrowserHandoff.taskId })}>
               <Globe2 size={16} aria-hidden />浏览器待接管
@@ -281,6 +281,12 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
           </button>
         </div>}
         {topBar}
+        {!settingsOpen && pendingFileApproval && <div className="ent-load-bar" role="status">
+          <button type="button" className="ent-btn sm" aria-label="查看待审批的文件操作"
+            onClick={() => openWorkspacePage({ name: 'work', workId: pendingFileApproval.taskId })}>
+            <ShieldCheck size={16} aria-hidden />有文件操作待审批，返回工作
+          </button>
+        </div>}
         {taskConnector ? <ConnectorPrompt key={activeConnectorRequest?.requestId} request={taskConnector} page={scroll} /> : request && <ConnectorPrompt key={request.id} request={request} page={scroll} />}
         <EmployeeLoadNotice state={employeeLoad} loadingLabel="正在加载员工列表" retryLabel="重试加载员工列表" />
         <EmployeeLoadNotice state={employeeStatusLoad} loadingLabel="正在加载员工状态" retryLabel="重试加载员工状态" />

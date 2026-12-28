@@ -9,6 +9,7 @@ import * as jsxRuntime from 'react/jsx-runtime';
 import { renderToStaticMarkup } from 'react-dom/server';
 import * as ts from 'typescript';
 import { FeedbackProvider, useFeedback } from '../../components/feedback/FeedbackProvider';
+import { FileActionPrompt } from '../../components/feedback/FileActionPrompt';
 import { useOperationFeedback } from '../../components/feedback/use-operation-feedback';
 import * as atoms from '../../components/enterprise/atoms';
 import { EmployeeFace } from '../../components/enterprise/EmployeeFace';
@@ -58,6 +59,7 @@ const cardDependencies: Record<string, unknown> = { react: React, 'react/jsx-run
   './ResultFileOpenMenu': { ResultFileOpenMenu }, './ResultFileVideoDetails': { ResultFileVideoDetails }, '../../shared/document-preview': { supportsDocumentPreview },
   './SaveWordCopyButton': { SaveWordCopyButton }, '../ContentCopyMenu': contentCopy,
   '../feedback/FeedbackProvider': { useFeedback },
+  '../feedback/FileActionPrompt': { FileActionPrompt },
   './file-menu-actions': fileMenuActions,
   '../../shared/result-files': resultFiles, './result-file-card.css': {} };
 compileFunction(cardSource, ['require', 'exports', 'module'], { filename: cardFilename })((id: string) => { assert.ok(Object.hasOwn(cardDependencies, id), `unexpected card import: ${id}`); return cardDependencies[id] }, cardModule.exports, cardModule);
@@ -168,18 +170,46 @@ it('shows scheduled exceptions before collapsed successes without inventing miss
   } finally { Object.defineProperty(globalThis, 'React', { configurable: true, value: previousReact }); }
 });
 
-it('keeps original selection inline but sends write approvals to the dialog', () => {
+it('shows file approvals only in the owning conversation and preserves action-specific details', () => {
   const input = { path: 'C:/docs/report.docx' };
   const request = { taskId: work.id, requestId: 'file-approval', runId: 'run', subscriptionId: 'sub', timestamp: 1, toolName: 'file_select_original', input };
-  const render = (toolName: string, taskId = work.id) => renderToStaticMarkup(<InlineFileApprovals.Provider value={{ requests: [{ ...request, toolName, taskId }], resolve() {} }}>
+  const render = (approval: Parameters<typeof isInlineFileApproval>[0], taskId = work.id) => renderToStaticMarkup(<InlineFileApprovals.Provider value={{ requests: [{ ...request, ...approval, taskId }], resolve() {} }}>
     <InlineFileApproval taskId={work.id} />
   </InlineFileApprovals.Provider>);
-  assert.equal(isInlineFileApproval(request.toolName), true);
-  assert.match(render(request.toolName), /请选择要访问的原文件.*C:\/docs\/report\.docx/);
-  assert.equal(render(request.toolName, 'other-task'), '');
-  for (const toolName of ['file_edit_once', 'file_save_as', ORIGINAL_DOCUMENT_REPLACE_TOOL]) {
-    assert.equal(isInlineFileApproval(toolName), false);
-    assert.equal(render(toolName), '');
+  assert.equal(isInlineFileApproval(request), true);
+  assert.match(render(request), /请选择要访问的原文件.*C:\/docs\/report\.docx/);
+  assert.equal(render(request, 'other-task'), '');
+
+  const edit = { toolName: 'file_edit_once', input: { path: 'C:/docs/report.md', before: '', after: '<新内容>' } };
+  assert.equal(isInlineFileApproval(edit), true);
+  const markup = render(edit);
+  assert.match(markup, /允许修改文件.*C:\/docs\/report\.md/);
+  assert.match(markup, /<details><summary>查看改动<\/summary>/);
+  assert.match(markup, /修改前.*空内容.*修改后.*&lt;新内容&gt;/);
+  assert.match(markup, /拒绝.*仅允许本次/);
+  assert.equal(render(edit, 'other-task'), '');
+
+  const backup = 'C:/backups/report.docx';
+  for (const [approval, title, detail] of [
+    [{ toolName: 'file_edit_once', input: { ...input, before: null, after: '周报正文' } }, /允许新建文件/, /查看文件内容.*周报正文/],
+    [{ toolName: 'file_edit_once', input: { ...input, before: null, newFileBytes: 12 } }, /允许新建文件/, /文件大小.*12/],
+    [{ toolName: 'file_save_as', input }, /允许保存到指定位置/, /保存到此处/],
+    [{ toolName: ORIGINAL_DOCUMENT_REPLACE_TOOL, input: { ...input, backup, purpose: '修订标题', beforeBytes: 12, afterBytes: 16 } },
+      /允许替换本地原件/, /备份位置.*C:\/backups\/report\.docx.*备份并替换/],
+  ] as const) {
+    assert.equal(isInlineFileApproval(approval), true);
+    const html = render(approval);
+    assert.match(html, title);
+    assert.match(html, detail);
+    assert.equal(render(approval, 'other-task'), '');
+  }
+  for (const other of [
+    { toolName: 'file_edit_once', input: { ...edit.input, path: 'report\n.md' } },
+    { toolName: ORIGINAL_DOCUMENT_REPLACE_TOOL, input },
+    { toolName: 'bash', input },
+  ]) {
+    assert.equal(isInlineFileApproval(other), false);
+    assert.equal(render(other), '');
   }
 });
 

@@ -22,6 +22,8 @@ export const OFFICE_TOOL_NAME = 'mcp__officecli__officecli'
 export const CAD_BUILD_TOOL_NAME = 'cad_toolbox_execute'
 export const NATIVE_FIXTURE_EXTERNAL_WRITE = 'native_fixture_external_write'
 export const isFileWriteApproval = (tool: string) => tool === 'file_edit_once' || tool === 'file_save_as' || tool === ORIGINAL_DOCUMENT_REPLACE_TOOL
+export const fileApprovalPath = z.string().min(1).regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u)
+export const textFileApproval = z.object({ path: fileApprovalPath, before: z.string().nullable(), after: z.string() }).strict()
 
 export function removeResolvedFileApproval(requests: ToolAuthorizationRequest[], event: TaskExecutionEvent): ToolAuthorizationRequest[] {
   const { data } = event

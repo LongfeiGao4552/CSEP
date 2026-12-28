@@ -130,7 +130,7 @@ function AppContent() {
 
   return <>
     <div className="electron-window-chrome electron-drag-region" aria-hidden="true" />
-    <InlineFileApprovals.Provider value={{ requests: toolApprovalRequests.filter(request => isInlineFileApproval(request.toolName)), resolve: resolveApproval }}>
+    <InlineFileApprovals.Provider value={{ requests: toolApprovalRequests.filter(isInlineFileApproval), resolve: resolveApproval }}>
       <TaskConnectorRequests.Provider value={{ requests: toolApprovalRequests.filter(isTaskConnectorRequest), resolve: resolveApproval }}>
       <BrowserHandoffs.Provider value={{ requests: toolApprovalRequests.filter(isEmbeddedBrowserHandoff), resolve: resolveApproval }}>
         <ScheduledLoginHost hidden={!authState || skillImport.state.visible || toolApprovalRequests.length > 0}>
@@ -144,7 +144,7 @@ function AppContent() {
       onConfirm={input => { void skillImport.confirmConsent(input); }} onSelectRoot={() => { void skillImport.selectRoot(); }}
       onRemoveRoot={id => { void skillImport.removeRoot(id); }} onCancel={() => { void skillImport.cancel(); }}
       onRevoke={(id, instanceId) => { void skillImport.revoke(id, instanceId); }} onCheckForUpdate={() => { void update.check(); }} />}
-    {toolApprovalRequests.filter(request => request.toolName !== CONNECT_TASK_CONNECTOR && !isInlineFileApproval(request.toolName) && !isEmbeddedBrowserHandoff(request)).map(request => <Approval key={request.requestId} request={request} onResolve={resolveApproval} />)}
+    {toolApprovalRequests.filter(request => request.toolName !== CONNECT_TASK_CONNECTOR && !isInlineFileApproval(request) && !isEmbeddedBrowserHandoff(request)).map(request => <Approval key={request.requestId} request={request} onResolve={resolveApproval} />)}
   </>;
 }
 

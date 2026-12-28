@@ -381,7 +381,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
           {isConversation ? <section className="ent-chat-panel" aria-label="工作对话">
             <WorkConversation key={`${workspace.attachmentScopeKey}:${work.id}`} openScriptPanel={setPanel} rerunDisabled={rerunDisabled} followupPermission={followupPermission} work={work} workspace={workspace} mediaRetryState={mediaSummary.retryState} onSkippedChange={setConversationSkipped} onSwitchingChange={setConversationSwitching} addFileRef={addToConversation}
               beforeComposer={<>
-                {!origin && <InlineFileApproval taskId={work.id} />}
+                {!origin && !work.fromWechat && <InlineFileApproval taskId={work.id} />}
                 <VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />
               </>} />
           </section> : !origin ? (work.isActive ? transcript : <ArrangementDiscussion work={work} workspace={workspace} execution={transcript} />)
@@ -403,6 +403,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
               </div>
             </>}
           </section> : transcript}
+          {isConversation && !origin && work.fromWechat && <InlineFileApproval taskId={work.id} />}
         </div>
         {runHistoryVisible && <div ref={historySplit.divider} className="ent-wk-split-divider" role="separator" tabIndex={0}
           aria-label="调整定时任务详情宽度" aria-orientation="vertical" aria-controls={historyId}
