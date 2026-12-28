@@ -297,7 +297,10 @@ with ZipFile('inputs/document.xlsx') as source, ZipFile('outputs/document.xlsx',
 test('uses authorized attachment names for Office inputs, independent of the guest filename', async t => {
   const { root, config } = await fixture(t)
   config.authorizeTool = async approval => approval.toolName !== 'file_select_original'
-  const path = join(root, 'source')
+  const applicationDataRoot = join(root, 'userData')
+  await mkdir(applicationDataRoot)
+  config.toolPolicy!.applicationDataRoot = applicationDataRoot
+  const path = join(applicationDataRoot, 'source')
   for (const format of ['docx', 'pptx'] as const) {
     const source = packageFixture(format)
     assert.equal(source.readUInt16LE(8), 8)

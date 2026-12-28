@@ -224,7 +224,8 @@ test('authorized unattended local access can read and edit outside, without gran
   const policy = runtimeFileToolPolicy(saved, workspaceDir, { unattended: true, scheduledFullFileAccess: true })
   const source = join(root, 'source.txt')
   await writeFile(source, 'original')
-  assert.equal(evaluateToolCall('read', { path: source }, workspaceOnly).allowed, false)
+  assert.equal(evaluateToolCall('read', { path: source }, workspaceOnly).allowed, true)
+  assert.equal(evaluateToolCall('edit', { path: source }, workspaceOnly).allowed, false)
   assert.equal(evaluateToolCall('read', { path: source }, policy).allowed, true)
   assert.equal(evaluateToolCall('bash', { command: 'echo hello' }, policy).allowed, false)
   const secret = join(root, '.env')
@@ -552,7 +553,7 @@ test('reading an external file by absolute path does not request approval before
   assert.equal(await readFile(path, 'utf8'), 'after')
 })
 
-test('direct external reads retain path protections and do not grant directory access', async t => {
+test('external files and directory listings retain path protections', async t => {
   const { root, workspaceDir, config } = await fixture(t)
   const policy = config.toolPolicy!
   const path = join(root, 'original.txt')
@@ -561,13 +562,17 @@ test('direct external reads retain path protections and do not grant directory a
   await writeFile(protectedPath, 'protected')
   const authorizeTool = async () => assert.fail('reads must not request file selection')
   const [read, ls] = managedReadTools({ ...config, authorizeTool })
-  for (const blocked of [root, protectedPath, '../original.txt']) {
+  for (const blocked of [root, protectedPath]) {
     await assert.rejects(read.execute('call', { path: blocked }, undefined, undefined, {} as never), /access denied|Unsupported file/)
   }
+  const readResult = await read.execute('call', { path: '../original.txt' }, undefined, undefined, {} as never)
+  assert.match(JSON.stringify(readResult.content), /outside/)
   assert.equal(config.toolPolicy?.fileAccess, 'workspace')
-  assert.equal(evaluateToolCall('ls', { path: root }, policy).allowed, false)
-  await assert.rejects(ls.execute('call', { path: root }, undefined, undefined, {} as never), /Path not found/)
-  for (const toolPolicy of [{ ...policy, unattended: true }, { ...policy, deniedPaths: [path] }, { ...policy, allowedPaths: [workspaceDir] }]) {
+  assert.equal(evaluateToolCall('ls', { path: root }, policy).allowed, true)
+  const listing = await ls.execute('call', { path: root }, undefined, undefined, {} as never)
+  assert.match(JSON.stringify(listing.content), /original\.txt/)
+  assert.doesNotMatch(JSON.stringify(listing.content), /\.env/)
+  for (const toolPolicy of [{ ...policy, deniedPaths: [path] }, { ...policy, allowedPaths: [workspaceDir] }]) {
     assert.equal(evaluateToolCall('read', { path }, toolPolicy).allowed, false)
     const [restrictedRead] = managedReadTools({ ...config, toolPolicy, authorizeTool })
     await assert.rejects(restrictedRead.execute('call', { path }, undefined, undefined, {} as never), /access denied/)

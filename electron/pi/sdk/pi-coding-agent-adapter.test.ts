@@ -14,6 +14,7 @@ import type { PiAgentEvent, PiAgentSessionConfig } from './pi-agent-runtime'
 import type { MediaHostTools, MediaToolName } from '../../domain/media-tools'
 import { AppError } from '../../errors/app-error'
 import { setLogSink } from '../../common/logger'
+import { effectivePermissionPolicy } from '../../domain/arrangement-plan'
 import { MODEL_THINKING_LANGUAGE_PROMPT } from '../../common/model-thinking'
 import { prepareCommonSkills } from './common-skills'
 import { OFFICE_TOOL_NAME } from './pi-office-policy'
@@ -27,6 +28,7 @@ import { BROWSER_EXTRACT, BROWSER_SAVE_ASSETS, BROWSER_SCROLL } from './pi-brows
 import { createPlaywrightMcpServer, isRoutineBrowserCall, PLAYWRIGHT_GUIDELINES, PLAYWRIGHT_HANDOFF_GUIDELINES, PLAYWRIGHT_TOOL_SNIPPETS } from './pi-playwright-mcp'
 import { evaluateDingTalkCommand } from '../../runtime/dingtalk-command'
 import { ToolApprovals } from '../../runtime/run-approvals'
+import { runtimeFileToolPolicy } from '../../runtime/file-tool-policy'
 import { MailAssistantWorkspaceRuntime } from '../../runtime/mail-assistant-workspace'
 import { MailError } from '../../runtime/mail-assistant-api'
 import type { MailAttachment } from '../../../src/shared/mail-assistant'
@@ -1036,6 +1038,83 @@ it('only advertises the host-bound PowerShell and limits the projected event to 
   const start = normalizeEvent({ type: 'tool_execution_start', toolName: RUN_POWERSHELL_TOOL, args: call.input } as unknown as AgentSessionEvent)
   assert.ok(start?.data && typeof start.data === 'object' && 'input' in start.data)
   assert.deepEqual(start.data.input, { purpose })
+})
+
+it('shares ordinary reads and script file inputs across all managed tiers and a scheduled run', async t => {
+  const outside = await mkdtemp(join(await realpath(tmpdir()), 'sep-pi-external-read-'))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  const path = join(outside, 'outside.txt')
+  const protectedPath = join(outside, '.env')
+  const marker = 'shared-read-marker'
+  const protectedContent = 'protected-read-marker'
+  await Promise.all([writeFile(path, marker), writeFile(protectedPath, protectedContent)])
+  const scriptInput = (inputPath: string) => ({ purpose: 'Read fixture', code: 'fixture', inputs: [{ path: inputPath, name: 'source.txt' }] })
+
+  for (const [preset, unattended] of [
+    ['read-only', false], ['workspace-edit', false], ['full-local', false], ['workspace-edit', true],
+  ] as const) {
+    await t.test(`${preset}${unattended ? ' scheduled' : ''}`, async () => {
+      const toolPolicy = runtimeFileToolPolicy(effectivePermissionPolicy({ preset }), outside, {
+        desktopConversation: !unattended, unattended, fullFileAccess: preset === 'full-local',
+      })
+      const approvals: string[] = []
+      const execute: NonNullable<PiAgentSessionConfig['executePython']> = async (_exe, _code, _signal, options) => {
+        const content = options?.inputs?.get('source.txt')?.toString()
+        assert.equal(content, marker)
+        return { files: new Map(), status: 'finished', exitCode: 0, stdout: content, stderr: '', truncated: false }
+      }
+      const calls = [
+        { name: 'read', input: { path } },
+        { name: 'ls', input: { path: outside } },
+        { name: 'find', input: { path: outside, pattern: '*' } },
+        { name: 'grep', input: { path: outside, pattern: marker, glob: '*.txt' } },
+        { name: RUN_PYTHON_TOOL, input: scriptInput(path) },
+        { name: RUN_POWERSHELL_TOOL, input: scriptInput(path) },
+        { name: 'ls', input: {} },
+        { name: 'find', input: { pattern: '*.txt' } },
+        { name: 'grep', input: { pattern: marker, glob: '*.txt' } },
+        { name: 'read', input: { path: protectedPath } },
+        { name: RUN_PYTHON_TOOL, input: scriptInput(protectedPath) },
+        { name: RUN_POWERSHELL_TOOL, input: scriptInput(protectedPath) },
+        ...(preset === 'full-local' ? [] : [{ name: 'write', input: { path, content: 'unapproved external change' } }]),
+        ...(preset !== 'read-only' ? [] : [{ name: 'write', input: { path: 'inside.txt', content: 'unapproved workspace change' } }]),
+      ]
+      let work = ''
+      const { bodies } = await mediaSession({
+        toolPolicy, executePython: execute, executePowerShell: execute,
+        ...(unattended && { scriptLifetime: { signal: new AbortController().signal, assertCurrent() {} } }),
+        authorizeTool: async ({ toolName }) => {
+          approvals.push(toolName)
+          return toolName === RUN_PYTHON_TOOL || toolName === RUN_POWERSHELL_TOOL
+        },
+      }, calls, undefined, async root => {
+        work = root
+        await writeFile(join(root, 'inside.txt'), marker)
+      }, async () => assert.equal(await readFile(join(work, 'inside.txt'), 'utf8'), marker))
+      const result = (index: number) => messageText(bodies[index + 1]!.messages.filter(message => message.role === 'tool').at(-1)!.content)
+      for (const index of [0, 3, 4, 5]) assert.match(result(index), /shared-read-marker/)
+      for (const index of [1, 2, 3]) {
+        assert.match(result(index), /outside\.txt/)
+        assert.doesNotMatch(result(index), /\.env/)
+      }
+      for (const index of [6, 7, 8]) {
+        assert.match(result(index), /inside\.txt/)
+        assert.doesNotMatch(result(index), /outside\.txt/)
+      }
+      for (const index of [9, 10, 11]) {
+        assert.match(result(index), /denied by task policy/)
+        assert.doesNotMatch(result(index), /protected-read-marker/)
+      }
+      if (preset !== 'full-local') assert.match(result(12), unattended ? /denied by task policy/ : /not approved/)
+      if (preset === 'read-only') assert.match(result(13), /not approved/)
+      assert.equal(await readFile(path, 'utf8'), marker)
+      assert.deepEqual(approvals, unattended ? [] : [
+        RUN_PYTHON_TOOL, RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL, RUN_POWERSHELL_TOOL,
+        ...(preset === 'full-local' ? [] : ['file_edit_once']),
+        ...(preset === 'read-only' ? ['file_edit_once'] : []),
+      ])
+    })
+  }
 })
 
 describe('bundled Python through the real Pi SDK', () => {

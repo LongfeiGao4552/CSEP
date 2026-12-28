@@ -536,7 +536,7 @@ test('fixed external script results ask only for the exact write, including same
   }
 })
 
-test('non-desktop exports and external script inputs keep the original selection requirement', async t => {
+test('external script inputs need no original selection while non-desktop replacement still does', async t => {
   const { config, root, guest, fake } = await fixture(t, false)
   const path = join(root, 'original.txt')
   await writeFile(path, 'before')
@@ -551,9 +551,13 @@ test('non-desktop exports and external script inputs keep the original selection
   assert.equal((await invoke(tool, input)).export.error?.code, 'PATH_DENIED')
   assert.deepEqual(requests.splice(0), ['run_python', 'file_select_original'])
   assert.equal(await readFile(path, 'utf8'), 'before')
-  config.toolPolicy!.allowFixedTargetScriptReplacement = true
-  await assert.rejects(invoke(tool, { purpose: 'Read external file', code: 'pass', inputs: [{ name: 'original.txt', path }] }, 'read'), /input was denied/)
-  assert.deepEqual(requests, ['run_python', 'file_select_original'])
+  const read = { purpose: 'Read external file', code: 'pass', inputs: [{ name: 'original.txt', path }] }
+  assert.equal((await invoke(tool, read, 'read')).export.status, 'not_requested')
+  assert.deepEqual(requests.splice(0), ['run_python'])
+  config.toolPolicy!.deniedPaths = [path]
+  await assert.rejects(invoke(tool, read, 'denied'), /input was denied/)
+  assert.deepEqual(requests, ['run_python'])
+  assert.equal(await readFile(path, 'utf8'), 'before')
 })
 
 test('legacy single output keeps the selected text original route without allowing a stale binding', async t => {
