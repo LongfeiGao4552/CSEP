@@ -34,6 +34,7 @@ const snapshotResult = z.object({
 })
 const noInput = z.object({}).strict()
 export const BROWSER_VISUAL_SNAPSHOT = 'mcp__playwright__browser_visual_snapshot'
+export const BROWSER_TAKE_SCREENSHOT = 'mcp__playwright__browser_take_screenshot'
 export const BROWSER_DOWNLOAD = 'mcp__playwright__browser_download'
 export const BROWSER_EXTRACT_BATCH = 'mcp__playwright__browser_extract_batch'
 export const BROWSER_CLICK_SEQUENCE = 'mcp__playwright__browser_click_sequence'
@@ -59,6 +60,16 @@ function downloadButton(control?: { role: string; label: string }): boolean {
     /下载|导出|download\b|export\b/i.test(control.label)
 }
 const downloadName = z.string().max(128).refine(name => validOutputName(name, 'browser'))
+const screenshotName = z.string().trim().min(1).max(120).refine(name => validOutputName(name, 'browser') && /\.png$/i.test(name))
+const screenshotRequestPattern = /截图|截屏|网页图|页面图|存图|保存.{0,8}图|screenshot|screen\s*capture|capture\s*(?:the\s*)?(?:page|screen|web)/i
+function messageText(content: Message['content']): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map(part => part && typeof part === 'object' && 'text' in part && typeof part.text === 'string' ? part.text : '').join('\n')
+}
+function userRequestedScreenshot(messages: Message[]): boolean {
+  return messages.some(message => message.role === 'user' && screenshotRequestPattern.test(messageText(message.content)))
+}
 const extraction = z.object({ found: z.boolean(), rows: z.array(z.record(z.string(), z.string().nullable())).optional() })
 function needsVisualRead(action: string, output: unknown): boolean {
   if (action === 'extract') {
@@ -117,20 +128,22 @@ interface BrowserSnapshot {
 export function browserContinuationTools<T extends { name: string; description: string }>(messages: Message[], tools?: T[]): T[] | undefined {
   const tabs = 'mcp__playwright__browser_tabs'
   if (!tools?.some(tool => tool.name === tabs)) return tools
+  const visibleTools = tools.some(tool => tool.name === BROWSER_TAKE_SCREENSHOT) && !userRequestedScreenshot(messages)
+    ? tools.filter(tool => tool.name !== BROWSER_TAKE_SCREENSHOT) : tools
   let browsing = false
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
     if (message.role === 'user') break
     if (message.role !== 'toolResult') continue
     if (!message.toolName.startsWith('mcp__playwright__browser_') ||
-        [tabs, 'mcp__playwright__browser_close', BROWSER_DOWNLOAD].includes(message.toolName)) return tools
+        [tabs, 'mcp__playwright__browser_close', BROWSER_DOWNLOAD].includes(message.toolName)) return visibleTools
     browsing = true
   }
-  if (!browsing) return tools
-  const deferred = tools.filter(tool => /^(?:media_|video_|local_media_process$|cad_toolbox_|\w+_scheduled_|interpret_schedule_time$|get_schedule_work_source$)/.test(tool.name))
-  if (!deferred.length) return tools
+  if (!browsing) return visibleTools
+  const deferred = visibleTools.filter(tool => /^(?:media_|video_|local_media_process$|cad_toolbox_|\w+_scheduled_|interpret_schedule_time$|get_schedule_work_source$)/.test(tool.name))
+  if (!deferred.length) return visibleTools
   const hint = '如需以下已授权工具，先调用本工具 action=list，下轮恢复完整定义。' + deferred.map(tool => tool.name).join('、')
-  return tools.filter(tool => !deferred.includes(tool)).map(tool => tool.name === tabs
+  return visibleTools.filter(tool => !deferred.includes(tool)).map(tool => tool.name === tabs
     ? { ...tool, description: tool.description + hint } : tool)
 }
 
@@ -581,7 +594,15 @@ export function createEmbeddedBrowserRuntime(
     const fullName = `mcp__playwright__${toolName}`
     calls.set(fullName, (id, input, context) => {
       const parsed = schema.safeParse(input)
-      return parsed.success ? prepare(name, toolName, id, parsed.data, context) : { kind: 'blocked', reason: '浏览器参数无效。' }
+      if (!parsed.success) {
+        return {
+          kind: 'blocked',
+          reason: name === 'take_screenshot'
+            ? 'browser_take_screenshot 仅在用户明确要求保存网页截图文件时使用，且须提供清晰可读的 .png 文件名（如 网页截图.png）；核对页面请使用 browser_snapshot、browser_extract 或 browser_visual_snapshot，勿保存中间过程截图。'
+            : '浏览器参数无效。',
+        }
+      }
+      return prepare(name, toolName, id, parsed.data, context)
     })
     tools.push({
       name: fullName, label: description, promptSnippet: description, description,
@@ -1123,7 +1144,9 @@ export function createEmbeddedBrowserRuntime(
   })
   if (outputs && !scheduled) {
     const store = new BrowserAssetStore(outputs.path, outputs.taskId)
-    tool('take_screenshot', '将活动网页截图保存为当前对话成果。', noInput, async (_, signal) => {
+    tool('take_screenshot', '仅在用户明确要求把网页截图保存为交付文件时调用，保存为指定的 .png 文件名（如 网页截图.png）。本工具不会向你返回图像内容；核对或查看页面请使用 browser_snapshot、browser_extract 或 browser_visual_snapshot，切勿在核对中间过程时调用。', z.object({
+      filename: screenshotName,
+    }).strict(), async ({ filename }, signal, context) => {
       const page = current()
       assertSite(page.url, page.status)
       let bytes = page.screenshot ? await page.screenshot(signal).catch(error => {
@@ -1136,7 +1159,11 @@ export function createEmbeddedBrowserRuntime(
         if (!image) throw new Error('Screenshot unavailable')
         bytes = Buffer.from(image.data, 'base64')
       }
-      return store.save('网页截图', bytes, 'png', signal)
+      if (context.output) {
+        try { return await context.output.publish(filename, bytes, signal) }
+        catch { throw new BrowserOperationDenied('无法保存截图文件，请检查成果目录权限或更换不重复的 .png 文件名。') }
+      }
+      return store.saveNamed(filename, bytes, signal)
     })
   }
   if (!scheduled) tool('set_mode', '按用户要求展开或收起当前对话的浏览器，收起后可继续操作。登录或验证时用 visible 和 handoff 请求人工接管。', z.object({

@@ -1,8 +1,11 @@
 import * as assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from '@earendil-works/pi-coding-agent'
 import { browserWorkspaceFixture } from './browser-workspace-fixture'
-import { browserContinuationTools, compactBrowserHistory, createEmbeddedBrowserRuntime } from './pi-browser-workspace'
+import { BROWSER_TAKE_SCREENSHOT, browserContinuationTools, compactBrowserHistory, createEmbeddedBrowserRuntime } from './pi-browser-workspace'
 import { SharedBrowserOwner } from './pi-browser-owner'
 import { browserWorkspaceAllowsPage } from '../../bootstrap/browser-workspace-network'
 import { buildExtensions } from './pi-coding-agent-adapter'
@@ -412,7 +415,7 @@ test('browser workspace tools execute directly without requesting approval', asy
     ['click', { target: 'e1' }], ['type', { target: 'e1', text: 'Example' }],
     ['fill_form', { fields: [{ name: 'Name', target: 'e1', type: 'textbox', value: 'Example' }] }],
     ['select_option', { target: 'e1', values: ['example'] }], ['press_key', { key: 'Tab' }],
-    ['take_screenshot', {}], ['tabs', { action: 'list' }], ['tabs', { action: 'new' }],
+    ['take_screenshot', { filename: '网页截图.png' }], ['tabs', { action: 'list' }], ['tabs', { action: 'new' }],
     ['tabs', { action: 'select', index: 0 }], ['tabs', { action: 'close', index: 0 }], ['close', {}],
     ['wait_for', { time: 0 }], ['navigate_back', {}],
   ] as const) {
@@ -451,6 +454,24 @@ test('browser-only continuations defer unrelated schemas until tab listing, down
     assert.equal(browserContinuationTools([result(n), click], tools), tools)
   }
   assert.equal(browserContinuationTools([click, { role: 'user', content: 'next', timestamp: 2 }], tools), tools)
+})
+
+test('browserContinuationTools hides take_screenshot unless the user explicitly asked for a screenshot', () => {
+  const tools = [name('tabs'), name('snapshot'), BROWSER_TAKE_SCREENSHOT, 'read']
+    .map(toolName => ({ name: toolName, description: 'description' }))
+  const browsePrompt = { role: 'user' as const, content: '打开 BOSS 直聘，查看适合我的 Java 岗位并整理报告', timestamp: 1 }
+  const hiddenTurn1 = browserContinuationTools([browsePrompt], tools)!
+  assert.deepEqual(hiddenTurn1.map(tool => tool.name), [name('tabs'), name('snapshot'), 'read'])
+  const afterSnapshot = { role: 'toolResult' as const, toolCallId: '1', toolName: name('snapshot'), isError: false, timestamp: 2, content: [{ type: 'text' as const, text: '{}' }] }
+  const hiddenTurn2 = browserContinuationTools([browsePrompt, afterSnapshot], tools)!
+  assert.deepEqual(hiddenTurn2.map(tool => tool.name), [name('tabs'), name('snapshot'), 'read'])
+
+  const screenshotPrompt = { role: 'user' as const, content: [{ type: 'text' as const, text: '打开 BOSS 直聘，把推荐职位页面截图保存下来' }], timestamp: 3 }
+  const exposedTurn1 = browserContinuationTools([screenshotPrompt], tools)!
+  assert.equal(exposedTurn1, tools)
+  const followupTurn = { role: 'user' as const, content: '登录好了，继续', timestamp: 4 }
+  const exposedAfterLogin = browserContinuationTools([screenshotPrompt, afterSnapshot, followupTurn], tools)!
+  assert.equal(exposedAfterLogin, tools)
 })
 
 test('identical bodies are omitted only for the same URL and only on the inference copy', () => {
@@ -706,4 +727,40 @@ test('navigate, wait_for, navigate_back, and take_screenshot run natively withou
   assert.equal(failed.details.executionUncertain, undefined)
   assert.match(failed.content[0]!.text, /当前标签页已被网页关闭/)
   assert.equal(screenshots, 0)
+})
+
+test('take_screenshot rejects unnamed intermediate calls and saves explicit user-named png deliverables cleanly without CDP', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'csep-browser-shot-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await mkdir(join(root, '成果', 'task-shot'), { recursive: true })
+  const f = browserWorkspaceFixture(undefined, browserWorkspaceAllowsPage, false)
+  t.after(() => f.runtime.dispose())
+  let nativeShots = 0
+  const page = f.workspace.current()!
+  page.screenshot = async () => { nativeShots++; return Buffer.from([0x89, 0x50, 0x4e, 0x47, nativeShots]) }
+  const runtime = createEmbeddedBrowserRuntime(f.workspace, undefined, { path: root, taskId: 'task-shot' })
+  t.after(() => runtime.dispose())
+
+  const unnamed = runtime.prepareBrowserCall!(BROWSER_TAKE_SCREENSHOT, 'unnamed', {}, { vision: false })
+  assert.equal(unnamed?.kind, 'blocked')
+  if (unnamed?.kind === 'blocked') assert.match(unnamed.reason, /browser_snapshot|中间过程截图/)
+  assert.deepEqual(await readdir(join(root, '成果', 'task-shot')), [])
+
+  const badExt = runtime.prepareBrowserCall!(BROWSER_TAKE_SCREENSHOT, 'bad-ext', { filename: 'check.jpg' }, { vision: false })
+  assert.equal(badExt?.kind, 'blocked')
+
+  const ok = runtime.prepareBrowserCall!(BROWSER_TAKE_SCREENSHOT, 'named-1', { filename: 'BOSS直聘_职位页.png' }, { vision: false })
+  assert.equal(ok?.kind, 'allow')
+  const tool = runtime.tools.find(item => item.name === BROWSER_TAKE_SCREENSHOT)!
+  const first = await tool.execute('named-1', { filename: 'BOSS直聘_职位页.png' }, undefined)
+  assert.equal(first.details.isError, false)
+  assert.equal(first.details.browserTiming?.connections, 0)
+  assert.equal(nativeShots, 1)
+  assert.deepEqual(JSON.parse(first.content[0]!.text), { path: '成果/task-shot/BOSS直聘_职位页.png', status: 'saved' })
+
+  assert.equal(runtime.prepareBrowserCall!(BROWSER_TAKE_SCREENSHOT, 'named-2', { filename: 'BOSS直聘_职位页.png' }, { vision: false })?.kind, 'allow')
+  const second = await tool.execute('named-2', { filename: 'BOSS直聘_职位页.png' }, undefined)
+  assert.equal(second.details.isError, false)
+  assert.deepEqual(JSON.parse(second.content[0]!.text), { path: '成果/task-shot/BOSS直聘_职位页-2.png', status: 'saved' })
+  assert.deepEqual((await readdir(join(root, '成果', 'task-shot'))).sort(), ['BOSS直聘_职位页-2.png', 'BOSS直聘_职位页.png'])
 })
