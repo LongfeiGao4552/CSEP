@@ -16,6 +16,7 @@ export interface RequestContext {
   readonly browserWorkspace?: Backend['browserWorkspace']
   readonly virtualDesktop?: Backend['virtualDesktop']
   readonly connectors: Backend['connectors']
+  readonly customMcp: Backend['customMcp']
   readonly wechat: Backend['wechat']
   readonly knowledge: Backend['knowledge']
   /** 服务层句柄。任务类路由只该用这几个。 */
@@ -60,6 +61,7 @@ export function createRequestContext(
     browserWorkspace: backend.browserWorkspace,
     virtualDesktop: backend.virtualDesktop,
     connectors: backend.connectors,
+    customMcp: backend.customMcp,
     wechat: backend.wechat,
     knowledge: backend.knowledge,
     notifications: backend.notifications,

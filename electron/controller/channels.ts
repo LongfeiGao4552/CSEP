@@ -70,6 +70,7 @@ export const INVOKE_CHANNELS = {
   KNOWLEDGE_REQUEST: 'knowledge:request',
   KNOWLEDGE_DOWNLOAD_DOCUMENT: 'knowledge:download-document',
   CONNECTOR_STATE: 'connector:state',
+  CUSTOM_MCP: 'connector:custom-mcp',
   WECOM_CHANNEL_CONFIGURE: 'connector:wecom-channel-configure',
   CONNECTOR_CONNECT: 'connector:connect',
   CONNECTOR_QQ_MAIL_CONNECT: 'connector:qq-mail-connect',

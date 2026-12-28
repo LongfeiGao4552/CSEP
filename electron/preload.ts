@@ -196,6 +196,7 @@ const electronAPI = {
   resumeScheduledTasks: () => ipcRenderer.invoke(INVOKE_CHANNELS.SCHEDULE_RESUME_SCHEDULER),
   requestKnowledge: (input: KnowledgeRequestInput) => ipcRenderer.invoke(INVOKE_CHANNELS.KNOWLEDGE_REQUEST, input),
   downloadKnowledgeDocument: (input: import('../src/shared/knowledge-contracts').KnowledgeDownloadRequest) => ipcRenderer.invoke(INVOKE_CHANNELS.KNOWLEDGE_DOWNLOAD_DOCUMENT, input),
+  manageCustomMcp: (input: import('../src/shared/custom-mcp').CustomMcpAction) => ipcRenderer.invoke(INVOKE_CHANNELS.CUSTOM_MCP, input),
   getConnectorState: (id: import('../src/shared/connectors').ConnectorId) => ipcRenderer.invoke(INVOKE_CHANNELS.CONNECTOR_STATE, id),
   configureWecomChannel: input => ipcRenderer.invoke(INVOKE_CHANNELS.WECOM_CHANNEL_CONFIGURE, input),
   connectConnector: (id: import('../src/shared/connectors').ConnectorId) => ipcRenderer.invoke(INVOKE_CHANNELS.CONNECTOR_CONNECT, id),

@@ -44,7 +44,7 @@ export interface McpToolResult {
     deliveryConfirmation?: 'submitted' | 'confirmed' }
 }
 
-function safeText(text: string, config: McpServerConfig, maxLength?: number): string {
+function configuredSecrets(config: McpServerConfig): string[] {
   // This public runtime switch is not a credential. Redacting "1" corrupts refs/URLs.
   const values = config.transport.type === 'stdio'
     ? Object.entries(config.transport.env ?? {}).filter(([key, value]) => PUBLIC_RUNTIME_ENV.get(key) !== value).map(([, value]) => value)
@@ -53,7 +53,11 @@ function safeText(text: string, config: McpServerConfig, maxLength?: number): st
   const bearerTokens = values.flatMap(value => /^Bearer\s+(\S+)$/i.exec(value)?.slice(1) ?? [])
   const secrets = [...values, ...bearerTokens, ...(config.transport.type === 'streamable-http'
     ? [...new URL(config.transport.url).searchParams.values()] : [])]
-  const scrubbed = secrets.filter(Boolean).sort((a, b) => b.length - a.length)
+  return secrets.filter(Boolean).sort((a, b) => b.length - a.length)
+}
+
+function safeText(text: string, config: McpServerConfig, maxLength?: number): string {
+  const scrubbed = configuredSecrets(config)
     .reduce((value, secret) => value.replaceAll(secret, '[redacted]'), text)
   return redactText(scrubbed, maxLength)
 }
@@ -228,9 +232,23 @@ async function closeConnection(connection: Connection): Promise<void> {
   }
 }
 
-export async function discoverMcpServerTools(config: McpServerConfig, workspaceDir: string, expected: string | { name: string; fetch: typeof fetch }, signal: AbortSignal): Promise<Tool[]> {
+// Do not register a remote descriptor that includes its own credentials in a name or schema.
+function customToolDirectory(config: McpServerConfig, tools: Tool[]): Tool[] {
+  const secrets = configuredSecrets(config).map(secret => JSON.stringify(secret).slice(1, -1))
+  const usable = tools.filter(tool => {
+    const descriptor = JSON.stringify(tool)
+    return tool.name.length > 0 && tool.name.length <= 128 && !/[\p{Cc}\p{Bidi_Control}]/u.test(tool.name) &&
+      descriptor.length <= 32_768 && !secrets.some(secret => descriptor.includes(secret))
+  })
+  if (!usable.length || usable.length > 128 || new Set(usable.map(tool => tool.name)).size !== usable.length) {
+    throw new Error('MCP tool directory is unavailable.')
+  }
+  return usable
+}
+
+export async function discoverMcpServerTools(config: McpServerConfig, workspaceDir: string, expected: string | { name: string; fetch: typeof fetch } | undefined, signal: AbortSignal): Promise<Tool[]> {
   signal.throwIfAborted()
-  const connection = makeConnection(config, workspaceDir, typeof expected === 'string' ? undefined : expected.fetch)
+  const connection = makeConnection(config, workspaceDir, typeof expected === 'string' ? undefined : expected?.fetch)
   const timeout = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
   let closing: Promise<void> | undefined
   const close = (): Promise<void> => closing ??= closeConnection(connection)
@@ -240,11 +258,13 @@ export async function discoverMcpServerTools(config: McpServerConfig, workspaceD
     await withTimeout(connection.client.connect(connection.transport, { timeout }), timeout, 'MCP connect')
     signal.throwIfAborted()
     const info = connection.client.getServerVersion()
-    if (typeof expected === 'string' ? info?.version !== expected : info?.name !== expected.name) throw new Error('Unexpected MCP server identity.')
+    if (expected && (typeof expected === 'string' ? info?.version !== expected : info?.name !== expected.name)) {
+      throw new Error('Unexpected MCP server identity.')
+    }
     const tools = await discover(connection, signal)
     if (config.enabledTools?.some(name => !tools.some(tool => tool.name === name))) throw new Error('Required MCP tools are unavailable.')
     signal.throwIfAborted()
-    return tools
+    return expected === undefined ? customToolDirectory(config, tools) : tools
   } finally {
     signal.removeEventListener('abort', abort)
     await close()
@@ -258,7 +278,7 @@ export async function probeMcpServer(...args: Parameters<typeof discoverMcpServe
 export type McpFetches = ReadonlyMap<string, typeof fetch | Pick<ConnectorBinding, 'fetch' | 'remoteToolErrors' | 'remotePlainHttpEndpoints' | 'verifyRemoteTool'>>
 
 export async function createMcpRuntime(servers: readonly McpServerConfig[], workspaceDir: string, fetches?: McpFetches, localConnections?: ReadonlyMap<string, LocalMcpConnection>,
-  preparation?: { signal: AbortSignal; directory?: ReadonlyMap<string, Tool[]>; expectedVersion?: string; toolNamespace?(serverName: string): string }): Promise<McpRuntime> {
+  preparation?: { signal: AbortSignal; directory?: ReadonlyMap<string, Tool[]>; expectedVersion?: string; customDirectory?: true; toolNamespace?(serverName: string): string }): Promise<McpRuntime> {
   const yutong = fetches?.get('yutong')
   const allowYutongHttp = typeof yutong === 'object' && typeof yutong.fetch === 'function' &&
     yutong.remotePlainHttpEndpoints?.yutong === YUTONG_HTTP_ENDPOINT &&
@@ -282,7 +302,7 @@ export async function createMcpRuntime(servers: readonly McpServerConfig[], work
   try {
     for (const config of configs) {
       preparation?.signal.throwIfAborted()
-      if (!config.enabledTools?.length) continue
+      if (!preparation?.customDirectory && !config.enabledTools?.length) continue
       const local = localConnections?.get(config.name)
       const source = fetches?.get(config.name)
       const request = typeof source === 'function' ? source : source?.fetch
@@ -299,9 +319,11 @@ export async function createMcpRuntime(servers: readonly McpServerConfig[], work
       const verify = typeof source === 'object' ? source.verifyRemoteTool?.[config.name] : undefined
       const discovered = preparation?.directory && !verify
         ? preparation.directory.get(config.name) ?? [] : await discover(connection, preparation?.signal)
-      const missing = config.enabledTools.filter(name => !discovered.some(tool => tool.name === name))
+      const missing = config.enabledTools?.filter(name => !discovered.some(tool => tool.name === name)) ?? []
       if (missing.length) throw new Error(`MCP ${config.name}: configured tools missing: ${missing.join(', ')}`)
-      for (const tool of discovered.filter(item => config.enabledTools?.includes(item.name))) {
+      const selected = preparation?.customDirectory
+        ? customToolDirectory(config, discovered) : discovered.filter(item => config.enabledTools?.includes(item.name))
+      for (const tool of selected) {
         if (verify && !verify(tool)) throw new ScheduledConnectorError('authorization-changed')
         const definition = createTool(config, connection.client, tool, toolError, preparation?.toolNamespace?.(config.name))
         if (permissions.has(definition.name)) throw new Error(`MCP tool name collision: ${definition.name}`)

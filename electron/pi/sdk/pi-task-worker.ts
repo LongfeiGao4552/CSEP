@@ -19,6 +19,8 @@ export function createDefaultSharedPiSession(): SharedPiSession {
 
 export interface PiTaskWorkerContext {
   resolveConnectorBinding?: () => Promise<import('../../domain/connectors').ConnectorBinding | undefined>
+  allowCustomMcp?: boolean
+  resolveCustomMcp?: () => Promise<PiAgentSessionConfig['customMcp']>
   wecomOnly?: 'single' | 'group'
   disableInteractiveConnector?: boolean
   resolveInteractiveConnector?: PiAgentSessionConfig['resolveInteractiveConnector']
@@ -153,7 +155,7 @@ export class PiTaskWorker {
   constructor(options: PiTaskWorkerOptions) {
     this.context = options.context
     if (this.context.isolatedTextOnly && (options.sessionAdapter || this.context.resolveConnectorBinding ||
-        this.context.resolveConnectorBindingFor || this.context.resolveInteractiveConnector || this.context.scheduledConnectorCatalog ||
+        this.context.resolveCustomMcp || this.context.resolveConnectorBindingFor || this.context.resolveInteractiveConnector || this.context.scheduledConnectorCatalog ||
         (this.context.inputImages?.length && (!this.context.isolatedImageInput || this.context.inputImages.length !== 1 || this.context.vision !== true)))) {
       throw new Error('Isolated text execution cannot use shared sessions, connectors or attachments.')
     }
@@ -211,6 +213,8 @@ export class PiTaskWorker {
         gatewayProtocol: this.context.gatewayProtocol,
         gatewayProtocols: this.context.gatewayProtocols,
         connectorBinding: await this.context.resolveConnectorBinding?.(),
+        customMcp: await this.context.resolveCustomMcp?.(),
+        resolveCustomMcp: this.context.resolveCustomMcp,
         scheduledConnectorCatalog: this.context.scheduledConnectorCatalog,
         resolveInteractiveConnector: this.context.resolveInteractiveConnector,
         resolveConnectorBindingFor: this.context.resolveConnectorBindingFor,

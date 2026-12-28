@@ -167,7 +167,7 @@ interface Options {
   instances: Subscription[];
   employeeStatuses: EmployeeStatus[];
   defaultModelId: string;
-  ensureConnected: (text: string) => true | Promise<boolean>;
+  ensureConnected: (text: string, mode?: 'conversation' | 'custom-mcp') => true | Promise<boolean>;
   defaultConversationPermission?: ArrangementPermissionPreset;
 }
 
@@ -788,7 +788,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
       if (fullFileAccess && defaultConversationPermission !== 'full-local'
         && !await feedback.confirm({ ...CONVERSATION_FULL_FILE_ACCESS_CONFIRMATION, key: 'new-conversation-full-file-access' })) return false;
       if (!notice.isCurrent()) return false;
-      if (!await ensureConnected(prompt) || !notice.isCurrent()) return false;
+      if (!await ensureConnected(prompt, 'conversation') || !notice.isCurrent()) return false;
       const document = { ...conversationDocument(title, prompt, employeeId, modelId, { ...options, permissions }), ...(options?.attachmentRefs?.length ? { attachmentCandidates: options.attachmentRefs.map(attachment => ({ attachment, mustUse: true })), attachmentSessionId: options.attachmentSessionId } : {}) };
       const created = await api.createArrangementDraft(document);
       if (!notice.isCurrent()) return false;
@@ -924,6 +924,10 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
           if (!result.success) throw responseError(result, 'workPlan');
           plan = result.plan ?? undefined;
           wechatFullFileAccess = result.wechatFullFileAccess === true;
+        }
+        if (plan?.mode === 'conversation' && !plan.scheduledOrigin && typeof api.manageCustomMcp === 'function') {
+          const customConnection = ensureConnected(prompt, 'custom-mcp');
+          if (customConnection !== true && (!await customConnection || !notice.isCurrent())) return false;
         }
         if (plan?.mode === 'conversation' && plan.permissions.preset === 'full-local' && !plan.scheduledOrigin &&
             plan.conversationFullFileAccess !== true && !wechatFullFileAccess) {

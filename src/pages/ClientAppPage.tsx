@@ -94,7 +94,7 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
   useRuntimeFeedback(userId, enterpriseId);
   const { defaultModelId } = useModelPreference();
   const { preset: defaultConversationPermission } = useConversationPermissionPreference();
-  const { request, ensureConnected } = useConnectorPrompt();
+  const { request, ensureConnected } = useConnectorPrompt(JSON.stringify([enterpriseId, userId]));
   const workspace = useEnterpriseWorkspace({ ensureConnected, userId, userName, enterpriseId, enterpriseName, instances, employeeStatuses, defaultModelId, defaultConversationPermission });
   const homeDraft = useHomeDraftOwner();
   const [conversationSessions] = useState(() => createConversationSessions(sessionId => {
@@ -122,7 +122,7 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
   const taskConnector = useMemo(() => {
     const parsed = taskConnectorInput.safeParse(activeConnectorRequest?.input);
     if (!activeConnectorRequest || !parsed.success || !connectorRequests) return undefined;
-    return { id: parsed.data.connectorId, running: true,
+    return { target: parsed.data, running: true,
       finish: (connected: boolean) => connectorRequests.resolve(activeConnectorRequest.requestId, connected) };
   }, [activeConnectorRequest, connectorRequests]);
   const connectorElsewhere = connectorRequests?.requests.find(item => item.taskId !== activeConnectorRequest?.taskId);
@@ -287,7 +287,7 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
             <ShieldCheck size={16} aria-hidden />有文件操作待审批，返回工作
           </button>
         </div>}
-        {taskConnector ? <ConnectorPrompt key={activeConnectorRequest?.requestId} request={taskConnector} page={scroll} /> : request && <ConnectorPrompt key={request.id} request={request} page={scroll} />}
+        {taskConnector ? <ConnectorPrompt key={activeConnectorRequest?.requestId} request={taskConnector} page={scroll} /> : request && <ConnectorPrompt key={JSON.stringify(request.target)} request={request} page={scroll} />}
         <EmployeeLoadNotice state={employeeLoad} loadingLabel="正在加载员工列表" retryLabel="重试加载员工列表" />
         <EmployeeLoadNotice state={employeeStatusLoad} loadingLabel="正在加载员工状态" retryLabel="重试加载员工状态" />
         <div

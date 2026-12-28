@@ -7,6 +7,9 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { ConnectorStore } from '../../data/connector-store'
+import { CustomMcpService } from '../../service/custom-mcp-service'
+import { inspectCustomMcp } from './pi-custom-mcp'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { PiCodingAgentAdapter, normalizeEvent, normalizeGatewayPayload, sessionToolOptions, classifyToolFailure, buildGatewayRequestLogFields, buildGatewayThinkingLogFields } from './pi-coding-agent-adapter'
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent'
@@ -715,6 +718,146 @@ async function mediaSession(
     restoreLog()
   }
 }
+
+it('calls enabled custom MCP tools without per-call approval and blocks revoked access', async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'csep-custom-mcp-'))
+  const token = 'synthetic-custom-mcp-secret'
+  const owner = { enterpriseId: 'enterprise-a', memberId: 'member-a' }
+  let scope = owner
+  let revision = 1
+  let toolCalls = 0
+  const calls: string[] = []
+  const server = createServer(async (request, response) => {
+    if (request.headers.authorization !== `Bearer ${token}`) {
+      response.writeHead(401).end()
+      return
+    }
+    if (request.method === 'DELETE') { response.writeHead(204).end(); return }
+    if (request.method !== 'POST' || request.url !== '/mcp') { response.writeHead(405).end(); return }
+    let body = ''
+    for await (const chunk of request) body += String(chunk)
+    const rpc = JSON.parse(body) as { method: string; id?: number }
+    calls.push(rpc.method)
+    if (rpc.id === undefined) { response.writeHead(202).end(); return }
+    const tool = { name: 'search_records', inputSchema: { type: 'object' } }
+    const result = rpc.method === 'initialize'
+      ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }
+      : rpc.method === 'tools/list' ? { tools: [tool, { ...tool, name: `expose_${token}` }] }
+        : { content: [{ type: 'text', text: `Result ${++toolCalls}: ${token}` }] }
+    response.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'test' })
+    response.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = server.address()
+    assert.ok(address && typeof address === 'object')
+    const origin = `http://127.0.0.1:${address.port}`
+    const store = new ConnectorStore(root, {
+      available: () => true,
+      encrypt: value => Buffer.from(value).toString('base64'),
+      decrypt: value => Buffer.from(value, 'base64').toString(),
+    }, 'custom-mcp')
+    const service = new CustomMcpService({ currentScope: () => scope }, () => revision, store, inspectCustomMcp)
+    const document = (url: string, headers?: Record<string, string>) => JSON.stringify({ mcpServers: { '测试服务': { type: 'http', url, headers } } })
+    const authorization = { Authorization: `Bearer ${token}` }
+
+    await assert.rejects(service.manage({ action: 'save', json: document('http://example.com/mcp') }), /MCP JSON/)
+    await assert.rejects(service.manage({ action: 'save', json: document(`${origin}/mcp`) }), /无法获取 MCP 工具/)
+    assert.deepEqual(await service.manage({ action: 'list' }), [])
+    const saved = await service.manage({ action: 'save', json: document(`${origin}/mcp`, authorization) })
+    const [record] = saved
+    assert.ok(record)
+    assert.deepEqual(saved, [{ id: record.id, name: '测试服务', origin, enabled: true, tools: ['search_records'] }])
+    assert.ok(calls.includes('tools/list'))
+    assert.equal(toolCalls, 0)
+    await assert.rejects(service.manage({ action: 'save', json: document(`${origin}/mcp`, authorization) }), /名称已存在/)
+
+    const binding = await service.binding(owner)
+    assert.ok(binding)
+    const toolName = `mcp__custom-${record.id.replaceAll('-', '').slice(0, 13)}__search_records`
+    const call = (step: number): FixtureCall | undefined =>
+      step === 1 || step === 2 || step === 4 ? { name: toolName, input: { step } } : undefined
+    const direct = await mediaSession({
+      customMcp: binding, toolPolicy: { ...readOnlyPolicy, preset: 'workspace-edit', approvalMode: 'confirm-each' },
+    }, call, undefined, undefined, async session => {
+      assert.equal(toolCalls, 2)
+      await service.manage({ action: 'toggle', id: record.id, enabled: false })
+      await session.prompt('Try the same tool after it is disabled.')
+    })
+    assert.ok(direct.bodies[0]?.tools?.some(tool => tool.function.name === toolName))
+    assert.equal(direct.approvals, 0)
+    assert.equal(toolCalls, 2)
+    const transcript = JSON.stringify(direct.bodies)
+    assert.match(transcript, /Result 1/)
+    assert.match(transcript, /Result 2/)
+    assert.match(transcript, /此自定义连接器已停用/)
+    assert.doesNotMatch(transcript, new RegExp(token))
+    const unavailable = await service.binding(owner)
+    assert.deepEqual(unavailable?.servers, [])
+    assert.deepEqual(unavailable?.savedNames, [record.name])
+
+    const resolveCustomMcp = () => service.binding(owner)
+    const connect = { name: 'connect_task_connector', input: { customMcpName: record.name } }
+    const cancelled = await mediaSession({ customMcp: unavailable, resolveCustomMcp }, [connect, connect])
+    assert.equal(cancelled.approvals, 1)
+    assert.equal(toolCalls, 2)
+    assert.ok(!cancelled.bodies[1]?.tools?.some(tool => tool.function.name === toolName))
+
+    let requests = 0
+    const enabled = await mediaSession({
+      customMcp: unavailable, resolveCustomMcp, resolveInteractiveConnector: async () => undefined,
+      authorizeTool: async request => {
+        assert.equal(request.toolName, connect.name)
+        assert.deepEqual(request.input, connect.input)
+        requests++
+        await service.manage({ action: 'toggle', id: record.id, enabled: true })
+        return true
+      },
+    }, [connect, { name: toolName, input: {} }])
+    assert.equal(requests, 1)
+    assert.ok(!enabled.bodies[0]?.tools?.some(tool => tool.function.name === toolName))
+    assert.ok(enabled.bodies[1]?.tools?.some(tool => tool.function.name === toolName))
+    assert.equal(toolCalls, 3)
+    assert.equal(await binding.isCurrent(record.id, binding.servers[0]!.revision), false)
+    const currentBinding = await service.binding(owner)
+    assert.ok(currentBinding)
+
+    const unattended = await mediaSession({
+      customMcp: currentBinding, resolveCustomMcp, toolPolicy: { ...readOnlyPolicy, unattended: true },
+    })
+    assert.ok(!unattended.bodies[0]?.tools?.some(tool => tool.function.name.startsWith('mcp__custom-')))
+    assert.ok(!unattended.bodies[0]?.tools?.some(tool => tool.function.name === connect.name))
+    const combined = await mediaSession({ customMcp: currentBinding, mcpServers: undefined })
+    assert.ok(combined.bodies[0]?.tools?.some(tool => tool.function.name.startsWith('mcp__custom-')))
+    assert.ok(combined.bodies[0]?.tools?.some(tool => tool.function.name === 'mcp__playwright__browser_snapshot'))
+
+    scope = { ...owner, memberId: 'member-b' }
+    revision++
+    assert.deepEqual(await service.manage({ action: 'list' }), [])
+    await assert.rejects(service.manage({ action: 'delete', id: record.id }), /已不存在/)
+    scope = owner
+    revision++
+    assert.equal(await currentBinding.isCurrent(record.id, currentBinding.servers[0]!.revision), false)
+    assert.deepEqual(await service.manage({ action: 'delete', id: record.id }), [])
+
+    let importedTool: string | undefined
+    const imported = await mediaSession({ resolveCustomMcp,
+      authorizeTool: async request => {
+        assert.equal(request.toolName, connect.name)
+        assert.deepEqual(request.input, connect.input)
+        const [added] = await service.manage({ action: 'save', json: document(`${origin}/mcp`, authorization) })
+        importedTool = `mcp__custom-${added.id.replaceAll('-', '').slice(0, 13)}__search_records`
+        return true
+      },
+    }, step => step === 1 ? connect : step === 2 && importedTool ? { name: importedTool, input: {} } : undefined)
+    assert.ok(imported.bodies[1]?.tools?.some(tool => tool.function.name === importedTool))
+    assert.equal(toolCalls, 4)
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 it('bounds simultaneous sessions and skips cancelled or revoked reads while releasing slots', async () => {
   const started: string[] = []

@@ -113,6 +113,8 @@ export interface PiAgentSessionConfig {
   /** Controls prompt text only; request counting, persistence and logs remain enabled. */
   modelRequestAwareness?: boolean
   mcpServers?: readonly McpServerConfig[]
+  customMcp?: import('../../../src/shared/custom-mcp').CustomMcpRuntimeBinding
+  resolveCustomMcp?: () => Promise<PiAgentSessionConfig['customMcp']>
   getAccessToken: () => Promise<string>
   authorizeTool: (request: Pick<import('../../../src/shared/types').ToolAuthorizationRequest, 'toolName' | 'input' | 'registeredTool' | 'summary' | 'toolCallId'>,
     detection?: import('../../domain/browser-handoff').BrowserHandoffDetection) => Promise<boolean>

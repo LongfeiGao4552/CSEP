@@ -106,6 +106,7 @@ export interface TaskRuntimeOptions {
   beforeNodeCompletion?: ArrangementExecutionOptions['beforeNodeCompletion']
   connectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../domain/connectors').ConnectorBinding | undefined>
   connectorBindingFor?: (id: import('../../src/shared/connectors').ConnectorId, owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../domain/connectors').ConnectorBinding | undefined>
+  customMcpBinding?: (owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../../src/shared/custom-mcp').CustomMcpRuntimeBinding | undefined>
   scheduledConnectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope, entry: ScheduledConnectorEntry, signal: AbortSignal) => Promise<ConnectorBinding>
   scheduledConnectorTools?: (owner: import('../data/scope-path').TaskOwnerScope, catalog: ScheduledConnectorCatalog) => Promise<ScheduledConnectorCatalog>
   onConversationSettled?: (taskId: string, runId: string, owner: { memberId: string; enterpriseId: string }, wechat?: true) => Promise<void>
@@ -257,6 +258,8 @@ export class TaskRuntime {
             const latest = this.taskManager.getCurrentUserScope()
             return !signal?.aborted && latest?.enterpriseId === owner.enterpriseId && latest.memberId === owner.memberId ? binding : undefined
           } : undefined,
+        resolveCustomMcp: context.allowCustomMcp && !context.disableTools && !context.toolPolicy?.unattended && owner && options.customMcpBinding
+          ? () => options.customMcpBinding!(owner) : undefined,
         resolveConnectorBinding: context.wecomOnly ? context.wecomOnly === 'single' && owner && options.connectorBindingFor
           ? () => options.connectorBindingFor!('wecom', owner) : undefined
           : context.toolPolicy?.unattended ? context.resolveConnectorBinding

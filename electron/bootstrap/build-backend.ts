@@ -33,6 +33,8 @@ import { createWindowsShareProtocolClient } from './windows-share-protocol-clien
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { app, safeStorage, shell, systemPreferences } from 'electron'
 import { ConnectorService } from '../service/connector-service'
+import { CustomMcpService } from '../service/custom-mcp-service'
+import { ConnectorStore } from '../data/connector-store'
 import { WechatBindingService } from '../service/wechat-binding-service'
 import { WechatBindingStore } from '../data/wechat-binding-store'
 import { WechatInboxStore } from '../data/wechat-inbox-store'
@@ -176,6 +178,7 @@ class BackendRuntime {
   private readonly browserWorkspaceHost?: BrowserWorkspace
   private arrangementDiscussionLifetime = new AbortController()
   readonly connectors: ConnectorService
+  readonly customMcp: CustomMcpService
   readonly wechat: WechatBindingService
   private readonly scheduledOperations: ScheduledOperations
   private readonly connectorRuntime: LazyAsync<ConnectorRegistryPort>
@@ -310,6 +313,11 @@ class BackendRuntime {
       runtime: () => this.speechRuntime.get(), stopRuntime: () => this.speechRuntime.peek()?.stop(),
     })
     this.authSession = new AuthSessionManager()
+    this.customMcp = new CustomMcpService(this, () => this.authSession.getSessionRevision(),
+      new ConnectorStore(userDataDir, wechatEncryption, 'custom-mcp'), async server => {
+        const { inspectCustomConnector } = await import('../runtime/custom-mcp')
+        return inspectCustomConnector(server)
+      })
     this.knowledge = new KnowledgeService({
       scope: this,
       api: new KnowledgeApi({ getAccessToken: force => this.authSession.getValidAccessToken(force) }),
@@ -1167,6 +1175,7 @@ class BackendRuntime {
       scheduledFollowupPaths: this.previewFiles.scheduledFollowupPaths.bind(this.previewFiles),
       localMedia,
       connectorBinding: owner => this.connectors.binding(owner),
+      customMcpBinding: owner => this.customMcp.binding(owner),
       connectorBindingFor: (id, owner) => this.connectors.bindingFor(id, owner),
       scheduledConnectorBinding: (owner, entry, signal) => this.connectors.scheduledBinding(owner, entry, signal),
       scheduledConnectorTools: (owner, catalog) => this.connectors.withCachedTools(owner, catalog),

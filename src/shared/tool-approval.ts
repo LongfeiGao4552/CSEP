@@ -1,11 +1,16 @@
 import { z } from 'zod'
 import { connectorIdSchema } from './connectors'
+import { customMcpNameSchema } from './custom-mcp'
 import { MAIL_ASSISTANT_TOOL, MAIL_ATTACHMENT_MAX_BYTES, MAIL_ATTACHMENT_MAX_COUNT, mailAddressSchema, mailAttachmentNameSchema } from './mail-assistant'
 import type { TaskExecutionEvent, ToolAuthorizationRequest } from './types'
 import { ORIGINAL_DOCUMENT_REPLACE_TOOL } from './python-tool'
 
 export const CONNECT_TASK_CONNECTOR = 'connect_task_connector'
-export const taskConnectorInput = z.object({ connectorId: connectorIdSchema }).strict()
+export const taskConnectorInput = z.union([
+  z.strictObject({ connectorId: connectorIdSchema }),
+  z.strictObject({ customMcpName: customMcpNameSchema }),
+])
+export type TaskConnectorTarget = z.infer<typeof taskConnectorInput>
 
 export function isTaskConnectorRequest(request: Pick<ToolAuthorizationRequest, 'toolName' | 'input'>): boolean {
   return request.toolName === CONNECT_TASK_CONNECTOR && taskConnectorInput.safeParse(request.input).success

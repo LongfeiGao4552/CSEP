@@ -766,6 +766,7 @@ export class ConversationExecutor {
           conversationSchedule,
           conversationScheduleManagement,
           disableInteractiveConnector: !!wechat,
+          allowCustomMcp: interactiveConversation && !wechat && !wecom && !task.scheduledOrigin,
           sendWechatFile: wechat ? sendWechatFile : undefined,
           sendWechat,
           localMedia,

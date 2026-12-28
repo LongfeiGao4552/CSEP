@@ -1,6 +1,6 @@
 import type { ToolAuthorizationRequest } from '../../shared/types';
 import type { ConnectorRequest } from '../../features/enterprise/use-connector-prompt';
-import { Box, CheckCircle2, Database, Info, LoaderCircle, Mail, Plug, RefreshCw, Search, Unplug } from 'lucide-react';
+import { Box, CheckCircle2, Database, Info, LoaderCircle, Mail, Plug, Plus, RefreshCw, Search, Unplug } from 'lucide-react';
 import { createContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { CONNECTOR_CATALOG } from '../../features/enterprise/connector-catalog';
@@ -16,6 +16,7 @@ import { MailAssistantConnectDialog } from '../../components/enterprise/MailAssi
 import { DatabaseConnectDialog } from '../../components/enterprise/DatabaseConnectDialog';
 import { DouyinConnectorActions } from '../../components/enterprise/DouyinConnectorActions';
 import { WechatConnectorCard, wechatConnectorName, wechatConnectorCategory, wechatConnectorDescription } from '../../components/enterprise/WechatConnectorCard';
+import { CustomMcpCard, CustomMcpManagementDialog, CustomMcpConnectionPrompt, useCustomMcpConnectors } from '../../components/enterprise/CustomMcpConnectors';
 import { WecomChannelControls } from '../../components/enterprise/WecomChannelControls';
 import '../../styles/connectors.css';
 
@@ -120,12 +121,16 @@ function ConnectorEntry({ connector: selected, query, request, onDouyinStart, on
         }} restoreFocus={() => (connectButton.current ?? disconnectButton.current)?.focus()} /> : null}
       </article>;
   if (!request) return card;
+  return <ConnectorPromptFrame request={request}>{card}</ConnectorPromptFrame>;
+}
+
+function ConnectorPromptFrame({ request, children }: { request: ConnectorRequest; children: React.ReactNode }): React.JSX.Element {
   return <section className="connector-prompt" aria-label="请连接">
     <header>
       <strong role="status">请连接</strong>
       <button type="button" aria-label={request.running ? '取消连接' : '取消本次提交'} onClick={() => request.finish(false)}>×</button>
     </header>
-    {card}
+    {children}
     <small>连接后自动继续任务</small>
   </section>;
 }
@@ -154,8 +159,11 @@ export function ConnectorPrompt({ request, page }: { request: ConnectorRequest; 
     observer.observe(root, { childList: true, subtree: true });
     return () => observer.disconnect();
   }, [page, request]);
-  const connector = resolveConnectorPromptDefinition(request.id, CONNECTOR_CATALOG);
-  const card = <ConnectorEntry connector={connector} query="" request={request} />;
+  const card = 'customMcpName' in request.target
+    ? <ConnectorPromptFrame request={request}>
+      <CustomMcpConnectionPrompt name={request.target.customMcpName} finish={request.finish} />
+    </ConnectorPromptFrame>
+    : <ConnectorEntry connector={resolveConnectorPromptDefinition(request.target.connectorId, CONNECTOR_CATALOG)} query="" request={request} />;
   return composer ? createPortal(card, composer) : card;
 }
 function matchesConnector(connector: ConnectorDefinition, query: string): boolean {
@@ -165,15 +173,31 @@ function matchesConnector(connector: ConnectorDefinition, query: string): boolea
 
 export function ConnectorsPage({ onOpenConversation, onDouyinStart }: { onOpenConversation?: (taskId: string) => void; onDouyinStart?: (prompt: string) => Promise<boolean> }): React.JSX.Element {
   const [query, setQuery] = useState('');
+  const custom = useCustomMcpConnectors();
+  const [manager, setManager] = useState<{ trigger: HTMLButtonElement; selectedId?: string }>();
+  const addButton = useRef<HTMLButtonElement>(null);
+  const search = query.trim().toLowerCase();
+  const customMatches = custom.connectors.filter(connector => (connector.name + ' ' + connector.origin + ' 自定义 MCP').toLowerCase().includes(search));
   const filtered = CONNECTOR_CATALOG.filter(connector => matchesConnector(connector, query));
-  const showWechat = `${wechatConnectorName} ${wechatConnectorCategory} ${wechatConnectorDescription}`.toLowerCase().includes(query.trim().toLowerCase());
+  const showWechat = (wechatConnectorName + ' ' + wechatConnectorCategory + ' ' + wechatConnectorDescription).toLowerCase().includes(search);
   return <main className="ent-page connectors-page">
     <header className="connectors-heading"><h1>连接器</h1></header>
     <div className="connectors-toolbar">
-      <h2>全部连接器 <span>{CONNECTOR_CATALOG.length + 1}</span></h2>
-      <label className="connectors-search"><Search size={16} aria-hidden /><input type="search" aria-label="搜索连接器" placeholder="搜索连接器" value={query} onChange={event => setQuery(event.target.value)} /></label>
+      <h2>全部连接器 <span>{CONNECTOR_CATALOG.length + 1 + custom.connectors.length}</span></h2>
+      <div className="connectors-toolbar-actions">
+        <label className="connectors-search"><Search size={16} aria-hidden /><input type="search" aria-label="搜索连接器" placeholder="搜索连接器" value={query} onChange={event => setQuery(event.target.value)} /></label>
+        <button ref={addButton} type="button" className="ent-btn primary" disabled={!custom.available} aria-haspopup="dialog"
+          onClick={event => setManager({ trigger: event.currentTarget })}><Plus size={16} aria-hidden />添加自定义连接器</button>
+      </div>
     </div>
-    <div className="connectors-grid">{CONNECTOR_CATALOG.map(connector => <ConnectorEntry key={connector.id} connector={connector} query={query} onDouyinStart={onDouyinStart} onOpenConversation={onOpenConversation} />)}{showWechat ? <WechatConnectorCard onOpenConversation={onOpenConversation} /> : null}</div>
-    {!filtered.length && !showWechat ? <div className="connectors-empty" role="status"><Search size={26} aria-hidden /><h3>没有找到匹配的连接器</h3><button type="button" className="ent-btn ghost" onClick={() => setQuery('')}>清除搜索</button></div> : null}
+    <div className="connectors-grid">
+      {CONNECTOR_CATALOG.map(connector => <ConnectorEntry key={connector.id} connector={connector} query={query} onDouyinStart={onDouyinStart} onOpenConversation={onOpenConversation} />)}
+      {showWechat && <WechatConnectorCard onOpenConversation={onOpenConversation} />}
+      {customMatches.map(connector => <CustomMcpCard key={connector.id} connector={connector}
+        onManage={trigger => setManager({ trigger, selectedId: connector.id })} />)}
+    </div>
+    {manager && <CustomMcpManagementDialog custom={custom} selectedId={manager.selectedId} onClose={() => setManager(undefined)}
+      restoreFocus={() => (manager.trigger.isConnected ? manager.trigger : addButton.current)?.focus()} />}
+    {!filtered.length && !showWechat && !customMatches.length && !custom.busy ? <div className="connectors-empty" role="status"><Search size={26} aria-hidden /><h3>没有找到匹配的连接器</h3><button type="button" className="ent-btn ghost" onClick={() => setQuery('')}>清除搜索</button></div> : null}
   </main>;
 }

@@ -15,6 +15,7 @@ export class SharedPiSession {
   private modelId: string | undefined
   private managedFileTools = false
   private connectorRevision: string | undefined
+  private hasCustomMcp = false
   private localMediaBinding?: { host: NonNullable<PiAgentSessionConfig['localMedia']>; pathImport: true | undefined }
   private virtualDesktopBinding?: { agent: NonNullable<PiAgentSessionConfig['virtualDesktop']> }
   private scheduleBinding?: { submit: NonNullable<PiAgentSessionConfig['conversationSchedule']> }
@@ -48,7 +49,7 @@ export class SharedPiSession {
         this.localMediaBinding?.pathImport === config.localMedia?.pathImport
       const sameVirtualDesktop = !!this.virtualDesktopBinding === !!config.virtualDesktop
       // Tools close over the current run's file grants and created-file identities.
-      if (this.session && !this.managedFileTools && !config.toolPolicy?.fileAccess && !config.nativeExecutionFixture && !config.executePython && !config.executePowerShell && !config.assertToolCurrent && !config.sendWechat && !config.sendWechatFile && !config.scheduledConnectorCatalog && !config.resolveConnectorBindingFor && !config.resolveInteractiveConnector && this.modelId === config.modelId && this.vision === (config.vision ?? null) && this.connectorRevision === config.connectorBinding?.revision && sameLocalMedia && sameVirtualDesktop && !!this.scheduleBinding === !!config.conversationSchedule && !!this.scheduleManagementBinding === !!config.conversationScheduleManagement && this.browserArtifactTaskId === config.browserArtifactTaskId && this.browserProfileScopeDir === config.browserProfileScopeDir) {
+      if (this.session && !config.customMcp && !this.hasCustomMcp && !this.managedFileTools && !config.toolPolicy?.fileAccess && !config.nativeExecutionFixture && !config.executePython && !config.executePowerShell && !config.assertToolCurrent && !config.sendWechat && !config.sendWechatFile && !config.scheduledConnectorCatalog && !config.resolveConnectorBindingFor && !config.resolveInteractiveConnector && this.modelId === config.modelId && this.vision === (config.vision ?? null) && this.connectorRevision === config.connectorBinding?.revision && sameLocalMedia && sameVirtualDesktop && !!this.scheduleBinding === !!config.conversationSchedule && !!this.scheduleManagementBinding === !!config.conversationScheduleManagement && this.browserArtifactTaskId === config.browserArtifactTaskId && this.browserProfileScopeDir === config.browserProfileScopeDir) {
         if (this.localMediaBinding && config.localMedia) this.localMediaBinding.host = config.localMedia
         if (this.virtualDesktopBinding && config.virtualDesktop) this.virtualDesktopBinding.agent = config.virtualDesktop
         if (this.scheduleBinding && config.conversationSchedule) this.scheduleBinding.submit = config.conversationSchedule
@@ -68,6 +69,7 @@ export class SharedPiSession {
       this.modelId = config.modelId
       this.vision = config.vision ?? null
       this.connectorRevision = config.connectorBinding?.revision
+      this.hasCustomMcp = !!config.customMcp
       this.sessionFile = session.sessionFile ?? this.sessionFile ?? config.resumeSessionFile ?? null
       this.bindSessionEvents(session)
       return session
@@ -86,6 +88,7 @@ export class SharedPiSession {
       this.modelId = config.modelId
       this.vision = config.vision ?? null
       this.connectorRevision = config.connectorBinding?.revision
+      this.hasCustomMcp = !!config.customMcp
       this.sessionFile = session.sessionFile ?? resumeSessionFile ?? null
       this.bindSessionEvents(session)
       return session
