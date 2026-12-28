@@ -761,7 +761,7 @@ it('calls enabled custom MCP tools without per-call approval and blocks revoked 
     const document = (url: string, headers?: Record<string, string>) => JSON.stringify({ mcpServers: { '测试服务': { type: 'http', url, headers } } })
     const authorization = { Authorization: `Bearer ${token}` }
 
-    await assert.rejects(service.manage({ action: 'save', json: document('http://example.com/mcp') }), /MCP JSON/)
+    await assert.rejects(service.manage({ action: 'save', json: document('http://example.com/mcp') }), /远程服务使用 HTTPS/)
     await assert.rejects(service.manage({ action: 'save', json: document(`${origin}/mcp`) }), /无法获取 MCP 工具/)
     assert.deepEqual(await service.manage({ action: 'list' }), [])
     const saved = await service.manage({ action: 'save', json: document(`${origin}/mcp`, authorization) })

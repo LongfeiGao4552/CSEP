@@ -40,6 +40,8 @@ export interface McpServerConfig {
   /** Explicit opt-in; server annotations never grant permission. */
   autoApproveTools?: readonly string[]
   timeoutMs?: number
+  /** Custom MCP URL paths can include expanded secret variables. */
+  redactUrlPath?: true
 }
 
 export type PiSessionDiagnostics = Pick<PiAgentSessionConfig, 'runId' | 'taskTitle' | 'tracePhase' | 'nodeTitle' | 'modelTrace' | 'timing' | 'conversationProgress'>

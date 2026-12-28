@@ -1,4 +1,5 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { extractWWWAuthenticateParams } from '@modelcontextprotocol/sdk/client/auth.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import type { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -8,8 +9,9 @@ import type { RegisteredToolPermissions } from '../../../pi-extension/guard'
 import { logger } from '../../common/logger'
 import { mcpToolName } from '../../common/mcp-tool-name'
 import { redactText } from '../../common/redact'
-import { withTimeout } from '../../common/with-timeout'
+import { TimeoutError, withTimeout } from '../../common/with-timeout'
 import { ScheduledConnectorError, type ConnectorBinding } from '../../domain/connectors'
+import { AppError, appError, isAppError } from '../../errors/app-error'
 import type { ToolApprovalSummary } from '../../../src/shared/tool-approval'
 import type { McpServerConfig } from './pi-agent-runtime'
 import { parseMcpServers, YUTONG_HTTP_ENDPOINT } from './pi-mcp-config'
@@ -51,8 +53,15 @@ function configuredSecrets(config: McpServerConfig): string[] {
     : Object.values(config.transport.headers ?? {})
   // A server may echo only the token, without its Authorization scheme.
   const bearerTokens = values.flatMap(value => /^Bearer\s+(\S+)$/i.exec(value)?.slice(1) ?? [])
-  const secrets = [...values, ...bearerTokens, ...(config.transport.type === 'streamable-http'
-    ? [...new URL(config.transport.url).searchParams.values()] : [])]
+  const url = config.transport.type === 'streamable-http' ? new URL(config.transport.url) : undefined
+  const urlValues = url ? [...url.searchParams.values()] : []
+  if (url && config.redactUrlPath) urlValues.push(url.pathname, ...url.pathname.split('/'))
+  const urlSecrets = urlValues.flatMap(value => {
+    const variants = [value, new URLSearchParams({ value }).toString().slice(6)]
+    try { variants.push(decodeURIComponent(value), encodeURIComponent(value)) } catch { /* malformed percent encoding */ }
+    return variants
+  })
+  const secrets = [...values, ...bearerTokens, ...urlSecrets]
   return secrets.filter(Boolean).sort((a, b) => b.length - a.length)
 }
 
@@ -175,7 +184,7 @@ interface Connection {
   transport: StdioClientTransport | StreamableHTTPClientTransport | InMemoryTransport
 }
 
-function makeConnection(config: McpServerConfig, workspaceDir: string, fetch?: typeof globalThis.fetch): Connection {
+function makeConnection(config: McpServerConfig, workspaceDir: string, fetch?: typeof globalThis.fetch, customProbe = false): Connection {
   const transport = config.transport.type === 'stdio'
     ? new StdioClientTransport({
       command: config.transport.command, args: config.transport.args,
@@ -190,7 +199,7 @@ function makeConnection(config: McpServerConfig, workspaceDir: string, fetch?: t
   // Drain stderr without inheriting it into application logs (it can contain secrets).
   if (transport instanceof StdioClientTransport) transport.stderr?.on('data', () => {})
   const client = new Client({ name: 'sep-client', version: '0.1.0' }, { capabilities: {} })
-  client.onerror = error => log.warn('MCP transport error', { serverName: config.name, error: safeText(error.message, config) })
+  if (!customProbe) client.onerror = error => log.warn('MCP transport error', { serverName: config.name, error: safeText(error.message, config) })
   return { config, client, transport }
 }
 
@@ -246,10 +255,80 @@ function customToolDirectory(config: McpServerConfig, tools: Tool[]): Tool[] {
   return usable
 }
 
-export async function discoverMcpServerTools(config: McpServerConfig, workspaceDir: string, expected: string | { name: string; fetch: typeof fetch } | undefined, signal: AbortSignal): Promise<Tool[]> {
+function customDiscoveryError(message: string) {
+  return appError('INVALID_ARGUMENT', { message })
+}
+
+function customProbeHttpMessage(response: Response): string {
+  const status = response.status
+  if (status === 429) return 'MCP 服务限制了请求频率（429）。请稍后重试，并检查账号配额。'
+  if (status >= 500) return `MCP 服务或其网关暂时出错（HTTP ${status}）。请稍后重试，持续失败时联系服务商。`
+  if (status >= 300 && status < 400) return 'MCP 地址返回了重定向。请直接填写服务商提供的最终 Streamable HTTP 地址。'
+  if (status === 404 || status === 405) return `MCP 端点不存在或不接受 POST（HTTP ${status}）。请核对完整的 Streamable HTTP 地址及路径。`
+  if (status === 415 || status === 406) return `端点不接受当前 MCP 请求格式（HTTP ${status}）。请确认配置的是 Streamable HTTP 端点。`
+  return `MCP 服务拒绝了连接请求（HTTP ${status}）。请核对服务地址和服务商要求的请求头。`
+}
+
+export class CustomMcpOAuthChallenge extends AppError {
+  readonly #challenge: { metadataUrl?: URL; scope?: string }
+
+  constructor(challenge: { metadataUrl?: URL; scope?: string }) {
+    super('MCP_OAUTH_REQUIRED')
+    this.#challenge = challenge
+  }
+
+  get challenge(): { metadataUrl?: URL; scope?: string } { return this.#challenge }
+}
+
+function customDiscoveryFetch(config: McpServerConfig, registry: { signal: AbortSignal; detectOAuth: boolean }): typeof fetch {
+  const headers = config.transport.type === 'streamable-http' ? Object.keys(config.transport.headers ?? {}) : []
+  return async (input, init) => {
+    const signal = init?.signal ? AbortSignal.any([registry.signal, init.signal]) : registry.signal
+    const response = await fetch(input, { ...init, signal, redirect: 'manual' })
+    if (response.ok) return response
+    void response.body?.cancel().catch(() => undefined)
+    if (init?.method !== 'POST') return new Response(null, { status: response.status })
+    if (response.status === 401 || response.status === 403) {
+      const challenge = response.headers.get('www-authenticate') ?? ''
+      if (response.status === 401 && registry.detectOAuth &&
+        !headers.some(name => name.toLowerCase() === 'authorization') && /^Bearer(?:\s|$)/i.test(challenge)) {
+        const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response)
+        throw new CustomMcpOAuthChallenge({ metadataUrl: resourceMetadataUrl, scope })
+      }
+      if (response.status === 403) {
+        throw appError(registry.detectOAuth ? 'MCP_CREDENTIALS_REQUIRED' : 'MCP_OAUTH_FAILED', {
+          message: 'MCP 服务拒绝访问（403）。请检查账号权限和请求头，更新凭据后重试。',
+        })
+      }
+      throw appError(registry.detectOAuth ? 'MCP_CREDENTIALS_REQUIRED' : 'MCP_OAUTH_FAILED')
+    }
+    throw customDiscoveryError(customProbeHttpMessage(response))
+  }
+}
+
+function customProbeNetworkMessage(error: unknown): string | undefined {
+  const cause = error instanceof Error ? error.cause : undefined
+  const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : undefined
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return '无法解析 MCP 服务域名。请核对域名，并检查 DNS 或代理设置。'
+  if (code === 'ECONNREFUSED') return 'MCP 服务拒绝建立连接。请检查服务进程、地址和端口。'
+  if (typeof code === 'string' && /CERT|^ERR_TLS|^ERR_SSL|^UNABLE_TO_VERIFY_LEAF_SIGNATURE|^DEPTH_ZERO_SELF_SIGNED_CERT/.test(code)) {
+    return '无法验证 MCP 服务的 HTTPS 连接。请检查域名、证书或代理。'
+  }
+  if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') return '连接 MCP 服务超时。请检查网络或代理，稍后重试。'
+  if (typeof code === 'string' && /^(?:ECONNRESET|ENETUNREACH|EHOSTUNREACH|UND_ERR_SOCKET)$/.test(code)) {
+    return 'MCP 服务的网络连接中断或不可达。请检查网络、代理及服务运行状态。'
+  }
+  return undefined
+}
+
+export async function discoverMcpServerTools(config: McpServerConfig, workspaceDir: string, expected: string | { name: string; fetch: typeof fetch } | undefined, signal: AbortSignal,
+  registry?: { detectOAuth: boolean }): Promise<Tool[]> {
   signal.throwIfAborted()
-  const connection = makeConnection(config, workspaceDir, typeof expected === 'string' ? undefined : expected?.fetch)
+  const customProbe = registry && expected === undefined && config.transport.type === 'streamable-http'
+    ? customDiscoveryFetch(config, { ...registry, signal }) : undefined
+  const connection = makeConnection(config, workspaceDir, customProbe ?? (typeof expected === 'string' ? undefined : expected?.fetch), !!customProbe)
   const timeout = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  let initialized = false
   let closing: Promise<void> | undefined
   const close = (): Promise<void> => closing ??= closeConnection(connection)
   const abort = () => { void close() }
@@ -261,10 +340,23 @@ export async function discoverMcpServerTools(config: McpServerConfig, workspaceD
     if (expected && (typeof expected === 'string' ? info?.version !== expected : info?.name !== expected.name)) {
       throw new Error('Unexpected MCP server identity.')
     }
+    initialized = true
     const tools = await discover(connection, signal)
     if (config.enabledTools?.some(name => !tools.some(tool => tool.name === name))) throw new Error('Required MCP tools are unavailable.')
     signal.throwIfAborted()
     return expected === undefined ? customToolDirectory(config, tools) : tools
+  } catch (error) {
+    if (!customProbe || isAppError(error)) throw error
+    if (signal.aborted || error instanceof TimeoutError || error instanceof McpError && error.code === ErrorCode.RequestTimeout) {
+      throw customDiscoveryError(initialized
+        ? 'MCP 服务已连接，但获取工具列表超时。请稍后重试，或联系服务商检查工具列表响应。'
+        : 'MCP 服务握手超时。请检查网络和服务状态，稍后重试。')
+    }
+    const networkMessage = customProbeNetworkMessage(error)
+    if (networkMessage) throw customDiscoveryError(networkMessage)
+    throw customDiscoveryError(initialized
+      ? 'MCP 服务未提供有效的工具列表。请检查服务是否开放 tools/list，及账号是否有工具访问权限。'
+      : '未能完成 MCP 握手。请确认 URL 指向 Streamable HTTP MCP 端点。')
   } finally {
     signal.removeEventListener('abort', abort)
     await close()
@@ -308,7 +400,7 @@ export async function createMcpRuntime(servers: readonly McpServerConfig[], work
       const request = typeof source === 'function' ? source : source?.fetch
       const toolError = typeof source === 'object' && Object.hasOwn(source.remoteToolErrors ?? {}, config.name)
         ? source.remoteToolErrors?.[config.name] : undefined
-      const connection: Connection = local ? { config, ...local } : makeConnection(config, workspaceDir, preparation ? boundedFetch(request) : request)
+      const connection: Connection = local ? { config, ...local } : makeConnection(config, workspaceDir, preparation ? boundedFetch(request) : request, preparation?.customDirectory)
       connections.push(connection)
       const timeout = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
       await withTimeout(connection.client.connect(connection.transport, { timeout, signal: preparation?.signal }), timeout, 'MCP connect')

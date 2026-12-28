@@ -314,16 +314,25 @@ class BackendRuntime {
     })
     this.authSession = new AuthSessionManager()
     this.customMcp = new CustomMcpService(this, () => this.authSession.getSessionRevision(),
-      new ConnectorStore(userDataDir, wechatEncryption, 'custom-mcp'), async server => {
+      new ConnectorStore(userDataDir, wechatEncryption, 'custom-mcp'), async (server, accessToken) => {
         const { inspectCustomConnector } = await import('../runtime/custom-mcp')
-        return inspectCustomConnector(server)
+        return inspectCustomConnector(server, accessToken)
+      }, {
+        inspect: async (...args) => (await import('../runtime/custom-mcp')).inspectRegistryMcp(...args),
+        refresh: async (...args) => (await import('../runtime/custom-mcp')).refreshCustomMcpOAuth(...args),
+        open: url => shell.openExternal(url),
       })
     this.knowledge = new KnowledgeService({
       scope: this,
       api: new KnowledgeApi({ getAccessToken: force => this.authSession.getValidAccessToken(force) }),
       onAuthenticationRequired: () => this.invalidateAuthentication(),
     })
-    this.authSession.subscribeAccessToken(token => { if (token === null) this.knowledge.clear() })
+    this.authSession.subscribeAccessToken(token => {
+      if (token === null) {
+        this.knowledge.clear()
+        this.customMcp.cancelRegistryRequests()
+      }
+    })
     const realMediaGateway = mediaGateway ?? new SepRealMediaGateway({
       baseUrl: config.SEP_BASE_URL,
       token: (subscriptionId, signal) => this.getEmploymentToken(subscriptionId, signal),

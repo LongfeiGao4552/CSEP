@@ -228,6 +228,13 @@
 .custom-mcp-list-empty { margin: 24px 0; color: var(--mcp-muted); }
 .custom-mcp-form { display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 16px; min-height: 0; padding: 16px var(--mcp-padding) var(--mcp-padding); }
 .custom-mcp-form .feedback-field { margin: 0; }
+.custom-mcp-registry-fields { display: grid; gap: 12px; min-width: 0; }
+.custom-mcp-registry-fields .feedback-field > :is(input, select) { min-width: 0; max-width: 100%; }
+.custom-mcp-registry-fields select { box-sizing: border-box; width: 100%; height: 36px; padding: 0 8px; border: 1px solid var(--mcp-line); border-radius: 6px; color: inherit; background: transparent; font: inherit; }
+.custom-mcp-registry-fields select option { color: CanvasText; background: Canvas; }
+.custom-mcp-registry-name { margin: 0; }
+.custom-mcp-registry-hint { color: var(--mcp-muted); font-size: 12px; }
+.custom-mcp-form .feedback-actions { flex-wrap: wrap; }
 .custom-mcp-form .feedback-field textarea { box-sizing: border-box; width: 100%; min-height: 104px; max-height: 35dvh; padding: 10px; resize: vertical; border: 1px solid var(--mcp-line); border-radius: 6px; background: transparent; color: inherit; font: 13px/1.5 ui-monospace, Consolas, monospace; tab-size: 2; }
 .custom-mcp-form .feedback-field textarea:focus-visible { outline: 2px solid currentColor !important; outline-offset: -2px; box-shadow: none !important; }
 :root[data-theme='dark'] .custom-mcp-manager .feedback-validation,

@@ -341,7 +341,12 @@ export interface ElectronAPI {
   browserWorkspaceCommand?(input: import('./browser-workspace').BrowserWorkspaceCommand): Promise<IpcCommandResult & { data?: import('./browser-workspace').BrowserWorkspaceState }>
   browserWorkspaceViewport?(input: import('./browser-workspace').BrowserWorkspaceViewport): void
   onBrowserWorkspaceChanged?(callback: (taskId: string) => void): () => void
-  manageCustomMcp(input: import('./custom-mcp').CustomMcpAction): Promise<{ success: boolean; data?: import('./custom-mcp').CustomMcpSummary[]; error?: IpcError }>
+  manageCustomMcp(input: import('./custom-mcp').CustomMcpAction): Promise<{
+    success: boolean
+    data?: import('./custom-mcp').CustomMcpSummary[]
+    configuration?: import('./custom-mcp').CustomMcpEditSnapshot
+    error?: IpcError
+  }>
   virtualDesktopCommand?(input: import('./virtual-desktop').VirtualDesktopCommand): Promise<IpcCommandResult & { data?: import('./virtual-desktop').VirtualDesktopCommandResponse }>
   onVirtualDesktopChanged?(callback: (state: import('./virtual-desktop').VirtualDesktopState) => void): () => void
   getConnectorState(id: import('./connectors').ConnectorId): Promise<{ success: boolean; data?: import('./connectors').ConnectorState; error?: IpcError }>

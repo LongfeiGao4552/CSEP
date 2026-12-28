@@ -2,6 +2,8 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowUpRight, ChevronRight, CircleCheck, Plug, Plus, Search, Trash2, X } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { customMcpDocumentSchema, customMcpSearchName, findCustomMcpByName, CUSTOM_MCP_CONFIG_INVALID, MAX_CUSTOM_MCP_CONFIG_CHARS, type CustomMcpAction, type CustomMcpSummary } from '../../shared/custom-mcp'
+import { createRegistryConfig, readRegistryImport, registryFields, registryRemoteLabel, type RegistryImport } from '../../shared/mcp-registry-import'
+import type { CustomMcpEditSnapshot } from '../../shared/custom-mcp'
 import '../feedback/feedback.css'
 
 const operationFailed = '自定义连接器操作失败，请联系平台管理员。'
@@ -14,12 +16,13 @@ export function useCustomMcpConnectors() {
   const current = useRef(0)
   const mounted = useRef(false)
   const inFlight = useRef(false)
-  const manage = useCallback(async (input: CustomMcpAction): Promise<{ success: boolean; message?: string }> => {
+  const manage = useCallback(async (input: CustomMcpAction): Promise<{ success: boolean; message?: string; code?: string }> => {
     if (!available || !mounted.current || inFlight.current) return { success: false }
     const request = ++current.current
     inFlight.current = true
     setBusy(true)
     let message = operationFailed
+    let code: string | undefined
     try {
       const result = await window.electronAPI.manageCustomMcp(input)
       if (request !== current.current) return { success: false }
@@ -29,6 +32,7 @@ export function useCustomMcpConnectors() {
         return { success: true }
       }
       message = result.error?.message ?? operationFailed
+      code = result.error?.code
     } catch {
       if (request !== current.current) return { success: false }
     } finally {
@@ -38,7 +42,7 @@ export function useCustomMcpConnectors() {
       }
     }
     if (input.action === 'list') setLoadError(message)
-    return { success: false, message }
+    return { success: false, message, code }
   }, [available])
   useEffect(() => {
     mounted.current = true
@@ -145,6 +149,58 @@ export function CustomMcpConnectionPrompt({ name, finish }: { name: string; fini
 
 type ManagementView = { kind: 'add' } | { kind: 'edit' | 'delete'; connector: CustomMcpSummary }
 
+type RegistryDraft = { record: RegistryImport; remote: number }
+type RegistryAuth = 'MCP_OAUTH_REQUIRED' | 'MCP_CREDENTIALS_REQUIRED' | 'MCP_OAUTH_FAILED'
+type RegistryRequest = { id: string; cancelled: boolean }
+
+function cancelRegistryRequest(id: string) {
+  return window.electronAPI.manageCustomMcp({ action: 'cancel-registry', requestId: id })
+}
+
+function RegistryFields({ draft, authError, busy, onSelect }: {
+  draft: RegistryDraft; authError?: RegistryAuth; busy: boolean; onSelect(remote: number): void
+}) {
+  const remote = draft.record.remotes[draft.remote]
+  const fields = remote ? registryFields(remote) : []
+  const hasAuthorization = fields.some(field => /^authorization(?: · |$)/i.test(field.label))
+  return <div className="custom-mcp-registry-fields">
+    <p className="custom-mcp-registry-name"><strong>{draft.record.name}</strong> · Streamable HTTP</p>
+    {draft.record.remotes.length > 1 && <label className="feedback-field">Streamable HTTP 远端
+      <select data-registry-focus required value={draft.remote < 0 ? '' : draft.remote} disabled={busy}
+        onChange={event => onSelect(Number(event.target.value))}>
+        <option value="" disabled>请选择远端</option>
+        {draft.record.remotes.map((item, index) => <option key={index} value={index}>{registryRemoteLabel(item, index)}</option>)}
+      </select>
+    </label>}
+    <div key={draft.remote} className="custom-mcp-registry-fields">
+      {fields.map(field => {
+        const options = field.choices ?? (field.format === 'boolean' ? ['true', 'false'] : undefined)
+        return <label className="feedback-field" key={field.key}>
+          <span>{field.label}{field.required ? '（必填）' : '（选填）'}</span>
+          {field.description && <span className="custom-mcp-registry-hint">{field.description}</span>}
+          {options && !field.secret ? <select data-registry-focus name={field.key} required={field.required}
+            defaultValue={field.default ?? ''} disabled={busy}>
+            <option value="">请选择</option>
+            {options.map(value => <option key={value} value={value}>{value}</option>)}
+          </select> : <input data-registry-focus name={field.key} type={field.secret ? 'password' : 'text'}
+            inputMode={field.format === 'number' ? 'decimal' : undefined} defaultValue={field.default}
+            required={field.required} maxLength={4096} placeholder={field.secret ? undefined : field.placeholder}
+            autoComplete="off" spellCheck={false} disabled={busy} />}
+        </label>
+      })}
+      {authError && !hasAuthorization && <>
+        <label className="feedback-field">补充请求头名称
+          <input name="manualHeader" defaultValue="Authorization" maxLength={128} autoComplete="off" spellCheck={false} disabled={busy} />
+        </label>
+        <label className="feedback-field">补充请求头值
+          <input data-registry-focus name="manualAuthorization" type="password" maxLength={4096} autoComplete="off"
+            disabled={busy} placeholder="Authorization 示例：Bearer 加空格和令牌" />
+        </label>
+      </>}
+    </div>
+  </div>
+}
+
 export function CustomMcpManagementDialog({ custom, selectedId, onClose, restoreFocus }: {
   custom: ReturnType<typeof useCustomMcpConnectors>
   selectedId?: string
@@ -157,6 +213,15 @@ export function CustomMcpManagementDialog({ custom, selectedId, onClose, restore
   const [pendingToggle, setPendingToggle] = useState<string>()
   const [toggleError, setToggleError] = useState<string>()
   const [formError, setFormError] = useState<string>()
+  const [savedConfig, setSavedConfig] = useState<CustomMcpEditSnapshot>()
+  const [configError, setConfigError] = useState<string>()
+  const [configAttempt, setConfigAttempt] = useState(0)
+  const [registry, setRegistry] = useState<RegistryDraft>()
+  const [registryAuth, setRegistryAuth] = useState<RegistryAuth>()
+  const [waitingForOAuth, setWaitingForOAuth] = useState(false)
+  const [cancellingRegistry, setCancellingRegistry] = useState(false)
+  const registryRequest = useRef<RegistryRequest | undefined>(undefined)
+  const form = useRef<HTMLFormElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const json = useRef<HTMLTextAreaElement>(null)
   const cancel = useRef<HTMLButtonElement>(null)
@@ -168,15 +233,19 @@ export function CustomMcpManagementDialog({ custom, selectedId, onClose, restore
   const enabledCount = connectors.filter(connector => connector.enabled).length
   const deleting = view?.kind === 'delete'
   const editing = view?.kind === 'edit'
+  const editId = editing ? view.connector.id : undefined
+  const loadingConfig = editing && !savedConfig && !configError
+  const hasRegistry = registry !== undefined
   const title = deleting ? '删除 MCP' : editing ? '配置 ' + view.connector.name : view ? '添加 MCP' : 'MCP 服务管理'
   const description = deleting ? '删除「' + view.connector.name + '」？此连接器的配置将从本机移除。'
-    : editing ? '粘贴完整的 MCP JSON 替换配置，包括服务需要的请求头。'
-    : view ? '粘贴包含 mcpServers 的 JSON。支持 Streamable HTTP，可在 headers 中填写服务需要的请求头。'
+    : registry ? '选择服务地址并填写连接所需的信息。'
+    : editing ? '直接修改当前配置，也可以粘贴完整的 MCP JSON 或 Registry 服务记录。'
+    : view ? '直接修改下方 JSON 模板，或粘贴 MCP Hub 的 Registry 服务记录。支持 Streamable HTTP。'
     : '安装 MCP 服务，为 AI 扩展更多工具。'
 
   useLayoutEffect(() => {
     if (view) {
-      const target = view.kind === 'delete' ? cancel.current : json.current
+      const target = json.current ?? cancel.current
       target?.focus()
     } else if (previousControl.current) {
       const control = previousControl.current
@@ -186,6 +255,55 @@ export function CustomMcpManagementDialog({ custom, selectedId, onClose, restore
     }
   }, [view])
 
+  useLayoutEffect(() => {
+    if (hasRegistry) (form.current?.querySelector<HTMLElement>('[data-registry-focus]:not(:disabled)') ?? cancel.current)?.focus()
+    else if (json.current && !json.current.closest('[hidden]')) json.current.focus()
+  }, [hasRegistry, registryAuth, savedConfig])
+
+  useEffect(() => {
+    if (!editId) return
+    let active = true
+    const readConfig = async () => {
+      try {
+        const result = await window.electronAPI.manageCustomMcp({ action: 'read-config', id: editId })
+        if (!active) return
+        if (result.success && result.configuration) setSavedConfig(result.configuration)
+        else setConfigError(result.error?.message ?? '无法读取当前 MCP 配置，请重试。')
+      } catch {
+        if (active) setConfigError('无法读取当前 MCP 配置，请重试。')
+      }
+    }
+    void readConfig()
+    return () => { active = false }
+  }, [editId, configAttempt])
+
+  useEffect(() => () => {
+    if (registryRequest.current) void cancelRegistryRequest(registryRequest.current.id).catch(() => undefined)
+  }, [])
+
+  const closeView = () => {
+    setRegistry(undefined)
+    setRegistryAuth(undefined)
+    setSavedConfig(undefined)
+    setConfigError(undefined)
+    setView(undefined)
+  }
+  const cancelView = () => {
+    const request = registryRequest.current
+    if (!request && !saving.current) { closeView(); return }
+    if (!request || request.cancelled) return
+    request.cancelled = true
+    setCancellingRegistry(true)
+    void cancelRegistryRequest(request.id).then(result => {
+      if (result.success || registryRequest.current !== request) return
+      throw new Error('Registry cancellation failed')
+    }).catch(() => {
+      if (registryRequest.current !== request) return
+      request.cancelled = false
+      setCancellingRegistry(false)
+      setFormError('暂时无法取消连接。请重试取消，或等待本次连接结束。')
+    })
+  }
   const openView = (next: ManagementView, trigger: HTMLButtonElement) => {
     if (busy) return
     previousControl.current = trigger
@@ -202,19 +320,63 @@ export function CustomMcpManagementDialog({ custom, selectedId, onClose, restore
   }
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!view || busy || saving.current) return
-    const input: CustomMcpAction = view.kind === 'delete'
-      ? { action: 'delete', id: view.connector.id }
-      : { action: 'save', id: view.kind === 'edit' ? view.connector.id : undefined, json: json.current?.value ?? '' }
+    if (!view || busy || saving.current || editing && !savedConfig) return
+    const value = json.current?.value ?? ''
+    if (view.kind === 'add' && value.trim() === jsonSample) {
+      setFormError('请将示例中的服务名称和地址改成你的 MCP 配置。')
+      return
+    }
+    let draft = registry
+    if (view.kind !== 'delete' && !draft) {
+      const parsed = readRegistryImport(value)
+      if (!parsed.success) { setFormError(parsed.message); return }
+      if (parsed.data) {
+        draft = { record: parsed.data, remote: parsed.data.remotes.length === 1 ? 0 : -1 }
+        setRegistry(draft)
+        setFormError(undefined)
+        if (draft.remote < 0 || registryFields(draft.record.remotes[0]).length) return
+      }
+    }
+    const browser = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('data-oauth') === 'true'
+    const fields = new FormData(event.currentTarget)
+    const manualHeader = fields.get('manualHeader')
+    const manualValue = fields.get('manualAuthorization')
+    const extraHeader = !browser && typeof manualHeader === 'string' && typeof manualValue === 'string'
+      ? { name: manualHeader, value: manualValue } : undefined
+    const converted = draft && createRegistryConfig(draft.record, draft.remote, Object.fromEntries(fields) as Record<string, string>,
+      extraHeader)
+    if (converted && !converted.success) { setFormError(converted.message); return }
+    let request: RegistryRequest | undefined
+    if (converted) {
+      request = { id: crypto.randomUUID(), cancelled: false }
+      registryRequest.current = request
+    }
+    const input: CustomMcpAction = view.kind === 'delete' ? { action: 'delete', id: view.connector.id } : {
+      action: 'save', id: view.kind === 'edit' ? view.connector.id : undefined, json: converted ? converted.json : value,
+      ...(savedConfig && { editRevision: savedConfig.revision }),
+      ...(request && converted ? { registry: { requestId: request.id, authorize: browser ? true : undefined, redactUrlPath: converted.redactUrlPath } } : {}),
+    }
     setFormError(undefined)
     saving.current = true
+    setWaitingForOAuth(browser)
     try {
       const result = await manage(input)
       if (result.success) {
         if (input.action === 'save') setQuery('')
-        setView(undefined)
-      } else if (result.message) setFormError(result.message)
-    } finally { saving.current = false }
+        closeView()
+      } else if (request?.cancelled) closeView()
+      else if (result.message) {
+        setFormError(result.message)
+        if (draft && (result.code === 'MCP_OAUTH_REQUIRED' || result.code === 'MCP_CREDENTIALS_REQUIRED' || result.code === 'MCP_OAUTH_FAILED')) {
+          setRegistryAuth(result.code)
+        }
+      }
+    } finally {
+      saving.current = false
+      registryRequest.current = undefined
+      setWaitingForOAuth(false)
+      setCancellingRegistry(false)
+    }
   }
 
   return <Dialog.Root open onOpenChange={open => { if (!open && !saving.current) onClose() }}>
@@ -224,7 +386,7 @@ export function CustomMcpManagementDialog({ custom, selectedId, onClose, restore
         onInteractOutside={event => event.preventDefault()}
         onEscapeKeyDown={event => {
           if (view || saving.current) event.preventDefault()
-          if (view && !saving.current) setView(undefined)
+          if (view) cancelView()
         }}
         onOpenAutoFocus={event => { event.preventDefault(); search.current?.focus() }}
         onCloseAutoFocus={event => { event.preventDefault(); restoreFocus() }}>
@@ -246,7 +408,7 @@ export function CustomMcpManagementDialog({ custom, selectedId, onClose, restore
               <Search size={17} aria-hidden />
               <input ref={search} type="search" aria-label="搜索 MCP" placeholder="搜索 MCP" value={query} onChange={event => setQuery(event.target.value)} />
             </label>
-            <a className="custom-mcp-button" href="https://registry.modelcontextprotocol.io/" target="_blank" rel="noreferrer">
+            <a className="custom-mcp-button" href="https://mcpmarket.cn/" target="_blank" rel="noreferrer">
               <ArrowUpRight size={17} aria-hidden />MCP Hub
             </a>
           </div>
@@ -300,20 +462,45 @@ export function CustomMcpManagementDialog({ custom, selectedId, onClose, restore
             </li>
           })}</ul>
         </div>
-        {view && <form className="custom-mcp-form" aria-busy={busy} onSubmit={event => { void submit(event) }}>
+        {view && <form ref={form} className="custom-mcp-form" aria-busy={busy || loadingConfig} onSubmit={event => { void submit(event) }}>
           <div className="feedback-copy">
-            {!deleting && <label className="feedback-field">MCP JSON
-              <textarea ref={json} rows={10} required maxLength={MAX_CUSTOM_MCP_CONFIG_CHARS} spellCheck={false}
-                autoCapitalize="off" autoComplete="off" placeholder={jsonSample} disabled={busy}
+            {loadingConfig && <p role="status">正在读取 MCP 配置…</p>}
+            {configError && <p className="feedback-validation" role="alert">{configError}</p>}
+            {!deleting && (!editing || savedConfig) && <label className="feedback-field" hidden={!!registry}>MCP JSON
+              <textarea ref={json} rows={10} required={!registry} maxLength={MAX_CUSTOM_MCP_CONFIG_CHARS} spellCheck={false}
+                autoCapitalize="off" autoComplete="off"
+                defaultValue={savedConfig ? JSON.stringify(savedConfig.document, null, 2) : jsonSample} disabled={busy}
                 aria-invalid={!!formError} onChange={() => setFormError(undefined)} />
             </label>}
+            {!registry && savedConfig && <div className="custom-mcp-registry-hint">
+              {Object.values(savedConfig.document.mcpServers).some(config => Object.values(config.headers ?? {}).includes(null)) &&
+                <p>请求头中的 null 表示沿用已保存的值。可填入新值，或删除该请求头。</p>}
+              {savedConfig.hiddenUrl && <p>地址中的敏感部分已隐藏。保留当前地址可沿用完整地址。</p>}
+              {savedConfig.hasOAuth && <p>当前服务已保存 OAuth 授权。重新授权时可粘贴服务的 Registry 记录。</p>}
+            </div>}
+            {registry && <RegistryFields draft={registry} authError={registryAuth} busy={busy} onSelect={remote => {
+              setRegistry({ ...registry, remote }); setRegistryAuth(undefined); setFormError(undefined)
+            }} />}
+            {waitingForOAuth && <p className="custom-mcp-registry-hint" role="status">请在系统浏览器完成授权，然后返回 CSEP。</p>}
             {formError && <p className="feedback-validation" role="alert">{formError}</p>}
           </div>
           <div className="feedback-actions">
-            <button ref={cancel} type="button" disabled={busy} onClick={() => setView(undefined)}>取消</button>
-            <button className="feedback-primary" type="submit" disabled={busy}>
-              {deleting ? (busy ? '正在删除…' : '删除') : busy ? '正在验证…' : '保存'}
+            <button ref={cancel} type="button" disabled={cancellingRegistry || busy && !registry} onClick={cancelView}>
+              {cancellingRegistry ? '正在取消…' : '取消'}
             </button>
+            {registry && <button type="button" disabled={busy} onClick={() => {
+              setRegistry(undefined); setRegistryAuth(undefined); setFormError(undefined)
+            }}>编辑 JSON</button>}
+            {configError && <button className="feedback-primary" type="button" onClick={() => {
+              setConfigError(undefined)
+              cancel.current?.focus()
+              setConfigAttempt(previous => previous + 1)
+            }}>重试</button>}
+            {!configError && <button className="feedback-primary" type="submit" disabled={busy || loadingConfig}>
+              {deleting ? (busy ? '正在删除…' : '删除') : busy ? '正在验证…' : registry ? '保存并连接' : '保存'}
+            </button>}
+            {registry && (registryAuth === 'MCP_OAUTH_REQUIRED' || registryAuth === 'MCP_OAUTH_FAILED') &&
+              <button className="feedback-primary" type="submit" data-oauth="true" disabled={busy}>浏览器授权</button>}
           </div>
         </form>}
       </Dialog.Content>
