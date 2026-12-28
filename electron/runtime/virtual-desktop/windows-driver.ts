@@ -1,8 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { logger } from '../../common/logger'
@@ -27,6 +27,51 @@ import {
 const execFileAsync = promisify(execFile)
 const log = logger.child('virtual-desktop-windows')
 
+// Paths are passed solely through environment variables, never interpolated into PowerShell source.
+const WINDOWS_VERIFY_ELEVATION_SIGNATURES_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+$hostSig = Get-AuthenticodeSignature -LiteralPath $env:CSEP_HOST_EXE
+$helperSig = Get-AuthenticodeSignature -LiteralPath $env:CSEP_VD_BIN
+[ordered]@{
+  hostValid = ($hostSig.Status -eq [System.Management.Automation.SignatureStatus]::Valid)
+  hostThumbprint = if ($null -ne $hostSig.SignerCertificate) { $hostSig.SignerCertificate.Thumbprint } else { '' }
+  helperValid = ($helperSig.Status -eq [System.Management.Automation.SignatureStatus]::Valid)
+  helperThumbprint = if ($null -ne $helperSig.SignerCertificate) { $helperSig.SignerCertificate.Thumbprint } else { '' }
+} | ConvertTo-Json -Compress
+`
+
+const WINDOWS_ELEVATE_CHILD_SESSIONS_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($env:CSEP_VD_BIN)) { throw 'Missing CSEP_VD_BIN' }
+Start-Process -FilePath $env:CSEP_VD_BIN -ArgumentList '--enable-child-sessions' -Verb RunAs -Wait -WindowStyle Hidden
+`
+
+export type WindowsExecRunner = (
+  file: string,
+  args: readonly string[],
+  options: { windowsHide?: boolean; timeout?: number; env?: NodeJS.ProcessEnv },
+) => Promise<{ stdout: string; stderr: string }>
+
+function cleanPowerShellEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const base = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'),
+  )
+  return { ...base, ...extra }
+}
+
+function isContainedInDir(baseDir: string, targetFile: string): boolean {
+  try {
+    const meta = lstatSync(targetFile)
+    if (!meta.isFile() || meta.isSymbolicLink()) return false
+    const realBase = realpathSync(baseDir)
+    const realTarget = realpathSync(targetFile)
+    const diff = relative(realBase, realTarget)
+    return diff !== '' && diff !== '..' && !diff.startsWith(`..${sep}`) && !isAbsolute(diff)
+  } catch {
+    return false
+  }
+}
+
 interface PendingRpc {
   resolve(value: unknown): void
   reject(error: Error): void
@@ -38,6 +83,8 @@ export interface WindowsVirtualDesktopDriverOptions {
   resourcesPath: string
   userDataDir: string
   isPackaged: boolean
+  hostExecPath?: string
+  execRunner?: WindowsExecRunner
 }
 
 export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
@@ -51,11 +98,11 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
   constructor(private readonly options: WindowsVirtualDesktopDriverOptions) {}
 
   private packagedBinaryPath(): string {
-    return join(this.options.resourcesPath, 'virtual-desktop', 'csep-virtual-desktop.exe')
+    return join(this.options.resourcesPath, 'virtual-desktop', 'Computer-Use.exe')
   }
 
   private packagedWorkerBinaryPath(): string {
-    return join(this.options.resourcesPath, 'virtual-desktop', 'csep-virtual-desktop-worker.exe')
+    return join(this.options.resourcesPath, 'virtual-desktop', 'Computer-Use-worker.exe')
   }
 
   private devBinaryDir(): string {
@@ -63,11 +110,11 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
   }
 
   private devBinaryPath(): string {
-    return join(this.devBinaryDir(), 'csep-virtual-desktop.exe')
+    return join(this.devBinaryDir(), 'Computer-Use.exe')
   }
 
   private devWorkerBinaryPath(): string {
-    return join(this.devBinaryDir(), 'csep-virtual-desktop-worker.exe')
+    return join(this.devBinaryDir(), 'Computer-Use-worker.exe')
   }
 
   private isDevBinaryStale(): boolean {
@@ -128,7 +175,7 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
   async probe(_config: VirtualDesktopConfig): Promise<VirtualDesktopDiagnostics> {
     try {
       const bin = await this.ensureBinary()
-      const { stdout } = await execFileAsync(bin, ['--probe'], { windowsHide: true, timeout: 10_000 })
+      const { stdout } = await this.runExec(bin, ['--probe'], { windowsHide: true, timeout: 10_000 })
       const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>
       return {
         ready: parsed.ready === true,
@@ -150,16 +197,65 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
     }
   }
 
+  private runExec(
+    file: string,
+    args: readonly string[],
+    options: { windowsHide?: boolean; timeout?: number; env?: NodeJS.ProcessEnv },
+  ): Promise<{ stdout: string; stderr: string }> {
+    if (this.options.execRunner) {
+      return this.options.execRunner(file, args, options)
+    }
+    return execFileAsync(file, [...args], { ...options, encoding: 'utf8' })
+  }
+
+  private async verifyPackagedElevationTarget(powershell: string, bin: string): Promise<void> {
+    if (!this.options.isPackaged) return
+    const expectedDir = join(this.options.resourcesPath, 'virtual-desktop')
+    if (!isContainedInDir(expectedDir, bin)) {
+      throw new Error('Windows 虚拟桌面组件路径异常，已阻止管理员提权操作，请重新安装官方客户端。')
+    }
+    const hostExe = this.options.hostExecPath || process.execPath
+    const { stdout } = await this.runExec(
+      powershell,
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_VERIFY_ELEVATION_SIGNATURES_SCRIPT],
+      {
+        windowsHide: true,
+        timeout: 20_000,
+        env: cleanPowerShellEnv({ CSEP_HOST_EXE: hostExe, CSEP_VD_BIN: bin }),
+      },
+    )
+    let parsed: { hostValid?: boolean; hostThumbprint?: string; helperValid?: boolean; helperThumbprint?: string }
+    try {
+      parsed = JSON.parse(stdout.replace(/^\uFEFF/u, '').trim()) as typeof parsed
+    } catch {
+      throw new Error('无法校验 Windows 虚拟桌面组件数字签名，已阻止管理员提权操作。')
+    }
+    if (parsed.hostValid && parsed.hostThumbprint) {
+      const sameThumbprint =
+        typeof parsed.helperThumbprint === 'string' &&
+        parsed.helperThumbprint.length > 0 &&
+        parsed.helperThumbprint.toUpperCase() === parsed.hostThumbprint.toUpperCase()
+      if (!parsed.helperValid || !sameThumbprint) {
+        throw new Error('Windows 虚拟桌面组件数字签名校验未通过，已阻止管理员提权操作，请重新安装官方客户端。')
+      }
+    }
+  }
+
   async enableWindowsChildSessions(): Promise<VirtualDesktopDiagnostics> {
     const bin = await this.ensureBinary()
     const systemRoot = process.env.SystemRoot || 'C:\\Windows'
     const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const escaped = bin.replaceAll("'", "''")
+    await this.verifyPackagedElevationTarget(powershell, bin)
     try {
-      await execFileAsync(powershell, [
-        '-NoProfile', '-NonInteractive', '-Command',
-        `Start-Process -FilePath '${escaped}' -ArgumentList '--enable-child-sessions' -Verb RunAs -Wait -WindowStyle Hidden`,
-      ], { windowsHide: true, timeout: 60_000 })
+      await this.runExec(
+        powershell,
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_ELEVATE_CHILD_SESSIONS_SCRIPT],
+        {
+          windowsHide: true,
+          timeout: 60_000,
+          env: cleanPowerShellEnv({ CSEP_VD_BIN: bin }),
+        },
+      )
     } catch (error) {
       log.warn('elevated child session enable cancelled or failed', { cause: describeError(error) })
     }
@@ -288,6 +384,7 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
         cmd: 'init',
         username: options.vncUsername || '',
         password: options.credential ?? '',
+        blockedApps: this.blockedApps,
       })}\n`)
     })
 

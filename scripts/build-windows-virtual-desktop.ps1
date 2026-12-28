@@ -12,8 +12,8 @@ if (-not (Test-Path -LiteralPath $OutputDirectory)) {
 $directory = Get-Item -LiteralPath $OutputDirectory
 if ($directory -isnot [System.IO.DirectoryInfo]) { throw 'An output directory is required.' }
 
-$hostOutput = Join-Path $directory.FullName 'csep-virtual-desktop.exe'
-$workerOutput = Join-Path $directory.FullName 'csep-virtual-desktop-worker.exe'
+$hostOutput = Join-Path $directory.FullName 'Computer-Use.exe'
+$workerOutput = Join-Path $directory.FullName 'Computer-Use-worker.exe'
 
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) {

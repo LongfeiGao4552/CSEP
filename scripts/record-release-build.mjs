@@ -203,9 +203,23 @@ export async function recordReleaseBuild(channel, {
     requireValue([...product].every(char => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127)
       && !/[<>:"/\\|?*]/.test(product) && !product.includes('[') && !product.includes(']') && !/[. ]$/.test(product), 'build.productName is invalid')
     const unpacked = join(directory, 'win-unpacked')
-    directories.push(await directorySnapshot(unpacked, directory))
-    signatureSources.push(await snapshotFile(unpacked, `${product}.exe`))
-    checkedPaths.push(join(unpacked, `${product}.exe`))
+    const resourcesDir = join(unpacked, 'resources')
+    const vdDir = join(resourcesDir, 'virtual-desktop')
+    directories.push(
+      await directorySnapshot(unpacked, directory),
+      await directorySnapshot(resourcesDir, unpacked),
+      await directorySnapshot(vdDir, resourcesDir),
+    )
+    signatureSources.push(
+      await snapshotFile(unpacked, `${product}.exe`),
+      await snapshotFile(vdDir, 'Computer-Use.exe'),
+      await snapshotFile(vdDir, 'Computer-Use-worker.exe'),
+    )
+    checkedPaths.push(
+      join(unpacked, `${product}.exe`),
+      join(vdDir, 'Computer-Use.exe'),
+      join(vdDir, 'Computer-Use-worker.exe'),
+    )
   }
   await recheckDirectories(directories)
   const signature = await signatureVerifier(channel, { root, platform, env, runner, archiveReader })

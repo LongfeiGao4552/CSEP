@@ -152,4 +152,26 @@ describe('RfbClient (local macOS VNC protocol)', () => {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
+
+  it('refuses silent downgrade to unauthenticated SecurityType None when password is configured', async () => {
+    const server = createServer((socket: Socket) => {
+      socket.write(Buffer.from('RFB 003.008\n', 'ascii'))
+      socket.once('data', () => {
+        socket.write(Buffer.from([1, 1])) // Only advertises SecurityType None (1)
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+    const port = (server.address() as { port: number }).port
+
+    const client = new RfbClient()
+    try {
+      await assert.rejects(
+        () => client.connect({ host: '127.0.0.1', port, password: 'configured-password' }),
+        /标准 VNC 密码鉴权/u,
+      )
+    } finally {
+      await client.close()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
 })

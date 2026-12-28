@@ -235,6 +235,69 @@ test('Windows afterPack stages both x64 helpers and validates PE subsystems', as
   await assert.rejects(verifyPeExecutable(result.workerBinary, 2), /must target x64/)
 })
 
+test('Windows afterSign signs both virtual desktop helpers via packager.sign and verifies Authenticode', async t => {
+  const appOutDir = await mkdtemp(join(tmpdir(), 'csep-vd-win-sign-'))
+  t.after(() => rm(appOutDir, { recursive: true, force: true }))
+  const vdDir = join(appOutDir, 'resources', 'virtual-desktop')
+  await mkdir(vdDir, { recursive: true })
+  const hostBin = join(vdDir, WIN_VIRTUAL_DESKTOP_HOST)
+  const workerBin = join(vdDir, WIN_VIRTUAL_DESKTOP_WORKER)
+  await writeFile(hostBin, createMinimalPe64(3))
+  await writeFile(workerBin, createMinimalPe64(2))
+
+  const signedFiles = []
+  const authCalls = []
+  const context = {
+    electronPlatformName: 'win32',
+    arch: Arch.x64,
+    appOutDir,
+    packager: {
+      projectDir: root,
+      appInfo: { productFilename: '元机AI' },
+      forceCodeSigning: true,
+      platformSpecificBuildOptions: { signtoolOptions: { publisherName: 'Test Publisher' } },
+      sign: async file => {
+        signedFiles.push(file)
+        return true
+      },
+    },
+  }
+
+  const verified = await verifyVirtualDesktopPack(context, {
+    hostPlatform: 'win32',
+    env: { SystemRoot: 'C:\\Windows' },
+    runner: async (file, args, opts) => {
+      authCalls.push({ file, args, env: opts.env })
+      return { stdout: JSON.stringify({ valid: true, publisherMatches: true, timestamped: true }), stderr: '' }
+    },
+  })
+
+  assert.deepEqual(signedFiles, [hostBin, workerBin])
+  assert.equal(authCalls.length, 2)
+  assert.equal(authCalls[0].env.SEP_SIGNATURE_FILE, hostBin)
+  assert.equal(authCalls[1].env.SEP_SIGNATURE_FILE, workerBin)
+  assert.equal(authCalls[0].env.SEP_SIGNATURE_PUBLISHER, 'Test Publisher')
+  assert.equal(verified.signed, true)
+
+  // Missing timestamp or invalid signature must fail signed verification.
+  await assert.rejects(
+    verifyVirtualDesktopPack(context, {
+      hostPlatform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      runner: async () => ({ stdout: JSON.stringify({ valid: true, publisherMatches: true, timestamped: false }), stderr: '' }),
+    }),
+    /requires a timestamp/,
+  )
+  await assert.rejects(
+    verifyVirtualDesktopPack(context, {
+      hostPlatform: 'win32',
+      env: { SystemRoot: 'C:\\Windows' },
+      runner: async () => ({ stdout: JSON.stringify({ valid: false, publisherMatches: false, timestamped: false }), stderr: '' }),
+    }),
+    /Valid Authenticode signature/,
+  )
+})
+
 test('Linux and non-x64 Windows targets are no-ops', async () => {
   const linux = { electronPlatformName: 'linux', arch: Arch.x64, appOutDir: tmpdir(), packager: { projectDir: root, appInfo: { productFilename: '元机AI' } } }
   assert.equal(await afterVirtualDesktopPack(linux), null)
@@ -295,6 +358,80 @@ test('Windows live compilation builds and verifies real host and worker PE64 exe
   const { stdout } = await execFileAsync(packed.hostBinary, ['--probe'], { windowsHide: true, timeout: 15_000 })
   const probe = JSON.parse(stdout.trim())
   assert.equal(probe.helperCompiled, true)
+
+  // Verify compiled InSessionWorker.JoinArguments round-trips hostile backslash+quote inputs
+  // through real Win32 CommandLineToArgvW without breaking out of quotes into extra flags.
+  const roundTripScript = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+public static class JoinArgsVerifier {
+    [DllImport("shell32.dll", SetLastError = true)]
+    private static extern IntPtr CommandLineToArgvW([MarshalAs(UnmanagedType.LPWStr)] string lpCmdLine, out int pNumArgs);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    public static string[] ParseWin32(string cmdLine) {
+        int count;
+        IntPtr ptr = CommandLineToArgvW(cmdLine, out count);
+        if (ptr == IntPtr.Zero) throw new InvalidOperationException("CommandLineToArgvW failed");
+        try {
+            var res = new string[count];
+            for (int i = 0; i < count; i++) {
+                res[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(ptr, i * IntPtr.Size));
+            }
+            return res;
+        } finally {
+            LocalFree(ptr);
+        }
+    }
+
+    public static bool Verify(string exePath) {
+        var asm = Assembly.LoadFrom(exePath);
+        var workerType = asm.GetType("CsepVirtualDesktop.InSessionWorker", true);
+        var method = workerType.GetMethod("JoinArguments", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        if (method == null) throw new InvalidOperationException("JoinArguments not found");
+
+        var cases = new List<string> {
+            "x\\\" --no-sandbox --remote-debugging-port=9222 x",
+            "C:\\Program Files\\My App\\",
+            "trailing\\\\",
+            "a\\\\\"b",
+            "",
+            "plain",
+            "two words",
+            "tab\there"
+        };
+        string joined = (string)method.Invoke(null, new object[] { cases });
+        string[] parsed = ParseWin32("app.exe " + joined);
+        if (parsed.Length != cases.Count + 1) {
+            throw new InvalidOperationException("Arg count mismatch: expected " + (cases.Count + 1) + ", got " + parsed.Length + " (" + joined + ")");
+        }
+        for (int i = 0; i < cases.Count; i++) {
+            if (!string.Equals(parsed[i + 1], cases[i], StringComparison.Ordinal)) {
+                throw new InvalidOperationException("Arg " + i + " mismatch: expected [" + cases[i] + "] got [" + parsed[i + 1] + "]");
+            }
+        }
+        return true;
+    }
+}
+'@
+if (-not [JoinArgsVerifier]::Verify($env:SEP_VD_HOST_BIN)) { exit 1 }
+Write-Output 'JOIN_ARGS_OK'
+`
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+  const ps = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const rt = await execFileAsync(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', roundTripScript], {
+    windowsHide: true,
+    timeout: 30_000,
+    env: { ...process.env, SEP_VD_HOST_BIN: packed.hostBinary },
+  })
+  assert.match(rt.stdout, /JOIN_ARGS_OK/)
 })
 
 test('macOS VirtualDesktopHelper enforces un-mirrored extended display isolation and forbids main-display fallback', async () => {
@@ -312,4 +449,14 @@ test('macOS VirtualDesktopHelper enforces un-mirrored extended display isolation
   // Must protect host app PIDs and main display during shutdown cleanup.
   assert.match(swiftSrc, /protectedHostPids\(\)/)
   assert.match(swiftSrc, /bounds\.contains\(center\)\s*&&\s*!mainBounds\.contains\(center\)/)
+  // Must enforce defense-in-depth launch_app shell/scheme/blockedApps checks natively.
+  assert.match(swiftSrc, /dangerousShellTargets/)
+  assert.match(swiftSrc, /validateLaunchRequest/)
+  assert.match(swiftSrc, /hasDangerousUriScheme/)
+  // Must validate keyboard focus is on the virtual display before posting global keyboard CGEvents.
+  assert.match(swiftSrc, /isKeyboardFocusOnVirtualDisplay/)
+  assert.match(swiftSrc, /kAXFocusedWindowAttribute/)
+  // Must track only newly spawned apps matching the requested launch target (never kill unrelated main-screen apps).
+  assert.match(swiftSrc, /matchesLaunchedApp/)
+  assert.doesNotMatch(swiftSrc, /\?\?\s*spawnedRegularApps\.first/)
 })

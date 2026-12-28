@@ -363,8 +363,6 @@ export class RfbClient {
         socket.write(Buffer.from([2])) // SecurityType VNC Authentication
         const challenge = await this.reader.readExact(16, combined)
         socket.write(encryptVncChallenge(options.password, challenge))
-      } else if (secTypes.includes(1)) {
-        socket.write(Buffer.from([1]))
       } else {
         throw new Error('macOS 屏幕共享尚未启用标准 VNC 密码鉴权（请在「系统设置 → 共享 → 屏幕共享 → VNC 观察者可使用密码控制屏幕」中开启）。')
       }
@@ -391,7 +389,10 @@ export class RfbClient {
       this.fbWidth = initHeader.readUInt16BE(0)
       this.fbHeight = initHeader.readUInt16BE(2)
       const nameLen = initHeader.readUInt32BE(20)
-      if (nameLen > 0) await this.reader.readExact(Math.min(nameLen, 4096), combined)
+      if (nameLen > 65_536) {
+        throw new Error('本地 VNC 服务端名称长度超出允许范围。')
+      }
+      if (nameLen > 0) await this.reader.readExact(nameLen, combined)
       if (this.fbWidth <= 0 || this.fbHeight <= 0 || this.fbWidth > 8192 || this.fbHeight > 8192) {
         throw new Error('本地 VNC 桌面分辨率无效。')
       }

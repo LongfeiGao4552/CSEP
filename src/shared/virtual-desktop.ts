@@ -299,7 +299,47 @@ export interface VirtualDesktopCommandResponse {
   unchanged?: boolean
 }
 
-const DANGEROUS_LAUNCH_EXTENSIONS = /\.(?:hta|vbs|vbe|js|jse|wsf|wsh|scr|pif|cpl|msc|reg|msi)$/iu
+const DANGEROUS_LAUNCH_EXTENSIONS = /\.(?:hta|vbs|vbe|js|jse|wsf|wsh|scr|pif|cpl|msc|reg|msi|bat|cmd|ps1|psm1|psd1|sh|bash|zsh|command|csh|ksh|scpt|applescript)$/iu
+const DANGEROUS_SHELL_TARGETS = new Set([
+  'cmd',
+  'command',
+  'powershell',
+  'pwsh',
+  'windowsterminal',
+  'wt',
+  'conhost',
+  'openconsole',
+  'wscript',
+  'cscript',
+  'mshta',
+  'rundll32',
+  'regsvr32',
+  'certutil',
+  'bitsadmin',
+  'msiexec',
+  'schtasks',
+  'reg',
+  'net',
+  'net1',
+  'sc',
+  'wmic',
+  'bash',
+  'sh',
+  'zsh',
+  'dash',
+  'fish',
+  'csh',
+  'tcsh',
+  'ksh',
+  'terminal',
+  'iterm',
+  'iterm2',
+  'osascript',
+  'script editor',
+  '脚本编辑器',
+  '终端',
+  '命令提示符',
+])
 const DANGEROUS_LAUNCH_ARG_PREFIXES = [
   '--user-data-dir',
   '--profile-directory',
@@ -318,7 +358,31 @@ const DANGEROUS_LAUNCH_ARG_PREFIXES = [
 ] as const
 
 export function normalizeAppIdentifier(value: string): string {
-  return value.normalize('NFKC').trim().toLowerCase().replace(/\.(?:exe|app|lnk|bat|cmd)$/u, '')
+  return value.normalize('NFKC').trim().toLowerCase().replace(/\.(?:exe|app|lnk|bat|cmd|com)$/u, '')
+}
+
+function isDangerousShellTarget(target: string): boolean {
+  const normalized = normalizeAppIdentifier(target)
+  const baseName = normalized.split(/[\\/]/u).pop() ?? normalized
+  return DANGEROUS_SHELL_TARGETS.has(normalized) || DANGEROUS_SHELL_TARGETS.has(baseName)
+}
+
+function findUnsafeArgValueReason(rawValue: string): string | undefined {
+  const cleaned = rawValue.trim().replace(/^["']+|["']+$/gu, '')
+  if (!cleaned) return undefined
+  if (cleaned.startsWith('\\\\') || cleaned.startsWith('//')) {
+    return '启动参数禁止包含网络共享路径，已阻止启动。'
+  }
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(cleaned)
+  const isWindowsDrive = /^[a-zA-Z]:[\\/]/u.test(cleaned)
+  if (hasScheme && !isWindowsDrive) {
+    if (!/^https?:\/\//iu.test(cleaned)) {
+      return '启动参数仅允许 http/https 网址，已阻止高风险协议。'
+    }
+  } else if (DANGEROUS_LAUNCH_EXTENSIONS.test(cleaned)) {
+    return '启动参数包含高风险脚本或系统控制类文件，已阻止启动。'
+  }
+  return undefined
 }
 
 export function isBlockedAppTarget(target: string, blockedApps: readonly string[]): string | undefined {
@@ -361,16 +425,37 @@ export function findUnsafeLaunchReason(target: string, args?: readonly string[])
     if (!/^https?:\/\//iu.test(trimmed)) {
       return '仅允许打开 http/https 网址或本机已安装应用，已阻止高风险协议。'
     }
-  } else if (DANGEROUS_LAUNCH_EXTENSIONS.test(trimmed)) {
-    return '为保障安全，禁止直接执行脚本或系统控制类文件。'
+  } else {
+    if (DANGEROUS_LAUNCH_EXTENSIONS.test(trimmed)) {
+      return '为保障安全，禁止直接执行脚本或系统控制类文件。'
+    }
+    if (isDangerousShellTarget(trimmed)) {
+      return '为保障安全，禁止在虚拟桌面中直接启动命令行、脚本解释器或系统管理工具。'
+    }
   }
   if (args) {
     for (const arg of args) {
       if (/[\0\r\n]/u.test(arg)) return '启动参数包含非法控制字符，已阻止启动。'
-      const lowerArg = arg.trim().toLowerCase()
+      const trimmedArg = arg.trim()
+      const lowerArg = trimmedArg.toLowerCase()
+      const cleanedLowerArg = trimmedArg.replace(/^["']+|["']+$/gu, '').toLowerCase()
       for (const prefix of DANGEROUS_LAUNCH_ARG_PREFIXES) {
-        if (lowerArg === prefix || lowerArg.startsWith(`${prefix}=`)) {
+        if (
+          lowerArg === prefix ||
+          lowerArg.startsWith(`${prefix}=`) ||
+          cleanedLowerArg === prefix ||
+          cleanedLowerArg.startsWith(`${prefix}=`)
+        ) {
           return '启动参数包含受限制的浏览器或调试选项，已阻止启动。'
+        }
+      }
+      const valueReason = findUnsafeArgValueReason(trimmedArg)
+      if (valueReason) return valueReason
+      if (trimmedArg.startsWith('-')) {
+        const eqIdx = trimmedArg.indexOf('=')
+        if (eqIdx > 0) {
+          const rhsReason = findUnsafeArgValueReason(trimmedArg.slice(eqIdx + 1))
+          if (rhsReason) return rhsReason
         }
       }
     }

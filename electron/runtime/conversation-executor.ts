@@ -726,7 +726,7 @@ export class ConversationExecutor {
           },
         }) : undefined
       const virtualDesktopAvailable = Boolean(
-        scope && interactiveConversation && !wechat && !queued.scriptSummary && employee.vision !== false && this.options.virtualDesktop,
+        scope && interactiveConversation && !wechat && !wecom && !queued.scriptSummary && employee.vision !== false && this.options.virtualDesktop,
       )
       virtualDesktop = virtualDesktopAvailable && this.options.virtualDesktop
         ? await this.options.virtualDesktop.acquireAgent(taskId, mediaSignal) : undefined

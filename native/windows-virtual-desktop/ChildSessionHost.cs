@@ -305,6 +305,7 @@ namespace CsepVirtualDesktop
 
             string password = JsonWire.GetString(initReq, "password", "");
             string requestedAccount = JsonWire.GetString(initReq, "username", "");
+            var initBlockedApps = JsonWire.GetStringList(initReq, "blockedApps");
             string detectedDomain;
             string detectedUser;
             string detectedAccount;
@@ -508,6 +509,20 @@ namespace CsepVirtualDesktop
                     if (hello != null && JsonWire.GetString(hello, "type") == "hello" &&
                         string.Equals(JsonWire.GetString(hello, "token"), token, StringComparison.Ordinal))
                     {
+                        if (initBlockedApps.Count > 0)
+                        {
+                            try
+                            {
+                                pipeWriter.WriteLine(JsonWire.Serialize(new Dictionary<string, object>
+                                {
+                                    { "id", "init-policy" },
+                                    { "cmd", "set_policy" },
+                                    { "blockedApps", initBlockedApps }
+                                }));
+                                pipeReader.ReadLine();
+                            }
+                            catch { }
+                        }
                         workerConnected = true;
                         transport = "in-session-pipe";
                         workerReadyEvent.Set();
@@ -982,7 +997,7 @@ namespace CsepVirtualDesktop
                 taskDef.Settings.ExecutionTimeLimit = "PT0S";
 
                 string selfPath = Assembly.GetExecutingAssembly().Location;
-                string workerPath = Path.Combine(Path.GetDirectoryName(selfPath) ?? "", "csep-virtual-desktop-worker.exe");
+                string workerPath = Path.Combine(Path.GetDirectoryName(selfPath) ?? "", "Computer-Use-worker.exe");
                 dynamic execAction = taskDef.Actions.Create(TASK_ACTION_EXEC);
                 // Prefer the /target:winexe binary so no Windows Terminal / console window opens inside the child session.
                 execAction.Path = File.Exists(workerPath) ? workerPath : selfPath;

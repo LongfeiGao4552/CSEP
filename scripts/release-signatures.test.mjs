@@ -23,10 +23,15 @@ async function fixture(t, { platform = 'darwin', channel = 'beta', version = VER
   t.after(() => rm(root, { recursive: true, force: true }))
   await writeFile(join(root, 'package.json'), JSON.stringify({ version, build: { appId: APP_ID, productName } }))
   const directory = join(root, 'dist', channel)
-  await mkdir(join(directory, 'win-unpacked'), { recursive: true })
+  await mkdir(join(directory, 'win-unpacked', 'resources', 'virtual-desktop'), { recursive: true })
   const files = platform === 'darwin'
     ? ['x64', 'arm64'].flatMap(arch => ['dmg', 'zip'].map(ext => join(directory, `SEP-Client-${version}-mac-${arch}.${ext}`)))
-    : [join(directory, `SEP-Client-${version}-win-x64.exe`), join(directory, 'win-unpacked', `${productName}.exe`)]
+    : [
+        join(directory, `SEP-Client-${version}-win-x64.exe`),
+        join(directory, 'win-unpacked', `${productName}.exe`),
+        join(directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use.exe'),
+        join(directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use-worker.exe'),
+      ]
   for (const file of files) await writeFile(file, 'unchanged-build-output')
   const calls = []
   const temporaries = new Set()
@@ -113,7 +118,7 @@ test('Windows checks exact stable installer and unpacked executable using env da
   f.options.env.SEP_WINDOWS_PUBLISHER = "Publisher ' ; $(throw 'injected')"
   const result = await f.verify()
   assert.equal(result.version, '3.4.5')
-  assert.equal(f.calls.length, 2)
+  assert.equal(f.calls.length, 4)
   for (const [i, call] of f.calls.entries()) {
     assert.equal(call.command, 'powershell.exe')
     assert.equal(call.options.env.SEP_SIGNATURE_FILE, f.files[i])
@@ -151,7 +156,7 @@ for (const index of [0, 1, 2, 3]) {
     assert.equal(f.calls.length, 0)
   })
 }
-for (const index of [0, 1]) {
+for (const index of [0, 1, 2, 3]) {
   test(`Windows requires artifact ${index + 1} before invoking tools`, async t => {
     const f = await fixture(t, { platform: 'win32' })
     await rm(f.files[index])

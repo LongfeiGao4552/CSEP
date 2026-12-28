@@ -107,8 +107,16 @@ describe('VirtualDesktopManager', () => {
       VirtualDesktopBlockedError,
     )
     await assert.rejects(
-      () => agent.act({ action: 'launch_app', target: 'cmd', args: ['/c', 'regedit.exe'] }),
+      () => agent.act({ action: 'launch_app', target: 'explorer', args: ['regedit.exe'] }),
       VirtualDesktopBlockedError,
+    )
+    await assert.rejects(
+      () => agent.act({ action: 'launch_app', target: 'powershell', args: ['-Command', 'whoami'] }),
+      /命令行、脚本解释器/u,
+    )
+    await assert.rejects(
+      () => agent.act({ action: 'launch_app', target: 'chrome', args: ['file:///C:/Windows/win.ini'] }),
+      /高风险协议/u,
     )
     await assert.rejects(
       () => agent.act({ action: 'launch_app', target: '\\\\attacker\\share\\evil.exe' }),

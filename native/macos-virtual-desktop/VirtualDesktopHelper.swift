@@ -929,6 +929,196 @@ private func minimizeAppWindowsOnDisplay(pid: pid_t, bounds: CGRect, mainBounds:
     }
 }
 
+private let dangerousShellTargets: Set<String> = [
+    "cmd", "command", "powershell", "pwsh", "windowsterminal", "wt", "conhost", "openconsole",
+    "wscript", "cscript", "mshta", "rundll32", "regsvr32", "certutil", "bitsadmin",
+    "msiexec", "schtasks", "reg", "net", "net1", "sc", "wmic",
+    "bash", "sh", "zsh", "dash", "fish", "csh", "tcsh", "ksh",
+    "terminal", "iterm", "iterm2", "osascript", "script editor",
+    "脚本编辑器", "终端", "命令提示符",
+]
+
+private let dangerousLaunchExtensions: [String] = [
+    ".hta", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".scr", ".pif", ".cpl", ".msc", ".reg", ".msi",
+    ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".sh", ".bash", ".zsh", ".command", ".csh", ".ksh", ".scpt", ".applescript",
+]
+
+private let dangerousLaunchArgPrefixes: [String] = [
+    "--user-data-dir", "--profile-directory", "--no-sandbox", "--disable-web-security",
+    "--remote-debugging-port", "--remote-debugging-pipe", "--gpu-launcher",
+    "--renderer-cmd-prefix", "--utility-cmd-prefix", "--ppapi-plugin-launcher",
+    "--load-extension", "--disable-extensions-except", "--proxy-server", "--proxy-pac-url",
+]
+
+private func normalizeLaunchIdentifier(_ raw: String) -> (full: String, base: String) {
+    let quoteTrimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+    var norm = quoteTrimmed.precomposedStringWithCompatibilityMapping.lowercased()
+    var base = norm.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? norm
+    for ext in [".exe", ".app", ".lnk", ".bat", ".cmd", ".com"] {
+        if norm.hasSuffix(ext) { norm = String(norm.dropLast(ext.count)) }
+        if base.hasSuffix(ext) { base = String(base.dropLast(ext.count)) }
+    }
+    return (norm, base)
+}
+
+private func hasDangerousUriScheme(_ lower: String) -> Bool {
+    guard let colonIdx = lower.firstIndex(of: ":") else { return false }
+    let prefix = String(lower[..<colonIdx])
+    guard prefix.count >= 2 else { return false }
+    if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return false }
+    guard let first = prefix.unicodeScalars.first, CharacterSet.letters.contains(first) else { return false }
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "+-."))
+    return prefix.unicodeScalars.allSatisfy { allowed.contains($0) }
+}
+
+private func hasDangerousLaunchExtension(_ lower: String) -> Bool {
+    return dangerousLaunchExtensions.contains { lower.hasSuffix($0) }
+}
+
+private func isBlockedAppTarget(_ target: String, blockedApps: [String]) -> Bool {
+    guard !blockedApps.isEmpty else { return false }
+    let id = normalizeLaunchIdentifier(target)
+    guard !id.full.isEmpty else { return false }
+    for entry in blockedApps {
+        let blocked = normalizeLaunchIdentifier(entry).full
+        if blocked.isEmpty { continue }
+        if id.full == blocked || id.base == blocked || id.base.contains(blocked) {
+            return true
+        }
+    }
+    return false
+}
+
+private func validateLaunchArgValue(_ raw: String) -> String? {
+    let cleaned = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+    if cleaned.isEmpty { return nil }
+    if cleaned.hasPrefix("//") || cleaned.hasPrefix("\\\\") {
+        return "启动参数禁止包含网络共享路径，已阻止启动。"
+    }
+    let lower = cleaned.lowercased()
+    if hasDangerousUriScheme(lower) {
+        return "启动参数仅允许 http/https 网址，已阻止高风险协议。"
+    }
+    if hasDangerousLaunchExtension(lower) {
+        return "启动参数包含高风险脚本或系统控制类文件，已阻止启动。"
+    }
+    return nil
+}
+
+private func containsDisallowedControlScalar(_ value: String) -> Bool {
+    return value.unicodeScalars.contains { scalar in
+        scalar.value == 0 || scalar.value == 10 || scalar.value == 13
+    }
+}
+
+private func validateLaunchRequest(target: String, args: [String], blockedApps: [String]) -> String? {
+    let trimmed = target.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"")))
+    if trimmed.isEmpty { return "应用目标不能为空。" }
+    if containsDisallowedControlScalar(trimmed) {
+        return "应用目标包含非法控制字符，已阻止启动。"
+    }
+    if trimmed.hasPrefix("-") { return "应用目标不能以连字符开头，已阻止启动。" }
+    if trimmed.hasPrefix("//") || trimmed.hasPrefix("\\\\") {
+        return "为保障安全，禁止在虚拟桌面中启动网络共享路径。"
+    }
+    let lower = trimmed.lowercased()
+    if hasDangerousUriScheme(lower) {
+        return "仅允许打开 http/https 网址或本机已安装应用，已阻止高风险协议。"
+    }
+    if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
+        if hasDangerousLaunchExtension(lower) {
+            return "为保障安全，禁止直接执行脚本或系统控制类文件。"
+        }
+        let id = normalizeLaunchIdentifier(trimmed)
+        if dangerousShellTargets.contains(id.full) || dangerousShellTargets.contains(id.base) {
+            return "为保障安全，禁止在虚拟桌面中直接启动命令行、脚本解释器或系统管理工具。"
+        }
+    }
+    if isBlockedAppTarget(trimmed, blockedApps: blockedApps) {
+        return "目标应用位于虚拟桌面禁止操作名单中，已阻止启动。"
+    }
+    for arg in args {
+        if containsDisallowedControlScalar(arg) {
+            return "启动参数包含非法控制字符，已阻止启动。"
+        }
+        let trimmedArg = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerArg = trimmedArg.lowercased()
+        let cleanedLowerArg = trimmedArg.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).lowercased()
+        if dangerousLaunchArgPrefixes.contains(where: {
+            lowerArg == $0 || lowerArg.hasPrefix("\($0)=") ||
+            cleanedLowerArg == $0 || cleanedLowerArg.hasPrefix("\($0)=")
+        }) {
+            return "启动参数包含受限制的浏览器或调试选项，已阻止启动。"
+        }
+        if let err = validateLaunchArgValue(trimmedArg) {
+            return err
+        }
+        if trimmedArg.hasPrefix("-"), let eqIdx = trimmedArg.firstIndex(of: "=") {
+            let rhs = String(trimmedArg[trimmedArg.index(after: eqIdx)...])
+            if let err = validateLaunchArgValue(rhs) {
+                return err
+            }
+        }
+        for token in trimmedArg.components(separatedBy: CharacterSet(charactersIn: " \t;&|")) where !token.isEmpty {
+            if isBlockedAppTarget(token, blockedApps: blockedApps) {
+                return "启动参数包含虚拟桌面禁止操作名单中的应用，已阻止启动。"
+            }
+        }
+    }
+    return nil
+}
+
+private func isWindowOnVirtualDisplay(_ win: AXUIElement, bounds: CGRect, mainBounds: CGRect) -> Bool {
+    guard let rect = axRect(win), rect.width > 0, rect.height > 0 else { return false }
+    let center = CGPoint(x: rect.midX, y: rect.midY)
+    return bounds.contains(center) && !mainBounds.contains(center)
+}
+
+private func isKeyboardFocusOnVirtualDisplay(bounds: CGRect) -> Bool {
+    guard let frontApp = NSWorkspace.shared.frontmostApplication else { return false }
+    let pid = frontApp.processIdentifier
+    if pid <= 0 || protectedHostPids().contains(pid) { return false }
+    let mainBounds = CGDisplayBounds(CGMainDisplayID())
+    let appEl = AXUIElementCreateApplication(pid)
+    var focusedVal: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedVal) == .success,
+       let focusedRef = focusedVal,
+       CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
+        return isWindowOnVirtualDisplay(focusedRef as! AXUIElement, bounds: bounds, mainBounds: mainBounds)
+    }
+    var mainWinVal: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &mainWinVal) == .success,
+       let mainWinRef = mainWinVal,
+       CFGetTypeID(mainWinRef) == AXUIElementGetTypeID() {
+        return isWindowOnVirtualDisplay(mainWinRef as! AXUIElement, bounds: bounds, mainBounds: mainBounds)
+    }
+    var winsVal: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsVal) == .success,
+       let wins = winsVal as? [AXUIElement],
+       let firstWin = wins.first {
+        return isWindowOnVirtualDisplay(firstWin, bounds: bounds, mainBounds: mainBounds)
+    }
+    return false
+}
+
+private func matchesLaunchedApp(_ app: NSRunningApplication, targetName: String) -> Bool {
+    let target = normalizeLaunchIdentifier(targetName)
+    if target.full.isEmpty { return false }
+    if let localized = app.localizedName, !localized.isEmpty {
+        let loc = normalizeLaunchIdentifier(localized)
+        if loc.full == target.full || loc.base == target.base || loc.full.contains(target.base) || target.base.contains(loc.full) {
+            return true
+        }
+    }
+    if let bundleName = app.bundleURL?.deletingPathExtension().lastPathComponent, !bundleName.isEmpty {
+        let b = normalizeLaunchIdentifier(bundleName)
+        if b.full == target.full || b.base == target.base || b.full.contains(target.base) || target.base.contains(b.full) {
+            return true
+        }
+    }
+    return false
+}
+
 private func cleanupVirtualDisplayApps(displayId: CGDirectDisplayID, bounds: CGRect) {
     guard !cleanedUpVirtualDisplayApps else { return }
     cleanedUpVirtualDisplayApps = true
@@ -995,11 +1185,15 @@ private func cleanupVirtualDisplayApps(displayId: CGDirectDisplayID, bounds: CGR
     }
 }
 
-private func performAction(_ action: [String: Any], bounds: CGRect) {
+private func performAction(_ action: [String: Any], bounds: CGRect, blockedApps: [String] = []) -> String? {
     let kind = action["action"] as? String ?? ""
     let savedCursor = CGEvent(source: nil)?.location
     let toGlobal: (Int, Int) -> CGPoint = { x, y in
-        CGPoint(x: bounds.origin.x + Double(x), y: bounds.origin.y + Double(y))
+        let maxX = max(0.0, bounds.width - 1.0)
+        let maxY = max(0.0, bounds.height - 1.0)
+        let cx = max(0.0, min(maxX, Double(x)))
+        let cy = max(0.0, min(maxY, Double(y)))
+        return CGPoint(x: bounds.origin.x + cx, y: bounds.origin.y + cy)
     }
 
     switch kind {
@@ -1065,6 +1259,9 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
             CGWarpMouseCursorPosition(prev)
         }
     case "type_text":
+        guard isKeyboardFocusOnVirtualDisplay(bounds: bounds) else {
+            return "当前键盘焦点位于物理主屏而非虚拟副屏，已阻止发送键盘输入；请先点击虚拟副屏内的目标窗口后再输入。"
+        }
         let text = action["text"] as? String ?? ""
         let utf16 = Array(text.utf16)
         if !utf16.isEmpty {
@@ -1076,6 +1273,9 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
             up?.post(tap: .cghidEventTap)
         }
     case "press_key", "hotkey":
+        guard isKeyboardFocusOnVirtualDisplay(bounds: bounds) else {
+            return "当前键盘焦点位于物理主屏而非虚拟副屏，已阻止发送键盘快捷键；请先点击虚拟副屏内的目标窗口后再操作。"
+        }
         let keys = kind == "press_key" ? [action["key"] as? String ?? ""] : (action["keys"] as? [String] ?? [])
         var flags: CGEventFlags = []
         var primaryCode: CGKeyCode?
@@ -1097,21 +1297,12 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
     case "launch_app":
         let rawTarget = (action["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawLaunchArgs = action["args"] as? [String] ?? []
-        let dangerousArgPrefixes = [
-            "--user-data-dir", "--profile-directory", "--no-sandbox", "--disable-web-security",
-            "--remote-debugging-port", "--remote-debugging-pipe", "--gpu-launcher",
-            "--renderer-cmd-prefix", "--utility-cmd-prefix", "--ppapi-plugin-launcher",
-            "--load-extension", "--disable-extensions-except", "--proxy-server", "--proxy-pac-url",
-        ]
-        var launchArgs = rawLaunchArgs.filter { arg in
-            let lowerArg = arg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return !dangerousArgPrefixes.contains { lowerArg == $0 || lowerArg.hasPrefix("\($0)=") }
+        if let validationError = validateLaunchRequest(target: rawTarget, args: rawLaunchArgs, blockedApps: blockedApps) {
+            return validationError
         }
-        if !rawTarget.isEmpty && !rawTarget.hasPrefix("-") && !rawTarget.hasPrefix("//") && !rawTarget.hasPrefix("\\\\") {
+        var launchArgs = rawLaunchArgs
+        do {
             let lower = rawTarget.lowercased()
-            if lower.contains(":"), !lower.hasPrefix("http://"), !lower.hasPrefix("https://") {
-                break
-            }
             var appName = rawTarget
             var profileName: String? = nil
             var useNewInstance = false
@@ -1175,24 +1366,20 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
             task.waitUntilExit()
             for attempt in 0..<5 {
                 usleep(attempt == 0 ? 450_000 : 350_000)
-                let targetLower = appName.lowercased()
-                let spawnedRegularApps = NSWorkspace.shared.runningApplications.filter {
+                let matchedSpawnedApps = NSWorkspace.shared.runningApplications.filter {
                     !beforePids.contains($0.processIdentifier) &&
                     !protectedPids.contains($0.processIdentifier) &&
-                    $0.activationPolicy == .regular
+                    $0.activationPolicy == .regular &&
+                    matchesLaunchedApp($0, targetName: appName)
                 }
-                for spawned in spawnedRegularApps {
+                for spawned in matchedSpawnedApps {
                     launchedInstancePids.insert(spawned.processIdentifier)
                 }
-                let newlySpawned = spawnedRegularApps.first {
-                    ($0.localizedName ?? "").lowercased().contains(targetLower) ||
-                    ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false)
-                } ?? spawnedRegularApps.first
+                let newlySpawned = matchedSpawnedApps.first
                 let existingOwned = NSWorkspace.shared.runningApplications.first {
                     launchedInstancePids.contains($0.processIdentifier) &&
                     !protectedPids.contains($0.processIdentifier) &&
-                    (($0.localizedName ?? "").lowercased().contains(targetLower) ||
-                     ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(targetLower) ?? false))
+                    matchesLaunchedApp($0, targetName: appName)
                 }
                 let running: NSRunningApplication?
                 if useNewInstance {
@@ -1200,7 +1387,7 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
                 } else {
                     running = newlySpawned ?? existingOwned ?? NSWorkspace.shared.runningApplications.first {
                         !protectedPids.contains($0.processIdentifier) &&
-                        ($0.localizedName ?? "").lowercased().contains(targetLower)
+                        matchesLaunchedApp($0, targetName: appName)
                     }
                 }
                 if let app = running, !protectedPids.contains(app.processIdentifier) {
@@ -1208,6 +1395,9 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
                         touchedSharedAppPids.insert(app.processIdentifier)
                     }
                     let moved = moveAppWindowsToDisplay(pid: app.processIdentifier, bounds: bounds)
+                    if moved {
+                        _ = app.activate(options: [.activateIgnoringOtherApps])
+                    }
                     if moved && (newlySpawned != nil || !useNewInstance || attempt >= 1) {
                         break
                     }
@@ -1220,6 +1410,7 @@ private func performAction(_ action: [String: Any], bounds: CGRect) {
     default:
         break
     }
+    return nil
 }
 
 private let args = CommandLine.arguments
@@ -1347,8 +1538,12 @@ while let line = readLine() {
             writeJson(["id": id, "ok": false, "error": "macOS 虚拟副屏已脱离独立扩展屏状态（可能被系统镜像到主屏），已阻止本次操作以防误触主屏幕。"])
             continue
         }
-        performAction(action, bounds: bridge.bounds())
-        writeJson(["id": id, "ok": true, "data": [:]])
+        let blockedApps = req["blockedApps"] as? [String] ?? []
+        if let actionErr = performAction(action, bounds: bridge.bounds(), blockedApps: blockedApps) {
+            writeJson(["id": id, "ok": false, "error": actionErr])
+        } else {
+            writeJson(["id": id, "ok": true, "data": [:]])
+        }
     } else {
         writeJson(["id": id, "ok": false, "error": "Unsupported command"])
     }

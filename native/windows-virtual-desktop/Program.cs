@@ -308,7 +308,7 @@ namespace CsepVirtualDesktop
         {
             if (args.Length == 0)
             {
-                try { Console.Error.WriteLine("Usage: csep-virtual-desktop.exe --probe | --enable-child-sessions | --host ... | --worker ..."); } catch { }
+                try { Console.Error.WriteLine("Usage: Computer-Use.exe --probe | --enable-child-sessions | --host ... | --worker ..."); } catch { }
                 return 2;
             }
 

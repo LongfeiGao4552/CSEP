@@ -8,8 +8,8 @@ import { promisify } from 'node:util'
 const exec = promisify(execFile)
 
 export const MAC_VIRTUAL_DESKTOP_HELPER = 'csep-virtual-desktop-mac'
-export const WIN_VIRTUAL_DESKTOP_HOST = 'csep-virtual-desktop.exe'
-export const WIN_VIRTUAL_DESKTOP_WORKER = 'csep-virtual-desktop-worker.exe'
+export const WIN_VIRTUAL_DESKTOP_HOST = 'Computer-Use.exe'
+export const WIN_VIRTUAL_DESKTOP_WORKER = 'Computer-Use-worker.exe'
 export const MAC_DEPLOYMENT_TARGET = '11.0'
 const MAC_FRAMEWORKS = [
   'AppKit',
@@ -24,6 +24,63 @@ const MAC_FRAMEWORKS = [
 const MAC_WEAK_FRAMEWORKS = [
   'ScreenCaptureKit',
 ]
+
+// Paths and publisher names are passed solely through environment variables, never interpolated into PowerShell source.
+const WINDOWS_AUTHENTICODE_CHECK = String.raw`
+$ErrorActionPreference = 'Stop'
+try {
+  $signature = Get-AuthenticodeSignature -LiteralPath $env:SEP_SIGNATURE_FILE
+  $certificate = $signature.SignerCertificate
+  $publisherMatches = $true
+  if (-not [string]::IsNullOrWhiteSpace($env:SEP_SIGNATURE_PUBLISHER)) {
+    $publisherMatches = $false
+    if ($null -ne $certificate) {
+      $subject = $certificate.SubjectName.Decode([System.Security.Cryptography.X509Certificates.X500DistinguishedNameFlags]::UseNewLines)
+      $commonNames = @($subject -split "\r?\n" | Where-Object { $_ -cmatch '^CN=' })
+      $publisherMatches = ($commonNames.Count -eq 1) -and ($certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ceq $env:SEP_SIGNATURE_PUBLISHER)
+    }
+  }
+  [ordered]@{
+    valid = ($signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid)
+    publisherMatches = [bool]$publisherMatches
+    timestamped = ($null -ne $signature.TimeStamperCertificate)
+  } | ConvertTo-Json -Compress
+} catch { exit 1 }
+`
+
+export async function verifyWindowsAuthenticode(
+  filePath,
+  { publisher = '', requireTimestamp = false, env = process.env, runner = exec } = {},
+) {
+  const systemRoot = env.SystemRoot || 'C:\\Windows'
+  const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const childEnv = {
+    ...Object.fromEntries(Object.entries(env).filter(([name]) => name.toLowerCase() !== 'psmodulepath')),
+    SEP_SIGNATURE_FILE: filePath,
+    SEP_SIGNATURE_PUBLISHER: publisher ?? '',
+  }
+  const result = await runner(
+    powershell,
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_AUTHENTICODE_CHECK],
+    { env: childEnv, timeout: 60_000, maxBuffer: 1024 * 1024, windowsHide: true },
+  )
+  let parsed
+  try {
+    parsed = JSON.parse(String(result.stdout ?? '').replace(/^\uFEFF/u, '').trim())
+  } catch {
+    throw new Error(`Windows Authenticode inspection response is invalid for ${filePath}`)
+  }
+  if (parsed?.valid !== true) {
+    throw new Error(`Windows virtual desktop executable must have a Valid Authenticode signature: ${filePath}`)
+  }
+  if (publisher && parsed.publisherMatches !== true) {
+    throw new Error(`Windows virtual desktop executable signer CN does not match expected publisher: ${filePath}`)
+  }
+  if (requireTimestamp && parsed.timestamped !== true) {
+    throw new Error(`Windows virtual desktop executable Authenticode signature requires a timestamp: ${filePath}`)
+  }
+  return parsed
+}
 
 export function resolveMacTargetArch(arch) {
   if (arch === 1 || arch === 'x64' || arch === 'x86_64') return 'x86_64'
@@ -172,6 +229,10 @@ export async function verifyBundledVirtualDesktop(
     arch = process.arch,
     hostPlatform = process.platform,
     checkCodesign = platform === 'darwin' && hostPlatform === 'darwin',
+    checkWindowsSignature = false,
+    windowsPublisher = '',
+    requireWindowsTimestamp = false,
+    env = process.env,
     runner = exec,
   } = {},
 ) {
@@ -219,6 +280,20 @@ export async function verifyBundledVirtualDesktop(
     const workerBinary = join(directory, WIN_VIRTUAL_DESKTOP_WORKER)
     const hostInfo = await verifyPeExecutable(hostBinary, 3)
     const workerInfo = await verifyPeExecutable(workerBinary, 2)
+    if (checkWindowsSignature) {
+      await verifyWindowsAuthenticode(hostBinary, {
+        publisher: windowsPublisher,
+        requireTimestamp: requireWindowsTimestamp,
+        env,
+        runner,
+      })
+      await verifyWindowsAuthenticode(workerBinary, {
+        publisher: windowsPublisher,
+        requireTimestamp: requireWindowsTimestamp,
+        env,
+        runner,
+      })
+    }
     return {
       platform: 'win32',
       arch: 'x64',
@@ -226,6 +301,7 @@ export async function verifyBundledVirtualDesktop(
       workerBinary,
       hostSize: hostInfo.size,
       workerSize: workerInfo.size,
+      signed: checkWindowsSignature,
     }
   }
 
@@ -234,15 +310,43 @@ export async function verifyBundledVirtualDesktop(
 
 export async function verifyVirtualDesktopPack(
   context,
-  { hostPlatform = process.platform, checkCodesign, runner = exec } = {},
+  { hostPlatform = process.platform, checkCodesign, checkWindowsSignature, env = process.env, runner = exec } = {},
 ) {
   const resources = packagedResourcesDir(context)
   if (!resources) return null
+
+  let signedWindowsHelpers = false
+  if (context.electronPlatformName === 'win32' && (context.arch === 1 || context.arch === 'x64')) {
+    const directory = join(resources, 'virtual-desktop')
+    const hostBinary = join(directory, WIN_VIRTUAL_DESKTOP_HOST)
+    const workerBinary = join(directory, WIN_VIRTUAL_DESKTOP_WORKER)
+    await verifyPeExecutable(hostBinary, 3)
+    await verifyPeExecutable(workerBinary, 2)
+    if (typeof context.packager?.sign === 'function') {
+      const hostSigned = await context.packager.sign(hostBinary)
+      const workerSigned = await context.packager.sign(workerBinary)
+      signedWindowsHelpers = Boolean(hostSigned || workerSigned)
+      if (context.packager.forceCodeSigning === true && (!hostSigned || !workerSigned)) {
+        throw new Error('Windows virtual desktop helpers must be Authenticode-signed in signed release builds')
+      }
+    }
+  }
+
+  const forceSigned = context.packager?.forceCodeSigning === true
+  const rawPublisher = context.packager?.platformSpecificBuildOptions?.signtoolOptions?.publisherName ?? env.SEP_WINDOWS_PUBLISHER ?? ''
+  const windowsPublisher = Array.isArray(rawPublisher) ? (rawPublisher[0] ?? '') : String(rawPublisher || '')
+  const shouldCheckWinSig =
+    checkWindowsSignature ?? (context.electronPlatformName === 'win32' && hostPlatform === 'win32' && (forceSigned || signedWindowsHelpers))
+
   return verifyBundledVirtualDesktop(resources, {
     platform: context.electronPlatformName,
     arch: context.arch,
     hostPlatform,
     checkCodesign: checkCodesign ?? (context.electronPlatformName === 'darwin' && hostPlatform === 'darwin'),
+    checkWindowsSignature: shouldCheckWinSig,
+    windowsPublisher,
+    requireWindowsTimestamp: forceSigned,
+    env,
     runner,
   })
 }

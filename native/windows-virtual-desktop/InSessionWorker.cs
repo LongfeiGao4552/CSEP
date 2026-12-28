@@ -202,7 +202,38 @@ namespace CsepVirtualDesktop
         private static readonly object LaunchedAppsLock = new object();
         private static readonly HashSet<int> LaunchedProcessIds = new HashSet<int>();
         private static readonly HashSet<string> LaunchedProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object SessionBlockedAppsLock = new object();
+        private static List<string> _sessionBlockedApps = new List<string>();
         private static int _cleanupExecuted;
+
+        private static void SetSessionBlockedApps(List<string> apps)
+        {
+            lock (SessionBlockedAppsLock)
+            {
+                _sessionBlockedApps = apps != null ? new List<string>(apps) : new List<string>();
+            }
+        }
+
+        private static List<string> GetEffectiveBlockedApps(List<string> overrideApps)
+        {
+            var merged = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (SessionBlockedAppsLock)
+            {
+                foreach (string item in _sessionBlockedApps)
+                {
+                    if (!string.IsNullOrWhiteSpace(item) && seen.Add(item)) merged.Add(item);
+                }
+            }
+            if (overrideApps != null)
+            {
+                foreach (string item in overrideApps)
+                {
+                    if (!string.IsNullOrWhiteSpace(item) && seen.Add(item)) merged.Add(item);
+                }
+            }
+            return merged;
+        }
 
         // Windows session shell, desktop compositor, and IME infrastructure kept alive so
         // the next virtual desktop task reconnects rapidly without a cold logon.
@@ -217,6 +248,7 @@ namespace CsepVirtualDesktop
             "svchost", "dllhost", "wmiprvse", "audiodg", "spoolsv", "dashost", "wudfhost",
             "securityhealthsystray", "securityhealthservice", "msmpeng", "tabtip", "inputapp",
             "chsime", "chxhap", "imjpuex",
+            "computer-use", "computer-use-worker",
             "csep-virtual-desktop", "csep-virtual-desktop-worker"
         };
 
@@ -453,12 +485,17 @@ namespace CsepVirtualDesktop
                                         { "data", snapshot }
                                     }));
                                 }
+                                else if (cmd == "set_policy")
+                                {
+                                    SetSessionBlockedApps(JsonWire.GetStringList(req, "blockedApps"));
+                                    writer.WriteLine("{\"id\":\"" + EscapeJson(id) + "\",\"ok\":true}");
+                                }
                                 else if (cmd == "action")
                                 {
                                     var screenBounds = GetPrimaryBounds();
                                     var actionObj = req.ContainsKey("action") ? req["action"] as Dictionary<string, object> : null;
                                     if (actionObj == null) throw new InvalidOperationException("Missing action payload.");
-                                    var blockedApps = JsonWire.GetStringList(req, "blockedApps");
+                                    var blockedApps = GetEffectiveBlockedApps(JsonWire.GetStringList(req, "blockedApps"));
                                     lock (InputExecLock)
                                     {
                                         ExecuteAction(actionObj, screenBounds, blockedApps);
@@ -769,12 +806,15 @@ namespace CsepVirtualDesktop
                             {
                                 var actionObj = req.ContainsKey("action") ? req["action"] as Dictionary<string, object> : null;
                                 if (actionObj == null) continue;
+                                // Never accept launch_app on the fire-and-forget fast-input pipe.
+                                if (string.Equals(JsonWire.GetString(actionObj, "action"), "launch_app", StringComparison.OrdinalIgnoreCase)) continue;
                                 try
                                 {
                                     var bounds = GetPrimaryBounds();
+                                    var blockedApps = GetEffectiveBlockedApps(null);
                                     lock (InputExecLock)
                                     {
-                                        ExecuteAction(actionObj, bounds, null);
+                                        ExecuteAction(actionObj, bounds, blockedApps);
                                     }
                                     StreamWakeEvent.Set();
                                 }
@@ -2773,7 +2813,7 @@ namespace CsepVirtualDesktop
                     }
                     if (!HasProcessInOtherSession(candidate.ProcName, currentSessionId)) return;
                     if (!TryAcquireAutoLaunchSlot(candidate.ProcName, 2500)) return;
-                    LaunchApp(candidate.Target, new List<string>());
+                    LaunchApp(candidate.Target, new List<string>(), GetEffectiveBlockedApps(null));
                     StreamWakeEvent.Set();
                 }
                 catch { }
@@ -2784,14 +2824,82 @@ namespace CsepVirtualDesktop
             }, null, 380, Timeout.Infinite);
         }
 
-        private static bool IsBlockedAppMatch(string candidate, List<string> blockedApps)
+        private static readonly HashSet<string> DangerousShellTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            if (string.IsNullOrWhiteSpace(candidate) || blockedApps == null || blockedApps.Count == 0) return false;
-            string norm = candidate.Trim().Trim('"').ToLowerInvariant();
+            "cmd", "command", "powershell", "pwsh", "windowsterminal", "wt", "conhost", "openconsole",
+            "wscript", "cscript", "mshta", "rundll32", "regsvr32", "certutil", "bitsadmin",
+            "msiexec", "schtasks", "reg", "net", "net1", "sc", "wmic",
+            "bash", "sh", "zsh", "dash", "fish", "csh", "tcsh", "ksh",
+            "terminal", "iterm", "iterm2", "osascript", "script editor",
+            "脚本编辑器", "终端", "命令提示符"
+        };
+
+        private static readonly string[] DangerousLaunchExts =
+        {
+            ".hta", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".scr", ".pif", ".cpl", ".msc", ".reg", ".msi",
+            ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".sh", ".bash", ".zsh", ".command", ".csh", ".ksh", ".scpt", ".applescript"
+        };
+
+        private static readonly string[] DangerousLaunchArgPrefixes =
+        {
+            "--user-data-dir", "--profile-directory", "--no-sandbox", "--disable-web-security",
+            "--remote-debugging-port", "--remote-debugging-pipe", "--gpu-launcher",
+            "--renderer-cmd-prefix", "--utility-cmd-prefix", "--ppapi-plugin-launcher",
+            "--load-extension", "--disable-extensions-except", "--proxy-server", "--proxy-pac-url"
+        };
+
+        private static bool HasDangerousScheme(string lower)
+        {
+            int colon = lower.IndexOf(':');
+            if (colon <= 1) return false;
+            if (lower.StartsWith("http://", StringComparison.Ordinal) || lower.StartsWith("https://", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            for (int i = 0; i < colon; i++)
+            {
+                char c = lower[i];
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool HasDangerousExtension(string lower)
+        {
+            foreach (string ext in DangerousLaunchExts)
+            {
+                if (lower.EndsWith(ext, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsDangerousShellIdentifier(string value)
+        {
+            string norm = (value ?? "").Trim().Trim('"', '\'').ToLowerInvariant();
+            if (string.IsNullOrEmpty(norm)) return false;
             string baseName = norm;
             int sep = Math.Max(norm.LastIndexOf('\\'), norm.LastIndexOf('/'));
             if (sep >= 0 && sep + 1 < norm.Length) baseName = norm.Substring(sep + 1);
-            string[] exts = { ".exe", ".app", ".lnk", ".bat", ".cmd" };
+            string[] stripExts = { ".exe", ".app", ".lnk", ".bat", ".cmd", ".com" };
+            foreach (string ext in stripExts)
+            {
+                if (norm.EndsWith(ext, StringComparison.Ordinal)) norm = norm.Substring(0, norm.Length - ext.Length);
+                if (baseName.EndsWith(ext, StringComparison.Ordinal)) baseName = baseName.Substring(0, baseName.Length - ext.Length);
+            }
+            return DangerousShellTargets.Contains(norm) || DangerousShellTargets.Contains(baseName);
+        }
+
+        private static bool IsBlockedAppMatch(string candidate, List<string> blockedApps)
+        {
+            if (string.IsNullOrWhiteSpace(candidate) || blockedApps == null || blockedApps.Count == 0) return false;
+            string norm = candidate.Trim().Trim('"', '\'').ToLowerInvariant();
+            string baseName = norm;
+            int sep = Math.Max(norm.LastIndexOf('\\'), norm.LastIndexOf('/'));
+            if (sep >= 0 && sep + 1 < norm.Length) baseName = norm.Substring(sep + 1);
+            string[] exts = { ".exe", ".app", ".lnk", ".bat", ".cmd", ".com" };
             foreach (string ext in exts)
             {
                 if (norm.EndsWith(ext, StringComparison.Ordinal)) norm = norm.Substring(0, norm.Length - ext.Length);
@@ -2814,51 +2922,100 @@ namespace CsepVirtualDesktop
             return false;
         }
 
+        private static bool IsDangerousArgValue(string rawValue)
+        {
+            string cleaned = (rawValue ?? "").Trim().Trim('"', '\'');
+            if (string.IsNullOrEmpty(cleaned)) return false;
+            if (cleaned.StartsWith("\\\\", StringComparison.Ordinal) || cleaned.StartsWith("//", StringComparison.Ordinal)) return true;
+            string lower = cleaned.ToLowerInvariant();
+            if (HasDangerousScheme(lower)) return true;
+            if (HasDangerousExtension(lower)) return true;
+            return false;
+        }
+
+        private static bool IsDangerousLaunchArg(string rawArg)
+        {
+            if (rawArg == null) return false;
+            if (rawArg.IndexOf('\0') >= 0 || rawArg.IndexOf('\r') >= 0 || rawArg.IndexOf('\n') >= 0) return true;
+            string trimmed = rawArg.Trim();
+            string lower = trimmed.ToLowerInvariant();
+            string cleanedLower = trimmed.Trim('"', '\'').ToLowerInvariant();
+            foreach (string prefix in DangerousLaunchArgPrefixes)
+            {
+                if (lower == prefix || lower.StartsWith(prefix + "=", StringComparison.Ordinal) ||
+                    cleanedLower == prefix || cleanedLower.StartsWith(prefix + "=", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            if (IsDangerousArgValue(trimmed)) return true;
+            if (trimmed.StartsWith("-", StringComparison.Ordinal))
+            {
+                int eq = trimmed.IndexOf('=');
+                if (eq > 0 && IsDangerousArgValue(trimmed.Substring(eq + 1))) return true;
+            }
+            return false;
+        }
+
+        private static bool HasBlockedLaunchArg(List<string> args, List<string> blockedApps)
+        {
+            if (args == null || args.Count == 0 || blockedApps == null || blockedApps.Count == 0) return false;
+            char[] splitChars = { ' ', '\t', ';', '&', '|' };
+            foreach (string rawArg in args)
+            {
+                if (string.IsNullOrWhiteSpace(rawArg)) continue;
+                foreach (string token in rawArg.Split(splitChars, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (IsBlockedAppMatch(token, blockedApps)) return true;
+                }
+            }
+            return false;
+        }
+
         private static bool IsDangerousLaunchTarget(string value)
         {
             if (string.IsNullOrWhiteSpace(value)) return true;
+            if (value.IndexOf('\0') >= 0 || value.IndexOf('\r') >= 0 || value.IndexOf('\n') >= 0) return true;
             if (value.StartsWith("-", StringComparison.Ordinal)) return true;
             if (value.StartsWith("\\\\", StringComparison.Ordinal) || value.StartsWith("//", StringComparison.Ordinal)) return true;
             string lower = value.ToLowerInvariant();
-            int colon = lower.IndexOf(':');
-            if (colon > 1 && !lower.StartsWith("http://", StringComparison.Ordinal) && !lower.StartsWith("https://", StringComparison.Ordinal))
+            if (HasDangerousScheme(lower)) return true;
+            if (!lower.StartsWith("http://", StringComparison.Ordinal) && !lower.StartsWith("https://", StringComparison.Ordinal))
             {
-                // Reject non-http(s) URI protocols such as file://, ms-msdt:, search-ms:, javascript:
-                bool validScheme = true;
-                for (int i = 0; i < colon; i++)
-                {
-                    char c = lower[i];
-                    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
-                    {
-                        validScheme = false;
-                        break;
-                    }
-                }
-                if (validScheme) return true;
-            }
-            string[] dangerousExts = { ".hta", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".scr", ".pif", ".cpl", ".msc", ".reg", ".msi" };
-            foreach (string ext in dangerousExts)
-            {
-                if (lower.EndsWith(ext, StringComparison.Ordinal)) return true;
+                if (HasDangerousExtension(lower)) return true;
+                if (IsDangerousShellIdentifier(value)) return true;
             }
             return false;
         }
 
         private static void LaunchApp(string target, List<string> args, List<string> blockedApps = null)
         {
+            var effectiveBlockedApps = GetEffectiveBlockedApps(blockedApps);
             string normalized = (target ?? "").Trim().Trim('"');
             if (string.IsNullOrEmpty(normalized)) throw new InvalidOperationException("请指定要打开的应用名称或网址。");
             if (IsDangerousLaunchTarget(normalized))
             {
-                throw new InvalidOperationException("为保障安全，已阻止启动高风险协议、网络共享路径或脚本文件。");
+                throw new InvalidOperationException("为保障安全，已阻止启动命令行、高风险协议、网络共享路径或脚本文件。");
             }
-            if (IsBlockedAppMatch(normalized, blockedApps))
+            if (IsBlockedAppMatch(normalized, effectiveBlockedApps))
             {
                 throw new InvalidOperationException("目标应用位于虚拟桌面禁止操作名单中，已阻止启动。");
             }
+            var callerArgs = args ?? new List<string>();
+            foreach (string rawArg in callerArgs)
+            {
+                if (IsDangerousLaunchArg(rawArg))
+                {
+                    throw new InvalidOperationException("启动参数包含受限制选项、高风险协议或脚本文件，已阻止启动。");
+                }
+            }
+            if (HasBlockedLaunchArg(callerArgs, effectiveBlockedApps))
+            {
+                throw new InvalidOperationException("启动参数包含虚拟桌面禁止操作名单中的应用，已阻止启动。");
+            }
             string lower = normalized.ToLowerInvariant();
             string fileName = normalized;
-            var argList = new List<string>(args ?? new List<string>());
+            var argList = new List<string>(callerArgs);
 
             // 1. Route URLs into an isolated browser profile instead of ShellExecute (which collides with Session 5's default browser).
             if (lower.StartsWith("http://", StringComparison.Ordinal) || lower.StartsWith("https://", StringComparison.Ordinal))
@@ -2997,9 +3154,9 @@ namespace CsepVirtualDesktop
             // Defense-in-depth: re-verify resolved executable (e.g. after .lnk or App Paths lookup) against blockedApps and safety rules.
             if (IsDangerousLaunchTarget(fileName))
             {
-                throw new InvalidOperationException("解析后的启动目标为高风险路径或脚本文件，已阻止启动。");
+                throw new InvalidOperationException("解析后的启动目标为命令行、高风险路径或脚本文件，已阻止启动。");
             }
-            if (IsBlockedAppMatch(fileName, blockedApps))
+            if (IsBlockedAppMatch(fileName, effectiveBlockedApps))
             {
                 throw new InvalidOperationException("解析后的应用位于虚拟桌面禁止操作名单中，已阻止启动。");
             }
@@ -3012,22 +3169,23 @@ namespace CsepVirtualDesktop
             int beforeInThisSession = !string.IsNullOrEmpty(procName) ? CountProcessesInSession(procName, currentSessionId) : 0;
 
             bool directExe = File.Exists(fileName) && fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+            if (!directExe)
+            {
+                throw new InvalidOperationException("未找到对应的本机可执行程序，为保障安全已禁止通过系统外壳直接执行未解析目标。");
+            }
             var psi = new ProcessStartInfo
             {
                 FileName = fileName,
                 Arguments = JoinArguments(argList),
-                UseShellExecute = !directExe
+                UseShellExecute = false
             };
-            if (directExe)
+            string workDir = Path.GetDirectoryName(fileName);
+            if (!string.IsNullOrEmpty(workDir) && Directory.Exists(workDir))
             {
-                string workDir = Path.GetDirectoryName(fileName);
-                if (!string.IsNullOrEmpty(workDir) && Directory.Exists(workDir))
-                {
-                    psi.WorkingDirectory = workDir;
-                }
-                // Isolate WebView2 data folder too so Tauri / WebView2 apps do not collide with main session locks.
-                psi.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = EnsureProfileDir("webview2-" + (procName ?? "app"));
+                psi.WorkingDirectory = workDir;
             }
+            // Isolate WebView2 data folder too so Tauri / WebView2 apps do not collide with main session locks.
+            psi.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = EnsureProfileDir("webview2-" + (procName ?? "app"));
 
             Process started = Process.Start(psi);
             if (started != null)
@@ -3114,7 +3272,7 @@ namespace CsepVirtualDesktop
             return LookupAppPathRegistry("Code.exe") ?? LookupOnPath("Code.exe");
         }
 
-        private static string JoinArguments(List<string> args)
+        internal static string JoinArguments(List<string> args)
         {
             if (args == null || args.Count == 0) return "";
             var sb = new StringBuilder();
@@ -3122,14 +3280,43 @@ namespace CsepVirtualDesktop
             {
                 if (i > 0) sb.Append(' ');
                 string a = args[i] ?? "";
-                if (a.Length == 0 || a.IndexOfAny(new[] { ' ', '\t', '"' }) >= 0)
-                {
-                    sb.Append('"').Append(a.Replace("\"", "\\\"")).Append('"');
-                }
-                else
+                if (a.Length > 0 && a.IndexOfAny(new[] { ' ', '\t', '"', '\n', '\v' }) < 0)
                 {
                     sb.Append(a);
+                    continue;
                 }
+                // Follow Microsoft CommandLineToArgvW / MSVCRT quoting rules strictly so
+                // backslashes before quotes or at the end of an argument can never break out of quotes.
+                sb.Append('"');
+                int backslashes = 0;
+                for (int j = 0; j < a.Length; j++)
+                {
+                    char c = a[j];
+                    if (c == '\\')
+                    {
+                        backslashes++;
+                    }
+                    else if (c == '"')
+                    {
+                        sb.Append('\\', backslashes * 2 + 1);
+                        sb.Append('"');
+                        backslashes = 0;
+                    }
+                    else
+                    {
+                        if (backslashes > 0)
+                        {
+                            sb.Append('\\', backslashes);
+                            backslashes = 0;
+                        }
+                        sb.Append(c);
+                    }
+                }
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes * 2);
+                }
+                sb.Append('"');
             }
             return sb.ToString();
         }

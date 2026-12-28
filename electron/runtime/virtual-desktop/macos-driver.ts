@@ -84,6 +84,7 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
   private swiftHost: ChildProcessWithoutNullStreams | null = null
   private pending = new Map<string, PendingRpc>()
   private dimensions = { width: 1280, height: 800 }
+  private blockedApps: string[] = []
   private buildPromise: Promise<string> | null = null
   private streamGeneration = 0
 
@@ -182,6 +183,7 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
   async start(options: VirtualDesktopDriverStartOptions, signal?: AbortSignal): Promise<{ width: number; height: number; transport: string }> {
     await this.stop()
     this.dimensions = { width: options.width, height: options.height }
+    this.blockedApps = [...options.blockedApps]
 
     if (options.mode === 'macos-virtual-display') {
       return this.startVirtualDisplay(options, signal)
@@ -207,18 +209,24 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
         `${sshUser}@127.0.0.1`,
       ], { stdio: ['ignore', 'ignore', 'pipe'] })
       this.sshTunnel = tunnel
-      await new Promise<void>((resolve, reject) => {
-        let stderr = ''
-        tunnel.stderr?.on('data', chunk => { stderr += chunk.toString('utf8') })
-        const timer = setTimeout(async () => {
-          if (await isLocalTcpPortReachable(localPort, 1000)) resolve()
-          else reject(new Error(stderr.trim() || '本机 SSH 环回隧道未就绪，请检查远程登录与免密配置。'))
-        }, 1200)
-        tunnel.once('exit', code => {
-          clearTimeout(timer)
-          reject(new Error(stderr.trim() || `本机 SSH 隧道提前退出（${code ?? 'signal'}）。`))
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let stderr = ''
+          tunnel.stderr?.on('data', chunk => { stderr += chunk.toString('utf8') })
+          const timer = setTimeout(async () => {
+            if (await isLocalTcpPortReachable(localPort, 1000)) resolve()
+            else reject(new Error(stderr.trim() || '本机 SSH 环回隧道未就绪，请检查远程登录与免密配置。'))
+          }, 1200)
+          tunnel.once('exit', code => {
+            clearTimeout(timer)
+            reject(new Error(stderr.trim() || `本机 SSH 隧道提前退出（${code ?? 'signal'}）。`))
+          })
         })
-      })
+      } catch (error) {
+        if (this.sshTunnel === tunnel) this.sshTunnel = null
+        try { tunnel.kill() } catch { /* ignore */ }
+        throw error
+      }
       connectPort = localPort
     }
 
@@ -230,6 +238,9 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
         password: options.credential,
       }, signal)
     } catch (error) {
+      const tunnel = this.sshTunnel
+      this.sshTunnel = null
+      if (tunnel) { try { tunnel.kill() } catch { /* ignore */ } }
       const msg = error instanceof Error ? error.message : '本机 VNC 密码验证失败。'
       if (/密码|认证|auth|password/iu.test(msg)) {
         throw new VirtualDesktopCredentialRequiredError(msg, {
@@ -446,13 +457,18 @@ export class MacVirtualDesktopDriver implements VirtualDesktopDriver {
       return
     }
     if (this.activeMode === 'macos-virtual-display') {
-      await this.swiftRpc({ cmd: 'action', action }, 15_000, signal)
+      await this.swiftRpc({
+        cmd: 'action',
+        action,
+        ...(action.action === 'launch_app' ? { blockedApps: this.blockedApps } : {}),
+      }, 15_000, signal)
       return
     }
     throw new Error('macOS 虚拟桌面尚未连接。')
   }
 
   sendFastInput(action: VirtualDesktopAction): Promise<void> | void {
+    if (action.action === 'launch_app') return
     if (this.activeMode === 'macos-vnc' && this.rfb) {
       return this.rfb.performAction(action, this.dimensions.width, this.dimensions.height)
     }
