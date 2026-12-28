@@ -41,6 +41,11 @@ const switchModelInput = z.object({
   modelId: z.string().trim().min(1),
 }).strict()
 
+const switchPermissionInput = z.union([
+  z.object({ taskId: z.string().min(1), preset: z.enum(['read-only', 'workspace-edit']) }).strict(),
+  z.object({ taskId: z.string().min(1), preset: z.literal('full-local'), approveFullFileAccess: z.literal(true) }).strict(),
+])
+
 export const conversationRoutes = [
   route(INVOKE_CHANNELS.CONVERSATION_CREATE, createTaskInput, async (ctx, input) => ({
     success: true,
@@ -79,6 +84,11 @@ export const conversationRoutes = [
     const plan = await ctx.conversations.switchModel(input.taskId, input.modelId)
     return { success: true, ...(plan ? { plan } : {}) }
   }, { invalidMessage: '请选择有效的会话与模型。' }),
+
+  route(INVOKE_CHANNELS.TASK_SWITCH_PERMISSION, switchPermissionInput, async (ctx, input) => ({
+    success: true,
+    plan: await ctx.conversations.switchPermission(input),
+  }), { trustedMainFrame: true, invalidMessage: '请选择有效的会话权限，完全访问需要明确确认。' }),
 ]
 
 

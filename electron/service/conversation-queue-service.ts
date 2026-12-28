@@ -600,16 +600,17 @@ export class ConversationQueueService {
     })
   }
 
-  whenIdle(taskId: string, operation: () => Promise<void>): Promise<void> {
+  whenIdle<T>(taskId: string, operation: () => Promise<T>, busyMessage = '还有等待处理的信息，请先处理或终止后再切换员工或模型。'): Promise<T> {
     return this.access(taskId, async (record, task, assert) => {
       // Legacy WeChat failures are final replies to the transport, not replayable queue entries.
       const pending = record.entries.some(entry => entry.status === 'waiting' || entry.status === 'active' ||
         (!this.options.wechatBindingId && entry.status === 'failed'))
       if (task.activeRunId || this.initialStarts.has(task.id) || this.options.isBusy?.(task.id) || pending) {
-        throw new AppError('INVALID_STATE', { message: '还有等待处理的信息，请先处理或终止后再切换员工或模型。' })
+        throw new AppError('INVALID_STATE', { message: busyMessage })
       }
-      await operation()
+      const result = await operation()
       assert()
+      return result
     })
   }
 }

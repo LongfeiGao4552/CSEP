@@ -883,6 +883,7 @@ test('desktop file consent survives follow-ups and runtime restart without cross
   const external = join(await realpath(root), 'test.md')
   const protectedFile = join(await realpath(root), 'app-data', 'private.md')
   const submitted: string[] = [], fileScopes: (string | undefined)[] = [], settled: string[] = []
+  const reading = scriptJobDeferred<void>(), finishReading = scriptJobDeferred<void>()
   const createRuntime = () => new TaskRuntime({ taskManager: manager, taskRunStore: runs, workPlanStore: new WorkPlanStore(data),
     resolveEmployee: () => model, authorizeModel: async () => model,
     getRefreshToken: () => 'fixture', onAuthenticationRequired() {}, onEvent() {}, onApprovalRequest() {},
@@ -898,13 +899,20 @@ test('desktop file consent survives follow-ups and runtime restart without cross
       if (context.runId === 'no-send-intent') {
         assert.equal(managedFilePath(external, context.toolPolicy!), external)
         await assert.rejects(send({ path: external }), /本轮用户没有要求立即发送到绑定微信/)
-      } else if (['allowed', 'next', 'restored'].includes(context.runId)) {
+      } else if (['allowed', 'next', 'restored', 'regranted'].includes(context.runId)) {
         assert.equal(managedFilePath(external, context.toolPolicy!), external)
         assert.deepEqual(await send({ path: external }), { sent: true, name: 'test.md' })
         await assert.rejects(send({ path: protectedFile }), /不在本轮微信发送权限内/)
       } else {
         assert.equal(managedFilePath(external, context.toolPolicy!), null)
         await assert.rejects(send({ path: external }), /不在本轮微信发送权限内/)
+      }
+      if (context.runId === 'read-only') {
+        assert.equal(context.toolPolicy?.preset, 'read-only')
+        assert.equal(context.toolPolicy?.confirmFileWrites, true)
+        assert.equal(evaluateToolCall('bash', { command: 'echo test' }, context.toolPolicy!).allowed, false)
+        reading.resolve()
+        await finishReading.promise
       }
       await mkdir(context.sessionDir, { recursive: true })
       const sessionFile = join(context.sessionDir, 'shared.jsonl')
@@ -929,6 +937,8 @@ test('desktop file consent survives follow-ups and runtime restart without cross
     for (const [id, preset] of [[taskId, 'full-local'], [otherTaskId, 'full-local'], [restrictedTaskId, 'workspace-edit']] as const) {
       await tasks.createEmptyConversation(owner, id, model, path => captureWechatWorkspace(path, data, id), () => {}, preset)
     }
+    const initialPlan = (await plans.get(owner, taskId))!
+    await plans.save(owner, { ...initialPlan, sourceDraftId: 'desktop-draft', planHash: 'desktop-plan' })
     const prompt = `把这个文件发送给微信：${external}`
     await assert.rejects(conversations().continue({ taskId: restrictedTaskId, messageId: 'forged', prompt, approveConversationFullFileAccess: true }), { code: 'INVALID_STATE' })
     const send = async (id: string, messageId: string, approveConversationFullFileAccess?: true, text = prompt) => {
@@ -955,7 +965,30 @@ test('desktop file consent survives follow-ups and runtime restart without cross
     assert.equal((await plans.get(owner, scheduledId))?.conversationFullFileAccess, undefined)
     assert.deepEqual(fileScopes, ['workspace', 'local', 'local', 'local', 'local', 'workspace'])
     assert.deepEqual(submitted, ['sample', 'sample', 'sample'])
-  } finally { queue.stop(); await runtime.stopAll(); await rm(root, { recursive: true, force: true }) }
+
+    const otherPlan = await plans.get(owner, otherTaskId)
+    await assert.rejects(conversations().switchPermission({ taskId: otherTaskId, preset: 'read-only' }), { code: 'INVALID_STATE' })
+    const readOnly = await conversations().switchPermission({ taskId, preset: 'read-only' })
+    assert.equal(readOnly.permissions.preset, 'read-only')
+    assert.equal(readOnly.conversationFullFileAccess, undefined)
+    assert.notEqual(readOnly.planHash, granted.planHash)
+    assert.deepEqual(readOnly.conversation, granted.conversation)
+    const nextTurn = send(taskId, 'read-only')
+    try {
+      await Promise.race([reading.promise, delay(5000, undefined, { ref: false }).then(() => assert.fail('read-only turn did not start'))])
+      await assert.rejects(conversations().switchPermission({ taskId, preset: 'full-local', approveFullFileAccess: true }), { code: 'INVALID_STATE' })
+    } finally {
+      finishReading.resolve()
+      await nextTurn
+    }
+    await conversations().switchPermission({ taskId, preset: 'full-local', approveFullFileAccess: true })
+    await send(taskId, 'regranted')
+    await conversations().switchPermission({ taskId, preset: 'workspace-edit' })
+    assert.equal((await new WorkPlanStore(data).get(owner, taskId))?.conversationFullFileAccess, undefined)
+    await send(taskId, 'downgraded')
+    assert.deepEqual(fileScopes.slice(-3), ['workspace', 'local', 'workspace'])
+    assert.deepEqual(await plans.get(owner, otherTaskId), otherPlan)
+  } finally { finishReading.resolve(); queue.stop(); await runtime.stopAll(); await rm(root, { recursive: true, force: true }) }
 })
 
 test('task retry with an empty paused queue drains follow-ups only after the recovered worker is disposed', async () => {

@@ -272,6 +272,10 @@ export interface SwitchConversationModelInput {
   modelId: string
 }
 
+export type SwitchConversationPermissionInput = { taskId: string } & (
+  { preset: 'read-only' | 'workspace-edit' } | { preset: 'full-local'; approveFullFileAccess: true }
+)
+
 export interface RetryTaskInput {
   taskId: string
   nodeId?: string
@@ -515,6 +519,7 @@ export interface ElectronAPI {
   conversationQueue: (input: import('./conversation-queue').ConversationQueueInput) => Promise<IpcCommandResult & { queue?: import('./conversation-queue').ConversationQueueView }>
   switchConversationEmployee: (input: SwitchConversationEmployeeInput) => Promise<IpcCommandResult & { plan?: ArrangementPlanSnapshot }>
   switchConversationModel: (input: SwitchConversationModelInput) => Promise<IpcCommandResult & { plan?: ArrangementPlanSnapshot }>
+  switchConversationPermission: (input: SwitchConversationPermissionInput) => Promise<IpcCommandResult & { plan?: ArrangementPlanSnapshot }>
   getTaskMessages: (taskId: string) => Promise<TaskMessagesResult>
   retryTask: (input: string | RetryTaskInput) => Promise<IpcCommandResult>
   rerunTask: (input: { taskId: string; requestId: string; inputStrategy?: 'current' | 'snapshot' }) => Promise<({ success: true } & RerunTaskOutcome) | { success: false; error: IpcError }>
