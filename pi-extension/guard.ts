@@ -30,6 +30,7 @@ export interface ToolPolicy {
   commandPolicy: 'disabled' | 'restricted' | 'confirm-each'
   approvalMode: 'confirm-each' | 'auto-approve'
   workspaceDir: string
+  /** Managed write scope and script backend tier. Ordinary file reads use managedReadPath. */
   fileAccess?: 'workspace' | 'local'
   unattended?: boolean
   scheduledPublicationDirectory?: string
@@ -109,7 +110,8 @@ export function evaluateToolCall(
     const writePath = writing && path?.startsWith('@original/') ? boundOriginal(path, policy)?.path : path
     if (path && (writing ? writePath && managedFileWriteAccess(writePath, policy,
       { tool: toolName, allowSinglePathApproval: true }) :
-      managedFilePath(path, policy) || toolName === 'read' && (isMissingScheduledWorkspacePath(path, policy) || isManagedReadException(path, policy) || externalFileCandidate(path, policy)))) {
+      managedReadPath(path, policy, toolName === 'read' ? 'file' : 'entry') ||
+      toolName === 'read' && isMissingScheduledWorkspacePath(path, policy))) {
       return { allowed: true, requiresApproval: false }
     }
     return { allowed: false, requiresApproval: false, reason: 'path-not-allowed' }
@@ -199,6 +201,17 @@ export function isManagedReadException(path: string, policy: ToolPolicy): boolea
   return isApprovedSkillRead(path, policy) || isApprovedDeliveryRead(path, policy) || isApprovedAttachmentRead(path, policy)
 }
 
+/** Resolve ordinary reads and explicit script file inputs across the host filesystem. */
+export function managedReadPath(candidate: string, policy: ToolPolicy, kind: 'file' | 'entry'): string | null {
+  const path = resolveManagedFilePath(candidate, policy, kind === 'file' ? 'read-file' : 'read-entry')
+  if (path || kind !== 'file' || !isManagedReadException(candidate, policy)) return path
+  try {
+    const absolute = resolve(policy.workspaceDir, candidate)
+    const canonical = realpathSync(absolute)
+    return isManagedReadException(canonical, policy) && realpathSync(absolute) === canonical ? canonical : null
+  } catch { return null }
+}
+
 export function managedFilePath(candidate: string, policy: ToolPolicy, writing = false): string | null {
   return resolveManagedFilePath(candidate, policy, writing ? 'write' : 'read')
 }
@@ -232,14 +245,16 @@ export function managedPythonOutputPath(candidate: string, policy: ToolPolicy): 
 
 // Distinguish a missing workspace file from denial without granting access to any file.
 export function isMissingScheduledWorkspacePath(candidate: string, policy: ToolPolicy): boolean {
-  return policy.unattended === true && resolveManagedFilePath(candidate, { ...policy, fileAccess: 'workspace' }, 'missing') !== null
+  return policy.unattended === true && resolveManagedFilePath(candidate, policy, 'missing') !== null
 }
 
-function resolveManagedFilePath(candidate: string, policy: ToolPolicy, mode: 'read' | 'write' | 'missing'): string | null {
+function resolveManagedFilePath(
+  candidate: string, policy: ToolPolicy, mode: 'read' | 'read-file' | 'read-entry' | 'write' | 'missing',
+): string | null {
   const target = normalizedManagedPath(candidate, policy)
   if (!target) return null
   try {
-    if (policy.fileAccess !== 'local') {
+    if (mode === 'missing' || (mode === 'read' || mode === 'write') && policy.fileAccess !== 'local') {
       const root = realpathSync(policy.workspaceDir)
       if (!containsNativePath(resolve(policy.workspaceDir), target) || !containsNativePath(root, target)) return null
     }
@@ -250,11 +265,11 @@ function resolveManagedFilePath(candidate: string, policy: ToolPolicy, mode: 're
         if (info.isSymbolicLink() || realpathSync(current) !== current || (info.isFile() && info.nlink !== 1)) return null
         if (current === target) {
           if (mode === 'missing') return null
-          return info.isFile() || (mode === 'read' && info.isDirectory()) ? target : null
+          return info.isFile() || ((mode === 'read' || mode === 'read-entry') && info.isDirectory()) ? target : null
         }
         return info.isDirectory() ? target : null
       } catch (error) {
-        if (mode === 'read' || (error as NodeJS.ErrnoException).code !== 'ENOENT') return null
+        if (mode !== 'write' && mode !== 'missing' || (error as NodeJS.ErrnoException).code !== 'ENOENT') return null
         const parent = dirname(current)
         if (parent === current) return null
         current = parent

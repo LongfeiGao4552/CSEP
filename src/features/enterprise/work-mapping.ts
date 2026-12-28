@@ -296,6 +296,13 @@ export function buildWorkItem({ task, employees, messages, streamingText, stream
     currentEmployeeId,
     modelId: task.wechatOrigin?.modelId ?? (plan?.conversation?.kind === 'general' ? plan.conversation.modelId
       : plan?.conversation?.participants.find(item => item.subscriptionId === currentEmployeeId)?.modelId),
+    ...(kind === 'conversation' && plan?.mode === 'conversation' && plan.permissions && plan.sourceDraftId !== task.id && !plan.scheduledOrigin &&
+      !task.scheduledOrigin && !task.scheduledFollowup && !task.wechatOrigin ? {
+        conversationPermission: {
+          preset: plan.permissions.preset,
+          needsConfirmation: plan.permissions.preset === 'full-local' && plan.conversationFullFileAccess !== true,
+        },
+      } : {}),
     currentEmployeeName,
     steps,
     nextUserAction: scheduledWithoutRun ? null : effectiveExecution?.nodes.find(node => node.inputRequest)?.inputRequest?.question ??

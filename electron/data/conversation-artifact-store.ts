@@ -7,6 +7,8 @@ import { resolveUnlinkedChild } from './workspace-result-path'
 const MAX_DEPTH = 8
 const MAX_FILES = 1000
 const temporaryName = /(?:\.tmp|\.temp|\.part|\.partial|\.crdownload|~)$/i
+const ignoredDirectoryName = /^(?:\.|__pycache__$)/i
+const ignoredFileName = /^\./
 
 export class ConversationArtifactStore implements ConversationArtifactStorePort {
   async prepare(workspace: string, taskId: string): Promise<ConversationArtifactDirectory> {
@@ -34,6 +36,8 @@ export class ConversationArtifactStore implements ConversationArtifactStorePort 
       for (const entry of entries) {
         if (files.length >= MAX_FILES || temporaryName.test(entry.name)) continue
         if (!entry.isDirectory() && !entry.isFile()) continue
+        if (entry.isDirectory() && ignoredDirectoryName.test(entry.name)) continue
+        if (entry.isFile() && ignoredFileName.test(entry.name)) continue
         const resolved = await resolveUnlinkedChild(directory, entry.name, entry.isDirectory() ? 'directory' : 'file').catch(error => {
           if (isMissing(error) || error instanceof ResultFilePathError) return null
           throw error

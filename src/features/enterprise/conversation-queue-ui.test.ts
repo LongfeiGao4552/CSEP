@@ -20,6 +20,7 @@ import * as wechatConnector from '../../shared/wechat-connector'
 import { useWechatState } from './use-wechat-state'
 import { AttachmentDropZone } from '../../components/enterprise/attachments/AttachmentDropZone'
 import { ConversationQueueDock } from '../../components/enterprise/ConversationQueueDock'
+import { RUN_PERMISSIONS } from './run-settings'
 import { ScheduledFollowupPrompts } from '../../components/enterprise/scheduled/ScheduledFollowupPrompts'
 import type { WorkItem } from './types'
 import type { EnterpriseWorkspace } from './useEnterpriseWorkspace'
@@ -48,6 +49,9 @@ const dependencies: Record<string, unknown> = {
   '../../features/enterprise/conversation-input': conversationInput,
   '../../features/enterprise/general-assistant': { GENERAL_ASSISTANT_ID, generalAssistant },
   './ModelSelector': { ModelSelector: ({ value, disabled, models }: { value: string; disabled: boolean; models: string[] }) => React.createElement('button', { 'aria-label': '模型', disabled, 'data-models': models.join(',') }, value) },
+  './arrange/RunSettingsDrawer': { RunPermissionSelect: ({ preset, disabled }: { preset: string; disabled: boolean }) =>
+    React.createElement('select', { 'aria-label': '访问权限', defaultValue: preset, disabled },
+      RUN_PERMISSIONS.map(item => React.createElement('option', { key: item.id, value: item.id }, item.label))) },
   './KnowledgeSelector': { KnowledgeSelector: empty },
   './ConversationEmployeePicker': { ConversationEmployeePicker: ({ label, disabled, employees }: { label: string; disabled: boolean; employees: { id: string }[] }) => React.createElement('button', { 'aria-label': label, disabled, 'data-employees': employees.map(item => item.id).join(',') }) },
   '../../shared/knowledge-selection': { noKnowledgeSelection: () => ({ mode: 'none', knowledgeBaseIds: [] }) },
@@ -76,9 +80,10 @@ const { WorkConversation } = componentModule.exports as typeof import('../../com
 
 function render(status: WorkItem['status'] = 'completed', employeeId = 'employee', mediaRetryState?: mediaRetry.MediaRetryState, goal = '原始消息', scheduledFollowup?: WorkItem['scheduledFollowup']) {
   const work = { id: 'task', title: '测试', goal, currentEmployeeId: 'employee', currentEmployeeName: '电商伙伴',
-    kind: 'conversation', status, modelId: 'model-a', isActive: status === 'running', messages: [], scheduledFollowup } as unknown as WorkItem
+    kind: 'conversation', status, modelId: 'model-a', isActive: status === 'running', messages: [], scheduledFollowup,
+    ...(scheduledFollowup ? {} : { conversationPermission: { preset: 'workspace-edit', needsConfirmation: false } }) } as unknown as WorkItem
   work.currentEmployeeId = employeeId
-  const workspace = { employees: [], myEmployees: [{ id: 'employee', name: '电商伙伴', allowedModels: ['model-a', 'model-b'] }], busy: false, pendingEmployeeId: () => undefined, isSwitchingModel: () => false, attachmentScopeKey: 'account' } as unknown as EnterpriseWorkspace
+  const workspace = { employees: [], myEmployees: [{ id: 'employee', name: '电商伙伴', allowedModels: ['model-a', 'model-b'] }], busy: false, pendingEmployeeId: () => undefined, isSwitchingModel: () => false, isSwitchingPermission: () => false, attachmentScopeKey: 'account' } as unknown as EnterpriseWorkspace
   const previousReact = Object.getOwnPropertyDescriptor(globalThis, 'React')
   Object.defineProperty(globalThis, 'React', { configurable: true, value: React })
   try {
@@ -125,6 +130,7 @@ test('linked scheduled chats show quick prompts above the existing message input
   const html = render('completed', 'employee', undefined, '原始消息', { taskId: 'source', definitionId: 'schedule', occurrenceId: 'run' })
   assert.match(html, /定时任务快捷操作.*>总结成果<.*>查看执行过程<.*>重新执行<.*给伙伴的下一句话/u)
   assert.match(html, /追问文件权限 · 待确认/u)
+  assert.doesNotMatch(html, /<select aria-label="访问权限"/u)
   assert.doesNotMatch(html, /不继承原定时任务权限/u)
   assert.doesNotMatch(render(), /定时任务快捷操作|追问文件权限/u)
 
@@ -147,6 +153,16 @@ test('existing employee and general conversations show the saved model and lock 
   assert.match(render('running'), /aria-label="模型" disabled=""/)
   queue = { paused: true, failed: null, items: [{ id: 'pending', prompt: '等待处理', createdAt: 1, attachmentNames: [] }] }
   assert.match(render(), /aria-label="模型" disabled=""/)
+})
+
+test('existing conversations show saved file permissions above the composer and lock changes during pending work', () => {
+  queue = { paused: false, failed: null, items: [] }
+  const html = render()
+  assert.match(html, /ent-conversation-status-row.*<select aria-label="访问权限">.*给伙伴的下一句话/u)
+  assert.ok(html.includes('<option value="workspace-edit" selected="">工作区内修改</option>'))
+  assert.match(render('running'), /<select aria-label="访问权限" disabled=""/u)
+  queue = { paused: true, failed: null, items: [{ id: 'pending', prompt: '等待处理', createdAt: 1, attachmentNames: [] }] }
+  assert.match(render(), /<select aria-label="访问权限" disabled=""/u)
 })
 
 test('general assistant conversations expose the same employee picker and keep the busy and queue guards', () => {

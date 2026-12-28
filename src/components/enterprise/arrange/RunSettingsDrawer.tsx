@@ -33,25 +33,28 @@ interface DirectoryProps {
 
 type PermissionPreset = RunSettings['permissions']['preset'];
 
-export function RunPermissionSelect({ preset, onChange, allowedPresets, disabled, conversation, scheduled }: {
+export function RunPermissionSelect({ preset, onChange, allowedPresets, disabled, conversation, scheduled, needsConfirmation = false, disabledHint }: {
   preset: PermissionPreset;
   onChange: (preset: PermissionPreset) => void;
   allowedPresets?: PermissionPreset[];
   disabled?: boolean;
   conversation?: boolean;
   scheduled?: boolean;
+  needsConfirmation?: boolean;
+  disabledHint?: string;
 }) {
   const permission = RUN_PERMISSIONS.find(item => item.id === preset);
   const hint = scheduled ? (preset === 'full-local' ? '此定时任务每次运行可读写工作区外受支持的本机文件。'
     : preset === 'read-only' ? '此定时任务可以读取和搜索，不生成或修改文件。' : '此定时任务可在所选工作区内新建成果。')
     : conversation && preset === 'full-local' ? '授权后，此会话及其续聊可访问工作区外的本机文件。'
     : conversation && preset === 'read-only' ? '可以读取和搜索；新建或修改文件均需逐次审批。' : permission?.hint ?? '访问权限';
-  return <label className="ent-rs-compact ent-rs-permission" title={hint}>
+  return <label className="ent-rs-compact ent-rs-permission" title={disabled && disabledHint ? disabledHint : hint}>
     <ShieldCheck size={14} aria-hidden />
-    <select aria-label="访问权限" value={preset} disabled={disabled} onChange={event => {
+    <select aria-label="访问权限" value={needsConfirmation ? '' : preset} disabled={disabled} onChange={event => {
       const selected = RUN_PERMISSIONS.find(item => item.id === event.target.value);
       if (selected && (!allowedPresets || allowedPresets.includes(selected.id))) onChange(selected.id);
     }}>
+      {needsConfirmation ? <option value="" disabled>完全访问（待确认）</option> : null}
       {RUN_PERMISSIONS.filter(item => !allowedPresets || allowedPresets.includes(item.id)).map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
     </select>
   </label>;

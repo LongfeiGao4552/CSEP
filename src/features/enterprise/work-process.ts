@@ -2,6 +2,12 @@ import { LOCAL_MEDIA_TOOL } from '../../shared/local-media-progress'
 import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../shared/python-tool'
 import { CAD_BUILD_TOOL_NAME, OFFICE_TOOL_NAME } from '../../shared/tool-approval'
 import { CREATE_SCHEDULED_TASK_TOOL } from '../../shared/scheduled-creation'
+import {
+  VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL,
+  VIRTUAL_DESKTOP_ACTION_TOOL,
+  VIRTUAL_DESKTOP_HANDOFF_TOOL,
+  VIRTUAL_DESKTOP_SCREENSHOT_TOOL,
+} from '../../shared/virtual-desktop'
 import type { WorkActivity, WorkStatus } from './types'
 
 const TOOL_LABELS: Readonly<Record<string, string>> = {
@@ -9,6 +15,10 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   bash: '执行命令', write: '写入文件', edit: '编辑文件',
   get_current_time: '查询当前时间',
   [CREATE_SCHEDULED_TASK_TOOL]: '创建定时任务',
+  [VIRTUAL_DESKTOP_SCREENSHOT_TOOL]: '查看虚拟桌面画面',
+  [VIRTUAL_DESKTOP_ACTION_TOOL]: '操作虚拟桌面',
+  [VIRTUAL_DESKTOP_ACTION_SEQUENCE_TOOL]: '批量操作虚拟桌面',
+  [VIRTUAL_DESKTOP_HANDOFF_TOOL]: '等待你接管虚拟桌面',
   [RUN_PYTHON_TOOL]: '运行 Python 脚本', [RUN_POWERSHELL_TOOL]: '运行 PowerShell 脚本',
   [LOCAL_MEDIA_TOOL]: '处理本地媒体', [OFFICE_TOOL_NAME]: '处理办公文档', [CAD_BUILD_TOOL_NAME]: '处理 CAD 图纸',
   xlsx_file: '分析电子表格', spreadsheet_convert: '转换表格', pdf_export: '导出 PDF 文档',

@@ -307,7 +307,12 @@ export async function verifyReleaseSignatures(channel, { root = process.cwd(), p
   const directory = resolve(root, 'dist', channel)
   const files = platform === 'darwin'
     ? ['x64', 'arm64'].flatMap(arch => ['dmg', 'zip'].map(ext => join(directory, `yutong-${pkg.version}-mac-${arch}.${ext}`)))
-    : [join(directory, `yutong-${pkg.version}-win-x64.exe`), join(directory, 'win-unpacked', `${pkg.build.productName}.exe`)]
+    : [
+        join(directory, `yutong-${pkg.version}-win-x64.exe`),
+        join(directory, 'win-unpacked', `${pkg.build.productName}.exe`),
+        join(directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use.exe'),
+        join(directory, 'win-unpacked', 'resources', 'virtual-desktop', 'Computer-Use-worker.exe'),
+      ]
   // Require the whole host artifact set up front; no scanning or stale-version fallback.
   for (const file of files) await requireContained(directory, file)
   const run = (command, args, label, extraEnv) => commandResult(runner, env, command, args, label, extraEnv)

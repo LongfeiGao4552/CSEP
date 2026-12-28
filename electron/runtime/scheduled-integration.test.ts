@@ -580,12 +580,14 @@ const browserRuntimeFailures = {
   'browser-initialization-failed': ['BROWSER_INITIALIZATION_FAILED', '内置浏览器工具初始化失败'],
 } as const
 
-for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'goal-desktop-name-mismatch', 'goal-directory', 'goal-default', 'goal-denied', 'goal-conflict', 'goal-legacy-outside', 'read-only-summary', 'read-only-file', 'publication-denied', 'publication-interrupted', 'general-conflict', 'empty-file', 'missing-file', 'invalid-submission', 'browser-rate-limited', 'browser-fallback', 'browser-network-error', 'browser-network-fallback', 'browser-http-error', 'browser-http-fallback', 'browser-verified-delivery', 'browser-launch-failed', 'browser-session-timeout', 'browser-initialization-failed', 'website-auth', 'admission-uncertain', 'legacy-path', 'full-local-read', 'wechat-shared-read', 'wechat-local-read', 'missing-workspace-read', 'missing-outside-read', 'tool-path-denied', 'unattended-write-inside', 'unattended-write-outside', 'skill-cache-path-denied', 'skill-alias', 'skill-alias-changed', 'daily-report-read-fallback', 'date-directory', 'text-delivery-id'] as const) {
+for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'goal-desktop-name-mismatch', 'goal-directory', 'goal-default', 'goal-denied', 'goal-conflict', 'goal-legacy-outside', 'read-only-summary', 'read-only-file', 'publication-denied', 'publication-interrupted', 'general-conflict', 'general-stale', 'general-backup-failed', 'empty-file', 'missing-file', 'invalid-submission', 'browser-rate-limited', 'browser-fallback', 'browser-network-error', 'browser-network-fallback', 'browser-http-error', 'browser-http-fallback', 'browser-verified-delivery', 'browser-launch-failed', 'browser-session-timeout', 'browser-initialization-failed', 'website-auth', 'admission-uncertain', 'legacy-path', 'full-local-read', 'wechat-shared-read', 'wechat-local-read', 'missing-workspace-read', 'missing-outside-read', 'tool-path-denied', 'unattended-write-inside', 'unattended-write-outside', 'skill-cache-path-denied', 'skill-alias', 'skill-alias-changed', 'daily-report-read-fallback', 'date-directory', 'text-delivery-id'] as const) {
   test(`scheduled execution uses the existing runtime and validates actual delivery: ${mode}`, async t => {
     const root = await mkdtemp(join(tmpdir(), 'sep-scheduled-integration-'))
     const insideWrite = mode === 'unattended-write-inside'
     const outsideWrite = mode === 'unattended-write-outside'
     const unattendedWrite = insideWrite || outsideWrite
+    const staleFile = mode === 'general-stale'
+    const backupFailed = mode === 'general-backup-failed'
     const textDelivery = mode === 'text-delivery-id'
     const wechatLocal = mode === 'wechat-local-read'
     const wechatBound = wechatLocal || mode === 'wechat-shared-read'
@@ -598,7 +600,7 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
     const goalCase = mode.startsWith('goal-')
     const explicitDesktopFile = mode.startsWith('goal-desktop')
     const readOnly = mode === 'read-only-summary' || mode === 'read-only-file'
-    const goalSuccess = mode === 'goal-desktop' || mode === 'goal-directory'
+    const goalSuccess = mode === 'goal-desktop' || mode === 'goal-directory' || mode === 'goal-conflict'
     const goalDirectory = join(workspaceRoot, 'separate output folder')
     if (goalCase) await mkdir(goalDirectory)
     // Keep the app's private data separate from workspaces created under the selected directory.
@@ -646,7 +648,7 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
     const loginPage = websiteAuth ? browserWorkspaceFixture().workspace : undefined
     let loginPrompts = 0
     if (loginPage) loginPage.current()!.inspect = async input => input.action === 'authentication'
-    const usePi = websiteAuth || liveSkill || livePathDenial || missingWorkspaceRead || dailyReport || dateDirectory || insideWrite || textDelivery || fullLocal
+    const usePi = websiteAuth || liveSkill || livePathDenial || missingWorkspaceRead || dailyReport || dateDirectory || insideWrite || textDelivery || fullLocal || mode === 'general-conflict' || backupFailed
     const skillContent = '---\nname: report-research\ndescription: Research notes for reports.\n---\nUnique skill instruction: include verified findings.'
     const reportContent = 'Verified research findings'
     if (mode === 'goal-conflict') await writeFile(join(goalDirectory, reportPath), 'original contents')
@@ -668,7 +670,7 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
     if (unattendedWrite) await writeFile(original, originalBytes, { flag: 'wx' })
     if (usePi) {
       const outside = mode === 'skill-cache-path-denied' ? join(dataRoot, 'runtime', 'skills-v2', 'wrong-cache-id', 'report-research', 'SKILL.md') : join(root, 'not-the-run-workspace.txt')
-      if (mode === 'tool-path-denied') await writeFile(outside, 'Outside the run workspace')
+      if (mode === 'tool-path-denied') await mkdir(outside)
       const skillDir = join(root, 'approved-skill')
       const skillEntry = join(skillDir, 'SKILL.md')
       if (liveSkill) {
@@ -717,7 +719,8 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
               : round === 2 ? [{ name: 'read', args: { path: outsideSource } }]
                 : round === 3 && payload.includes(sourceContent)
                   ? [{ name: SCHEDULED_TEXT_DELIVERY_TOOL, args: { deliverableId: 'report', content: reportContent } }] : []
-            : unattendedWrite ? round === 1 ? [{ name: 'write', args: { path: outsideWrite ? original : reportPath, content: reportContent } }] : []
+            : outsideWrite ? round <= 2 ? [{ name: 'write', args: { path: round === 1 ? original : reportPath, content: reportContent } }] : []
+            : insideWrite || mode === 'general-conflict' || backupFailed ? round === 1 ? [{ name: 'write', args: { path: reportPath, content: reportContent } }] : []
             : dateDirectory ? round === 1 ? dateManifest.map(({ path }) => ({ name: 'write', args: { path, content: reportContent } })) : []
             : liveSkill ? round === 1 && mode === 'skill-alias' ? [{ name: 'read', args: { path: '@skill/report-research/../private.txt' } }]
             : round <= 2 ? [{ name: 'read', args: { path: '@skill/report-research' } }]
@@ -828,15 +831,15 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
             }, occurredAt: now, sequence: 3 })
           }
           if (mode === 'empty-file') await writeFile(join(options.context.workspaceDir, path), Buffer.alloc(0), { flag: 'wx' })
-          if (goalSuccess) assert.match(options.context.fixedSystemPrompt ?? '', /客户端发布且不覆盖同名文件/)
+          if (goalSuccess) assert.match(options.context.fixedSystemPrompt ?? '', /客户端备份同名文件再发布/)
           if (verifiedDelivery || goalSuccess || mode === 'goal-default' || mode === 'publication-denied' || mode === 'publication-interrupted') await writeFile(join(options.context.workspaceDir, path), reportContent, 'utf8')
           for (let i = 0; i < 5; i++) {
             validations++
             const response = badSubmission ? { status: 'blocked', reason: 'Required sales input is missing' }
-              : { nodeId: 'employee-work', summary: 'Report ready', finalDeliverables: [{ id: 'report', path }] }
+              : { nodeId: 'employee-work', summary: 'Report ready', finalDeliverables: [{ id: 'report', path: staleFile ? 'yesterday.txt' : path }] }
             const correction = await options.onResponseSettled?.({ text: JSON.stringify(response), stopReason: 'stop' })
             if (!correction) return
-            assert.ok(mode === 'missing-file' || badSubmission)
+            assert.ok(mode === 'missing-file' || badSubmission || staleFile)
           }
           assert.fail('Invalid delivery should have terminated the same-session validation loop')
         },
@@ -849,7 +852,16 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
         executeTask: async (id, options) => {
           scheduledStarts++
           if (unattendedWrite) assert.equal(Object.hasOwn(options ?? {}, 'fullFileAccess'), false)
-          if (mode === 'general-conflict') await writeFile(join((await tasks.getTask(id))!.workDir!, reportPath), 'previous content', { flag: 'wx' })
+          if (mode === 'general-conflict' || staleFile || backupFailed) {
+            await writeFile(join((await tasks.getTask(id))!.workDir!, staleFile ? 'yesterday.txt' : reportPath), 'previous content', { flag: 'wx' })
+            if (backupFailed) {
+              const taskDirectory = runs.getTaskDir(scope, id)
+              await mkdir(taskDirectory, { recursive: true })
+              await writeFile(join(taskDirectory, 'backups'), 'unavailable')
+            }
+            // The existing file must predate node execution even on Windows.
+            await new Promise(resolve => setTimeout(resolve, 25))
+          }
           let checks = 0
           return runtime.executeTask(id, { beforeAdmission: () => {
             options?.beforeAdmission?.()
@@ -965,7 +977,8 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
         assert.equal(await readFile(join(workspaceRoot, `scheduled-${run.id}`, reportPath), 'utf8'), reportContent)
       }
       assert.equal(textDeliveryRequests, 4)
-      assert.deepEqual(textDeliveryToolResults, Array.from({ length: 3 }, () => Array(2).fill(JSON.stringify({ deliverableId: 'report', path: reportPath }))))
+      const saves = Array(2).fill(JSON.stringify({ deliverableId: 'report', path: reportPath }))
+      assert.deepEqual(textDeliveryToolResults, [saves, saves, ['Tool denied by task policy: write (path-not-allowed)'], saves])
       assert.equal(approvalRequests, 0)
       assert.equal(await readFile(join(workspaceRoot, reportPath), 'utf8'), 'parent file')
       return
@@ -997,15 +1010,19 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
     }
     await service.scan()
     occurrence = (await service.list()).occurrences[0]
+    const backupDirectory = join(runs.getTaskDir(scope, occurrence.taskId), 'backups')
+    const backupNames = async () => (await readdir(backupDirectory)).filter(name => name.startsWith('CSEP-备份-'))
     if (goalCase) {
       assert.equal(occurrence.status, goalSuccess || mode === 'goal-default' ? 'completed' : 'blocked', JSON.stringify(occurrence.error))
       assert.equal(!!occurrence.input.outputDirectory, mode === 'goal-legacy-outside')
       if (goalSuccess) {
         assert.equal(await readFile(join(goalDirectory, reportPath), 'utf8'), reportContent)
         assert.deepEqual(occurrence.operations?.map(({ tool, status, target }) => [tool, status, target]), [['scheduled_file_publish', 'succeeded', reportPath]])
-      } else if (mode === 'goal-conflict') {
-        assert.equal(await readFile(join(goalDirectory, reportPath), 'utf8'), 'original contents')
-        assert.equal(occurrence.error?.code, 'FILE_ALREADY_EXISTS')
+        if (mode === 'goal-conflict') {
+          const [backup] = await backupNames()
+          assert.ok(backup)
+          assert.equal(await readFile(join(backupDirectory, backup), 'utf8'), 'original contents')
+        }
       } else {
         assert.deepEqual(await readdir(goalDirectory), [])
         if (mode === 'goal-default') assert.equal(await readFile(join(workspaceRoot, `scheduled-${occurrence.id}`, reportPath), 'utf8'), reportContent)
@@ -1024,7 +1041,16 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
       assert.deepEqual(occurrence.operations ?? [], [])
       return
     }
-    assert.equal(occurrence.status, verifiedDelivery || mode === 'empty-file' || mode === 'skill-alias' || insideWrite || missingWorkspaceRead || dailyReport || dateDirectory || fullLocal ? 'completed' : 'failed')
+    assert.equal(occurrence.status, verifiedDelivery || mode === 'empty-file' || mode === 'skill-alias' || unattendedWrite || missingWorkspaceRead || dailyReport || dateDirectory || fullLocal || mode === 'general-conflict' ? 'completed' : 'failed')
+    if (staleFile || backupFailed) {
+      const task = await tasks.getTask(occurrence.taskId)
+      const delivery = (await checkpoints.get(scope, occurrence.taskId))?.state.nodes[0]?.delivery
+      assert.equal(delivery?.firstIssue?.code, 'STALE_SCHEDULED_FILE')
+      assert.deepEqual(delivery?.finalFiles, [])
+      assert.equal(await readFile(join(task!.workDir!, staleFile ? 'yesterday.txt' : reportPath), 'utf8'), 'previous content')
+      if (backupFailed) assert.ok(validations > 0)
+      return
+    }
     if (websiteAuth) {
       assert.equal(occurrence.error?.code, 'SCHEDULED_WEBSITE_AUTH_REQUIRED', JSON.stringify(occurrence.error))
       assert.equal(loginPrompts, 1)
@@ -1063,17 +1089,20 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
       assert.deepEqual(await readFile(original), originalBytes)
       assert.ok(output)
       if (outsideWrite) {
-        assert.deepEqual(occurrence.operations ?? [], [])
+        assert.ok(eventTypes.includes('tool_call_blocked'))
+        assert.equal(validations, 1)
+        assert.equal(await readFile(join(workDir, reportPath), 'utf8'), reportContent)
         assert.deepEqual(await readdir(output), [reportPath])
-        assert.equal(await readFile(join(output, reportPath), 'utf8'), 'previous report')
+        assert.equal(await readFile(join(output, reportPath), 'utf8'), reportContent)
+        return
       } else {
         assert.equal(requests, 2)
         assert.equal(validations, 1)
         assert.equal(await readFile(join(workDir, reportPath), 'utf8'), reportContent)
         assert.equal(await readFile(join(output, reportPath), 'utf8'), reportContent)
-        const backups = (await readdir(output)).filter(name => name !== reportPath)
+        const backups = await backupNames()
         assert.equal(backups.length, 1)
-        assert.equal(await readFile(join(output, backups[0]!), 'utf8'), 'previous report')
+        assert.equal(await readFile(join(backupDirectory, backups[0]!), 'utf8'), 'previous report')
         assert.deepEqual(occurrence.operations?.map(({ tool, status, target }) => [tool, status, target]), [['scheduled_file_publish', 'succeeded', reportPath]])
         return
       }
@@ -1110,10 +1139,12 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
       return
     }
     if (mode === 'general-conflict') {
-      assert.equal(occurrence.error?.code, 'FILE_ALREADY_EXISTS')
-      assert.equal(executions, 0)
-      assert.equal(await readFile(join((await tasks.getTask(occurrence.taskId))!.workDir!, reportPath), 'utf8'), 'previous content')
-      assert.deepEqual((await checkpoints.get(scope, occurrence.taskId))?.state.nodes[0]?.delivery?.finalFiles, [])
+      assert.equal(occurrence.error, null)
+      assert.equal(requests, 2)
+      assert.equal(await readFile(join((await tasks.getTask(occurrence.taskId))!.workDir!, reportPath), 'utf8'), reportContent)
+      const [backup] = await backupNames()
+      assert.ok(backup)
+      assert.equal(await readFile(join(backupDirectory, backup), 'utf8'), 'previous content')
       return
     }
     if (livePathDenial || mode === 'skill-alias-changed') {
@@ -1140,9 +1171,9 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
         assert.equal(await readFile(join(output!, reportPath), 'utf8'), reportContent)
         const names = await readdir(output!)
         assert.ok(!names.includes('销售1每日统计-dd-HH-mm.md'))
-        const backup = names.find(name => name.startsWith('CSEP-备份-'))
+        const [backup] = await backupNames()
         assert.ok(backup)
-        assert.equal(await readFile(join(output!, backup), 'utf8'), 'previous report')
+        assert.equal(await readFile(join(backupDirectory, backup), 'utf8'), 'previous report')
       } else assert.equal(sawMissingFile, true)
       assert.equal(validations, 1)
       assert.ok(!eventTypes.includes('tool_call_blocked'))
@@ -1179,9 +1210,9 @@ for (const mode of ['success', 'goal-desktop', 'goal-desktop-path-mismatch', 'go
       const task = await tasks.getTask(occurrence.taskId)
       assert.equal(await readFile(join(task!.workDir!, 'report.txt'), 'utf8'), 'Verified research findings')
       assert.equal(await readFile(join(output!, reportPath), 'utf8'), 'Verified research findings')
-      const backups = (await readdir(output!)).filter(name => name.startsWith('CSEP-备份-'))
+      const backups = await backupNames()
       assert.equal(backups.length, 1)
-      assert.equal(await readFile(join(output!, backups[0]!), 'utf8'), 'previous report')
+      assert.equal(await readFile(join(backupDirectory, backups[0]!), 'utf8'), 'previous report')
     } else if (mode === 'empty-file') {
       const task = await tasks.getTask(occurrence.taskId)
       assert.deepEqual(await readdir(task!.workDir!), ['20261120-1200.txt'])

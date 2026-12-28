@@ -28,7 +28,7 @@
     "test:pdf-export:electron": "node --test scripts/pdf-export-packaging.test.mjs",
     "test:html-preview:electron": "node scripts/test-static-html-preview-electron.mjs",
     "test:browser-workspace:electron": "node scripts/test-browser-workspace-electron.mjs",
-    "test:tasks": "tsx --test electron/bootstrap/*.test.ts electron/common/*.test.ts electron/common/platform/*.test.ts electron/controller/*.test.ts electron/data/*.test.ts electron/domain/*.test.ts electron/errors/*.test.ts electron/pi/sdk/*.test.ts electron/runtime/*.test.ts electron/service/*.test.ts",
+    "test:tasks": "tsx --test electron/bootstrap/*.test.ts electron/common/*.test.ts electron/common/platform/*.test.ts electron/controller/*.test.ts electron/data/*.test.ts electron/domain/*.test.ts electron/errors/*.test.ts electron/pi/sdk/*.test.ts electron/runtime/*.test.ts electron/runtime/virtual-desktop/*.test.ts electron/service/*.test.ts",
     "test:invariants": "tsx --test electron/runtime/concurrency-invariants.test.ts electron/runtime/defect-regressions.test.ts electron/runtime/run-parts.test.ts electron/runtime/task-runtime.test.ts electron/service/employee-authorizer.test.ts electron/common/load-once.test.ts electron/controller/ipc-contract.test.ts electron/controller/app-lifecycle.test.ts electron/errors/*.test.ts",
     "poc:gw": "tsx poc/fake-gateway.ts",
     "poc:01": "tsx poc/01-sdk-import.ts",
@@ -64,7 +64,7 @@
     "release:upload": "node scripts/upload-download-update.mjs",
     "test:releases": "node --test scripts/release-flow.test.mjs scripts/record-release-build.test.mjs scripts/release-version.test.mjs scripts/release-notes.test.mjs",
     "verify:release-signatures": "node scripts/verify-release-signatures.mjs",
-    "test:packaging": "node --test scripts/packaging.test.mjs scripts/mac-wechat-share.test.mjs scripts/packaged-runtime.test.mjs scripts/speech-packaging.test.mjs scripts/office-assets.test.mjs scripts/local-media-assets.test.mjs scripts/bash-runtime-packaging.test.mjs scripts/python-runtime-packaging.test.mjs scripts/dingtalk-assets.test.mjs scripts/feishu-assets.test.mjs scripts/wecom-assets.test.mjs scripts/connector-assets.test.mjs scripts/dev-assets-cache.test.mjs scripts/release-signing.test.mjs scripts/release-signatures.test.mjs scripts/mac-icon.test.mjs scripts/package-native-chat-candidate.test.mjs scripts/stable-native-script-build.test.mjs scripts/windows-share-assets.test.mjs",
+    "test:packaging": "node --test scripts/packaging.test.mjs scripts/mac-wechat-share.test.mjs scripts/packaged-runtime.test.mjs scripts/speech-packaging.test.mjs scripts/office-assets.test.mjs scripts/local-media-assets.test.mjs scripts/bash-runtime-packaging.test.mjs scripts/python-runtime-packaging.test.mjs scripts/dingtalk-assets.test.mjs scripts/feishu-assets.test.mjs scripts/wecom-assets.test.mjs scripts/connector-assets.test.mjs scripts/dev-assets-cache.test.mjs scripts/release-signing.test.mjs scripts/release-signatures.test.mjs scripts/mac-icon.test.mjs scripts/package-native-chat-candidate.test.mjs scripts/stable-native-script-build.test.mjs scripts/windows-share-assets.test.mjs scripts/virtual-desktop-assets.test.mjs",
     "verify:packaged-runtime": "node scripts/verify-packaged-runtime.mjs",
     "release:builder:stable": "node scripts/generate-builder-config.mjs stable",
     "release:builder:signed:stable": "node scripts/generate-builder-config.mjs stable --signed",
@@ -205,7 +205,8 @@
         "/Contents/Resources/local-media/lame-[0-9.]+\\.tar\\.gz$"
       ],
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "用于将您主动录制的语音在本机转换为输入文字。"
+        "NSMicrophoneUsageDescription": "用于将您主动录制的语音在本机转换为输入文字。",
+        "NSScreenCaptureUsageDescription": "用于在本地虚拟桌面中截取画面，协助您完成电脑操控任务。"
       },
       "target": [
         {

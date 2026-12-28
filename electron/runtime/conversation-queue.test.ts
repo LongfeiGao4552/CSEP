@@ -883,6 +883,7 @@ test('desktop file consent survives follow-ups and runtime restart without cross
   const external = join(await realpath(root), 'test.md')
   const protectedFile = join(await realpath(root), 'app-data', 'private.md')
   const submitted: string[] = [], fileScopes: (string | undefined)[] = [], settled: string[] = []
+  const reading = scriptJobDeferred<void>(), finishReading = scriptJobDeferred<void>()
   const createRuntime = () => new TaskRuntime({ taskManager: manager, taskRunStore: runs, workPlanStore: new WorkPlanStore(data),
     resolveEmployee: () => model, authorizeModel: async () => model,
     getRefreshToken: () => 'fixture', onAuthenticationRequired() {}, onEvent() {}, onApprovalRequest() {},
@@ -898,13 +899,20 @@ test('desktop file consent survives follow-ups and runtime restart without cross
       if (context.runId === 'no-send-intent') {
         assert.equal(managedFilePath(external, context.toolPolicy!), external)
         await assert.rejects(send({ path: external }), /本轮用户没有要求立即发送到绑定微信/)
-      } else if (['allowed', 'next', 'restored'].includes(context.runId)) {
+      } else if (['allowed', 'next', 'restored', 'regranted'].includes(context.runId)) {
         assert.equal(managedFilePath(external, context.toolPolicy!), external)
         assert.deepEqual(await send({ path: external }), { sent: true, name: 'test.md' })
         await assert.rejects(send({ path: protectedFile }), /不在本轮微信发送权限内/)
       } else {
         assert.equal(managedFilePath(external, context.toolPolicy!), null)
         await assert.rejects(send({ path: external }), /不在本轮微信发送权限内/)
+      }
+      if (context.runId === 'read-only') {
+        assert.equal(context.toolPolicy?.preset, 'read-only')
+        assert.equal(context.toolPolicy?.confirmFileWrites, true)
+        assert.equal(evaluateToolCall('bash', { command: 'echo test' }, context.toolPolicy!).allowed, false)
+        reading.resolve()
+        await finishReading.promise
       }
       await mkdir(context.sessionDir, { recursive: true })
       const sessionFile = join(context.sessionDir, 'shared.jsonl')
@@ -929,6 +937,8 @@ test('desktop file consent survives follow-ups and runtime restart without cross
     for (const [id, preset] of [[taskId, 'full-local'], [otherTaskId, 'full-local'], [restrictedTaskId, 'workspace-edit']] as const) {
       await tasks.createEmptyConversation(owner, id, model, path => captureWechatWorkspace(path, data, id), () => {}, preset)
     }
+    const initialPlan = (await plans.get(owner, taskId))!
+    await plans.save(owner, { ...initialPlan, sourceDraftId: 'desktop-draft', planHash: 'desktop-plan' })
     const prompt = `把这个文件发送给微信：${external}`
     await assert.rejects(conversations().continue({ taskId: restrictedTaskId, messageId: 'forged', prompt, approveConversationFullFileAccess: true }), { code: 'INVALID_STATE' })
     const send = async (id: string, messageId: string, approveConversationFullFileAccess?: true, text = prompt) => {
@@ -955,7 +965,30 @@ test('desktop file consent survives follow-ups and runtime restart without cross
     assert.equal((await plans.get(owner, scheduledId))?.conversationFullFileAccess, undefined)
     assert.deepEqual(fileScopes, ['workspace', 'local', 'local', 'local', 'local', 'workspace'])
     assert.deepEqual(submitted, ['sample', 'sample', 'sample'])
-  } finally { queue.stop(); await runtime.stopAll(); await rm(root, { recursive: true, force: true }) }
+
+    const otherPlan = await plans.get(owner, otherTaskId)
+    await assert.rejects(conversations().switchPermission({ taskId: otherTaskId, preset: 'read-only' }), { code: 'INVALID_STATE' })
+    const readOnly = await conversations().switchPermission({ taskId, preset: 'read-only' })
+    assert.equal(readOnly.permissions.preset, 'read-only')
+    assert.equal(readOnly.conversationFullFileAccess, undefined)
+    assert.notEqual(readOnly.planHash, granted.planHash)
+    assert.deepEqual(readOnly.conversation, granted.conversation)
+    const nextTurn = send(taskId, 'read-only')
+    try {
+      await Promise.race([reading.promise, delay(5000, undefined, { ref: false }).then(() => assert.fail('read-only turn did not start'))])
+      await assert.rejects(conversations().switchPermission({ taskId, preset: 'full-local', approveFullFileAccess: true }), { code: 'INVALID_STATE' })
+    } finally {
+      finishReading.resolve()
+      await nextTurn
+    }
+    await conversations().switchPermission({ taskId, preset: 'full-local', approveFullFileAccess: true })
+    await send(taskId, 'regranted')
+    await conversations().switchPermission({ taskId, preset: 'workspace-edit' })
+    assert.equal((await new WorkPlanStore(data).get(owner, taskId))?.conversationFullFileAccess, undefined)
+    await send(taskId, 'downgraded')
+    assert.deepEqual(fileScopes.slice(-3), ['workspace', 'local', 'workspace'])
+    assert.deepEqual(await plans.get(owner, otherTaskId), otherPlan)
+  } finally { finishReading.resolve(); queue.stop(); await runtime.stopAll(); await rm(root, { recursive: true, force: true }) }
 })
 
 test('task retry with an empty paused queue drains follow-ups only after the recovered worker is disposed', async () => {
@@ -1549,6 +1582,191 @@ test('sending a new message after Turn 1 fails before creating a session starts 
     assert.equal(view.failed, null)
     assert.deepEqual(view.items, [])
   } finally {
+    queue.stop()
+    await runtime.stopAll()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('cancelling an active conversation turn cleans up context, clears startingRuns immediately, and runs the next message without queueing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'conversation-queue-after-cancel-'))
+  const workspace = join(root, 'workspace'), data = join(root, 'data')
+  await mkdir(workspace)
+  const owner = { memberId: 'member', enterpriseId: 'enterprise' }
+  const manager = new TaskManager(data), runs = new TaskRunStore(data)
+  await manager.initialize()
+  await manager.setCurrentUser(owner.memberId, owner.enterpriseId)
+  const employee = { subscriptionId: 'employee', modelId: 'model', gatewayUrl: 'http://unused' }
+  const task = await manager.createTask('cancel then send', '推荐适合电商新手尝试的家居收纳类商品', workspace, employee.subscriptionId)
+  const firstStarted = scriptJobDeferred<void>()
+  const firstRelease = scriptJobDeferred<void>()
+  const secondDone = scriptJobDeferred<void>()
+  const executedPrompts: string[] = []
+  const cleanupCalls: Array<{ partialText?: string; reason?: string }> = []
+  let retryCalls = 0
+  const runtime: TaskRuntime = new TaskRuntime({
+    taskManager: manager,
+    taskRunStore: runs,
+    userDataDir: data,
+    getTaskWorkspaceRoot: () => workspace,
+    resolveEmployee: () => employee,
+    authorizeEmployee: async () => employee,
+    getRefreshToken: () => 'fixture',
+    onAuthenticationRequired() {},
+    onEvent() {},
+    onApprovalRequest() {},
+    onConversationSettled: (id, runId) => queue.settled(id, runId),
+    createWorker: options => ({
+      async run(prompt) {
+        const clean = prompt.split('\n\n【', 1)[0]!
+        executedPrompts.push(clean)
+        if (options.context.runId === 'hello-after-cancel') {
+          await options.onEvent({
+            taskId: task.id,
+            runId: options.context.runId,
+            subscriptionId: options.context.subscriptionId,
+            type: 'text_delta',
+            sequence: 1,
+            occurredAt: Date.now(),
+            data: { text: '你好！有什么可以帮你？' },
+          })
+          secondDone.resolve()
+          return
+        }
+        await mkdir(options.context.sessionDir, { recursive: true })
+        const file = join(options.context.sessionDir, 'session.jsonl')
+        await writeFile(file, '{"type":"session","version":3,"id":"shared","timestamp":"2026-01-01T00:00:00.000Z","cwd":"."}\n')
+        await options.onSessionCreated?.({ sessionId: 'shared', sessionFile: file })
+        firstStarted.resolve()
+        await firstRelease.promise
+        throw new Error('Agent run was aborted.')
+      },
+      async abort() {
+        if (options.context.runId !== 'hello-after-cancel') firstRelease.resolve()
+      },
+      async preserveInterruptedTurnInContext(partialText, opts) {
+        cleanupCalls.push({ partialText, reason: opts?.reason })
+      },
+      async dispose() {},
+    }),
+  })
+  const queue: ConversationQueueService = new ConversationQueueService({
+    scope: { currentScope: () => manager.getCurrentUserScope() },
+    store: new ConversationQueueStore(data),
+    getTask: id => manager.getTask(id),
+    isBusy: id => runtime.hasConversationRun(id),
+    interruptCurrent: (id, runId, mode) => runtime.interruptConversation(id, runId, mode),
+    start: (id, entry, signal) => runtime.continueConversation(id, entry.prompt, { runId: entry.runId, signal }),
+    retry: async (id, signal) => {
+      retryCalls++
+      await runtime.retryTask(id, { conversation: true, signal })
+    },
+  })
+  try {
+    await runtime.executeTask(task.id, { conversation: true })
+    await firstStarted.promise
+
+    await queue.cancel(task.id, () => runtime.cancelTask(task.id, '用户终止了这项工作'), null)
+    // Cancel must clear startingRuns synchronously before returning so an immediate send is not misclassified as busy.
+    assert.equal(runtime.hasConversationRun(task.id), false)
+    assert.deepEqual(cleanupCalls, [{ partialText: undefined, reason: 'cancelled' }])
+
+    const sent = await queue.enqueue(task.id, { id: 'hello-after-cancel', prompt: '你好' }, async () => ({}))
+    assert.equal(sent.queued, false)
+    assert.deepEqual(sent.items, [])
+    assert.equal(sent.paused, false)
+
+    await secondDone.promise
+    await waitFor(async () => (await manager.getTask(task.id))?.status === 'completed' && !runtime.hasConversationRun(task.id))
+    assert.equal(retryCalls, 0)
+    assert.deepEqual(executedPrompts, ['推荐适合电商新手尝试的家居收纳类商品', '你好'])
+    const finalView = await queue.view(task.id)
+    assert.equal(finalView.paused, false)
+    assert.equal(finalView.failed, null)
+    assert.deepEqual(finalView.items, [])
+  } finally {
+    firstRelease.resolve()
+    queue.stop()
+    await runtime.stopAll()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('sending a new message after Turn 1 is cancelled before creating a session starts cleanly', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'conversation-queue-cancel-before-session-'))
+  const workspace = join(root, 'workspace'), data = join(root, 'data')
+  await mkdir(workspace)
+  const owner = { memberId: 'member', enterpriseId: 'enterprise' }
+  const manager = new TaskManager(data), runs = new TaskRunStore(data)
+  await manager.initialize()
+  await manager.setCurrentUser(owner.memberId, owner.enterpriseId)
+  const employee = { subscriptionId: 'employee', modelId: 'model', gatewayUrl: 'http://unused' }
+  const task = await manager.createTask('cancel before session', '首轮还没建会话就被终止', workspace, employee.subscriptionId)
+  const firstEntered = scriptJobDeferred<void>()
+  const firstRelease = scriptJobDeferred<void>()
+  const executedPrompts: string[] = []
+  const runtime: TaskRuntime = new TaskRuntime({
+    taskManager: manager,
+    taskRunStore: runs,
+    userDataDir: data,
+    getTaskWorkspaceRoot: () => workspace,
+    resolveEmployee: () => employee,
+    authorizeEmployee: async () => employee,
+    getRefreshToken: () => 'fixture',
+    onAuthenticationRequired() {},
+    onEvent() {},
+    onApprovalRequest() {},
+    onConversationSettled: (id, runId) => queue.settled(id, runId),
+    createWorker: options => ({
+      async run(prompt) {
+        const clean = prompt.split('\n\n【', 1)[0]!
+        executedPrompts.push(clean)
+        if (options.context.runId !== 'fresh-after-cancel') {
+          firstEntered.resolve()
+          await firstRelease.promise
+          throw new Error('Task execution cancelled.')
+        }
+        await mkdir(options.context.sessionDir, { recursive: true })
+        const file = join(options.context.sessionDir, 'session.jsonl')
+        await writeFile(file, '{"type":"session","version":3,"id":"fresh","timestamp":"2026-01-01T00:00:00.000Z","cwd":"."}\n')
+        await options.onSessionCreated?.({ sessionId: 'fresh', sessionFile: file })
+        await options.onEvent({
+          taskId: task.id,
+          runId: options.context.runId,
+          subscriptionId: options.context.subscriptionId,
+          type: 'text_delta',
+          sequence: 1,
+          occurredAt: Date.now(),
+          data: { text: '你好，已正常开始新对话。' },
+        })
+      },
+      async abort() {
+        if (options.context.runId !== 'fresh-after-cancel') firstRelease.resolve()
+      },
+      async dispose() {},
+    }),
+  })
+  const queue: ConversationQueueService = new ConversationQueueService({
+    scope: { currentScope: () => manager.getCurrentUserScope() },
+    store: new ConversationQueueStore(data),
+    getTask: id => manager.getTask(id),
+    isBusy: id => runtime.hasConversationRun(id),
+    interruptCurrent: (id, runId, mode) => runtime.interruptConversation(id, runId, mode),
+    start: (id, entry, signal) => runtime.continueConversation(id, entry.prompt, { runId: entry.runId, signal }),
+    retry: (id, signal) => runtime.retryTask(id, { conversation: true, signal }),
+  })
+  try {
+    await runtime.executeTask(task.id, { conversation: true })
+    await firstEntered.promise
+    await queue.cancel(task.id, () => runtime.cancelTask(task.id, '用户终止了这项工作'), null)
+
+    const sent = await queue.enqueue(task.id, { id: 'fresh-after-cancel', prompt: '你好' }, async () => ({}))
+    assert.equal(sent.queued, false)
+    assert.deepEqual(sent.items, [])
+    await waitFor(async () => (await manager.getTask(task.id))?.status === 'completed' && !runtime.hasConversationRun(task.id))
+    assert.deepEqual(executedPrompts, ['首轮还没建会话就被终止', '你好'])
+  } finally {
+    firstRelease.resolve()
     queue.stop()
     await runtime.stopAll()
     await rm(root, { recursive: true, force: true })

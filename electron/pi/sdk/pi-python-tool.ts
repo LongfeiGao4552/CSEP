@@ -8,7 +8,7 @@ import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../../src/shared/python
 import { NATIVE_EXECUTION_FIXTURE_OPERATIONS, type NativeExecutionFixture } from '../../domain/native-execution-fixture'
 import { redactText } from '../../common/redact'
 import { logger } from '../../common/logger'
-import { boundOriginal, canRequestManagedFileWrite, externalFileCandidate, isManagedReadException, managedFilePath, managedPythonOutputPath, managedWriteTarget } from '../../../pi-extension/guard'
+import { boundOriginal, canRequestManagedFileWrite, managedFilePath, managedPythonOutputPath, managedReadPath, managedWriteTarget } from '../../../pi-extension/guard'
 import { prepareOfficeInputBytes } from '../../runtime/original-document-formats'
 import { PYTHON_CODE_LIMIT, PYTHON_FILE_LIMIT, PYTHON_TIMEOUT_SECONDS, pythonGuestFilename, readPythonFile, runPython } from '../../runtime/python-runtime'
 import type { PythonResult } from '../../runtime/python-runtime'
@@ -239,19 +239,7 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
             continue
           }
           const activePolicy = policy!
-          let path = managedFilePath(file.path, activePolicy)
-          if (!path && isManagedReadException(file.path, activePolicy)) {
-            const candidate = resolve(cwd, file.path)
-            const canonical = await realpath(candidate)
-            if (isManagedReadException(canonical, activePolicy) && await realpath(candidate) === canonical) path = canonical
-          }
-          if (!path) {
-            const candidate = externalFileCandidate(file.path, activePolicy)
-            if (candidate && managedFilePath(candidate, { ...activePolicy, fileAccess: 'local' }) && (await lstat(candidate)).isFile() &&
-              await config.authorizeTool({ toolName: 'file_select_original', input: { path: candidate } })) {
-              path = managedFilePath(candidate, { ...activePolicy, fileAccess: 'local' })
-            }
-          }
+          const path = managedReadPath(file.path, activePolicy, 'file')
           signal?.throwIfAborted()
           if (!path) throw new Error(`${language} input was denied by task policy.`)
           const extension = extname(activePolicy.attachmentNamesByPath?.get(path) ?? path).toLowerCase()
@@ -310,7 +298,7 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
           if (await realpath(config.workspaceDir) !== cwd) throw new Error('The task workspace changed before saving.')
           response.content.push({ type: 'text', text: await original.replace(binaryFile, purpose) })
         }
-        if (policy?.unattended && exported.error?.code === 'OUTPUT_CONFLICT') {
+        if (policy?.unattended && !config.scheduledBackupDirectory && exported.error?.code === 'OUTPUT_CONFLICT') {
           await config.reportPolicyEvent?.('tool_call_blocked', { reason: 'scheduled-file-exists' })
         }
         return response
@@ -397,6 +385,7 @@ async function prepareExport(config: PiAgentSessionConfig, workspace: string, id
   const pythonStateDir = config.pythonExportStateDir ?? join(config.agentDir, 'python-exports')
   const stateDir = toolName === RUN_PYTHON_TOOL ? pythonStateDir : join(dirname(pythonStateDir), 'powershell-exports')
   const store = await openPythonExport({ workspace, stateDir, callId: key, target: candidate, signal, assertCurrent,
+    scheduledBackupDirectory: policy.unattended ? config.scheduledBackupDirectory : undefined,
     single: output && { guestName: output.name, external }, validateDirectory, validateFile, register: config.registerWrittenFile,
     requireExisting: !!binding || external && existingExternal,
     requirePrivateStage: external && existingExternal && policy.fileAccess !== 'local',

@@ -13,6 +13,7 @@ import type { PiAgentSessionConfig } from './pi-agent-runtime'
 import { readManagedFileContents } from './pi-managed-read-tools'
 import { isSpreadsheetFormat, spreadsheetFormats } from '../../../src/shared/document-formats'
 import { ATTACHMENT_DOCUMENT_PARSE_MAX_BYTES } from '../../domain/attachment-extraction'
+import { replaceScheduledFile } from '../../data/scheduled-file-backup'
 
 const unsupportedFormat = 'Write and edit only support UTF-8 text formats. Use run_python to save binary files.'
 const unsupportedNul = 'Text patches do not support NUL characters. Use write to replace the full text.'
@@ -48,6 +49,7 @@ export function managedFileTools(sdk: PiFileSdk, config: PiAgentSessionConfig,
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   const created = new Map<string, { dev: bigint; ino: bigint }>()
   const pendingCreates = new Map<string, { bytes: Buffer; result: ReturnType<typeof create> }>()
+  const scheduledBackupDirectory = policy.unattended ? config.scheduledBackupDirectory : undefined
   const workspace = config.isolatedWorkspace
   const access = (input: string, selected = false, tool: 'write' | 'edit' = 'write') => {
     const decision = managedFileWriteAccess(input, policy, { tool, allowSinglePathApproval: selected,
@@ -87,6 +89,19 @@ export function managedFileTools(sdk: PiFileSdk, config: PiAgentSessionConfig,
       })
     }
   }
+  const publishScheduled = async (path: string, bytes: Buffer, check: () => unknown | Promise<unknown>, expected?: Awaited<ReturnType<typeof inspect>>['info']) => {
+    await check()
+    await mkdir(dirname(path), { recursive: true })
+    await check()
+    const temporary = join(dirname(path), `.csep-write-${randomUUID()}.tmp`)
+    const handle = await open(temporary, 'wx', 0o600)
+    try {
+      try { await handle.writeFile(bytes); await handle.sync() } finally { await handle.close() }
+      const info = await replaceScheduledFile({ backupDirectory: scheduledBackupDirectory!, target: path, staged: temporary,
+        expected, assertCurrent: check })
+      await register(path, bytes, info)
+    } finally { await unlink(temporary).catch(() => undefined) }
+  }
   const create = async (path: string, bytes: Buffer, signal: AbortSignal | undefined, external = false) => {
     signal?.throwIfAborted()
     config.isolatedWorkspace?.assertCurrent()
@@ -115,6 +130,15 @@ export function managedFileTools(sdk: PiFileSdk, config: PiAgentSessionConfig,
   const write = async (input: string, value: string, signal: AbortSignal | undefined, selected: boolean, expected?: Awaited<ReturnType<typeof read>>, approvedExternalEdit = false, tool: 'write' | 'edit' = 'write') => {
     const { path, requiresApproval } = access(input, selected, tool)
     const bytes = textBytes(value)
+    if (scheduledBackupDirectory && !requiresApproval) {
+      await publishScheduled(path, bytes, () => {
+        signal?.throwIfAborted()
+        workspace?.assertCurrent()
+        config.assertToolCurrent?.()
+        if (safe(input, selected, tool) !== path) throw new Error('Output path changed.')
+      }, expected?.info)
+      return path
+    }
     // Keep unattended writes create-only unless explicitly editing a permitted external original.
     const createOnly = policy.unattended && !(tool === 'edit' && policy.fileAccess === 'local' && !managedFilePath(path, { ...policy, fileAccess: 'workspace' }, true))
     const conflict = async (): Promise<never> => {
@@ -268,14 +292,19 @@ export function managedFileTools(sdk: PiFileSdk, config: PiAgentSessionConfig,
           !(isManagedReadException(source, policy) && await realpath(resolve(config.workspaceDir, source)) === sourcePath)) throw new Error('Source file access denied by task policy.')
       }
       await check()
-      try { await lstat(path); throw new Error('A file already exists at the destination. Choose a new filename.') }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      if (!scheduledBackupDirectory || requiresApproval) {
+        try { await lstat(path); throw new Error('A file already exists at the destination. Choose a new filename.') }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      }
       if (requiresApproval && !await config.authorizeTool({ toolName: 'file_save_as', input: { path } })) throw new Error('Spreadsheet conversion was not approved.')
       await check()
       const bytes = await readManagedFileContents(sourcePath, ATTACHMENT_DOCUMENT_PARSE_MAX_BYTES, true)
       await check()
       const output = Buffer.from(await config.convertSpreadsheet!(bytes, format, signal))
       await check()
+      if (scheduledBackupDirectory && !requiresApproval) {
+        await publishScheduled(path, output, check)
+      } else {
       if (!external) await mkdir(dirname(path), { recursive: true })
       if (await realpath(dirname(path)) !== dirname(path)) throw new Error('Output folder changed.')
       const temporary = join(dirname(path), `.csep-spreadsheet-${randomUUID()}.tmp`)
@@ -288,6 +317,7 @@ export function managedFileTools(sdk: PiFileSdk, config: PiAgentSessionConfig,
         await link(temporary, path)
       } finally { await unlink(temporary).catch(() => undefined) }
       await register(path, output, info)
+      }
       return { content: [{ type: 'text' as const, text: JSON.stringify({ path, sourceFormat: format, format: 'xlsx', warning: 'VISIBLE_DATA_COPY_FORMULAS_AND_STYLING_MAY_BE_LOST' }) }], details: undefined }
     },
   })
@@ -313,12 +343,17 @@ export function managedFileTools(sdk: PiFileSdk, config: PiAgentSessionConfig,
         if (safe(requested, external) !== path) throw new Error('Output path changed.')
       }
       check()
-      try { await lstat(path); throw new Error('A file already exists at the PDF destination. Choose a new filename.') }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      if (!scheduledBackupDirectory || requiresApproval) {
+        try { await lstat(path); throw new Error('A file already exists at the PDF destination. Choose a new filename.') }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      }
       if (requiresApproval && !await config.authorizeTool({ toolName: 'file_save_as', input: { path } })) throw new Error('PDF export was not approved.')
       check()
       const { bytes, pages } = await renderPdf(markdown, basename(path, extname(path)), signal)
       check()
+      if (scheduledBackupDirectory && !requiresApproval) {
+        await publishScheduled(path, bytes, check)
+      } else {
       if (!external) await mkdir(dirname(path), { recursive: true })
       if (await realpath(dirname(path)) !== dirname(path)) throw new Error('Output folder changed.')
       const temporary = join(dirname(path), `.csep-pdf-${randomUUID()}.tmp`)
@@ -335,6 +370,7 @@ export function managedFileTools(sdk: PiFileSdk, config: PiAgentSessionConfig,
         }
       } finally { await unlink(temporary).catch(() => undefined) }
       await register(path, bytes, info)
+      }
       return { content: [{ type: 'text' as const, text: JSON.stringify({ path, pages }) }], details: undefined }
     },
   })

@@ -6,12 +6,41 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { Browser } from 'playwright-core'
 import { z } from 'zod'
-import { workspaceExtension } from './pi-workspace-extension'
-import type { BrowserPageAction, BrowserWorkspacePage } from '../../domain/browser-workspace'
+import type { BrowserWorkspacePage } from '../../domain/browser-workspace'
 
 const localRequire = createRequire(import.meta.url)
 const marksSchema = z.array(z.object({ index: z.number().int().min(0).max(179), x: z.number().int(), y: z.number().int(),
   left: z.number().int(), top: z.number().int() })).max(180)
+
+// Scale a native viewport capture to CSS pixels and mask editable/embedded regions in memory.
+export async function maskWorkspaceImage(
+  png: Buffer,
+  viewport: { width: number; height: number },
+  masks: ReadonlyArray<{ x: number; y: number; width: number; height: number }>,
+): Promise<Buffer | undefined> {
+  const width = Math.round(viewport.width)
+  const height = Math.round(viewport.height)
+  if (width <= 0 || height <= 0 || width * height > 12_000_000) return
+  const { createCanvas, loadImage } = localRequire('@napi-rs/canvas') as typeof import('@napi-rs/canvas')
+  const source = await loadImage(png)
+  if (source.width <= 0 || source.height <= 0) return
+  const canvas = createCanvas(width, height)
+  const ctx = canvas.getContext('2d')
+  ctx.drawImage(source, 0, 0, width, height)
+  if (masks.length) {
+    ctx.fillStyle = '#303030'
+    for (const mask of masks) {
+      const x = Math.max(0, Math.min(width, mask.x))
+      const y = Math.max(0, Math.min(height, mask.y))
+      const w = Math.max(0, Math.min(width - x, mask.width))
+      const h = Math.max(0, Math.min(height - y, mask.height))
+      if (w > 0 && h > 0) ctx.fillRect(x, y, w, h)
+    }
+  }
+  const bytes = canvas.toBuffer('image/jpeg', 85)
+  if (bytes.length <= 2 * 1024 * 1024) return bytes
+  return undefined
+}
 
 // Draw on the masked JPEG only. No overlay or reference IDs are exposed to the website.
 export async function markWorkspaceImage(image: Buffer, positions: unknown, refs: string[]) {
@@ -55,7 +84,6 @@ export interface WorkspaceMcp {
   suspend?(): boolean
   resume?(signal: AbortSignal): boolean
   visualSnapshot(): Promise<Buffer>
-  extension(input: Extract<BrowserPageAction, { action: 'scroll' | 'extract' }>): Promise<unknown>
   call(action: Action, input?: Record<string, unknown>): Promise<z.output<typeof response>['content']>
   close(): Promise<void>
 }
@@ -110,16 +138,6 @@ export async function openWorkspaceMcp(host: BrowserWorkspacePage, signal: Abort
           mask: [page.locator('input, textarea, select, [contenteditable], [role=textbox], iframe, frame, object, embed')],
           maskColor: '#303030',
         })
-      },
-      async extension(input) {
-        signal.throwIfAborted()
-        const result = response.parse(await client.callTool({ name: 'browser_evaluate',
-          arguments: { function: workspaceExtension(input) } }, undefined, { signal }))
-        const block = result.content.find(item => item.type === 'text')
-        if (result.isError || !block) throw new Error('Page operation failed')
-        const payload = block.text.split('### Result\n')[1]?.split('\n### ')[0]
-        if (!payload) throw new Error('Missing result')
-        return JSON.parse(payload) as unknown
       },
       async call(action, input = {}) {
         signal.throwIfAborted()
@@ -177,7 +195,7 @@ export class WorkspaceMcpSession {
     const { id, mcp } = this.active
     if (control === undefined || !page || page.id !== id || !mcp.suspend?.()) return this.reset()
     this.active = undefined
-    const timer = setTimeout(() => { void this.clearIdle() }, 45_000)
+    const timer = setTimeout(() => { void this.clearIdle() }, 10_000)
     timer.unref()
     this.idle = { id, revision: page.revision, control, mcp, timer }
   }

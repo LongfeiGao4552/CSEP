@@ -27,6 +27,7 @@ import { withComposerConnector } from '../../features/enterprise/composer-connec
 import { hasConversationInput } from '../../features/enterprise/conversation-input';
 import { ContextUsageIndicator } from '../workspace/ContextUsageIndicator';
 import { ModelSelector } from './ModelSelector';
+import { RunPermissionSelect } from './arrange/RunSettingsDrawer';
 import { ConversationEmployeePicker } from './ConversationEmployeePicker';
 import { mediaRetryNotice, type MediaRetryState } from '../../shared/media-retry';
 import { FileAttachmentTarget, type AddFileToConversation } from '../workspace/file-menu-actions';
@@ -187,7 +188,8 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
   const pendingEmployeeId = workspace.pendingEmployeeId(work.id);
   const switchingEmployee = !!pendingEmployeeId;
   const switchingModel = workspace.isSwitchingModel(work.id);
-  const configurationPending = switchingEmployee || switchingModel;
+  const switchingPermission = !!work.conversationPermission && workspace.isSwitchingPermission(work.id);
+  const configurationPending = switchingEmployee || switchingModel || switchingPermission;
   const conversationBusy = workspace.busy || configurationPending;
   const draft = savedSession.draft;
   const setDraft = useCallback((update: SetStateAction<string>) => {
@@ -256,11 +258,12 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
   const models = modelEmployeeId === GENERAL_ASSISTANT_ID
     ? wechatModels ?? generalAssistant(workspace.myEmployees.filter(item => item.availability !== 'unavailable')).allowedModels
     : workspace.myEmployees.find(item => item.id === modelEmployeeId)?.allowedModels ?? [];
-  const configurationLocked = workspace.busy || sending || queued.busy || isReplying || queued.queue.items.length > 0 || !!queued.queue.failed || !!work.scheduledOrigin;
+  const configurationLocked = workspace.busy || sending || queued.busy || isReplying || queued.queue.items.length > 0 || !!queued.queue.failed || !!work.scheduledOrigin || switchingPermission;
   const hasStreamingReply = work.messages.some(message => message.id === `${work.id}-streaming`);
   const blockedRetry = !skipped && !isSwitching && mediaRetryState !== 'clear' && (!!queued.queue.failed || work.status === 'failed' || work.status === 'paused');
   const canSkip = blockedRetry && mediaRetryState !== 'checking' && !!queued.queue.skipToken && !isReplying;
-  const statusText = switchingEmployee ? switchingModel ? '正在切换伙伴和模型…' : '正在切换伙伴…'
+  const statusText = switchingPermission ? '正在更改会话权限…'
+    : switchingEmployee ? switchingModel ? '正在切换伙伴和模型…' : '正在切换伙伴…'
     : switchingModel ? '正在切换模型…'
     : isSwitching ? '正在切换处理新消息…'
     : skipped && !isReplying ? (queued.queue.paused ? '未完成的请求已跳过，新消息队列已暂停' : '已跳过未完成的请求，可以发送新消息')
@@ -448,9 +451,15 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
           {hasNewContent ? <button type="button" className="ent-btn sm ent-new-content" onClick={scrollToLatest}>
             <ArrowDown size={14} aria-hidden />有新内容，回到最新
           </button> : null}
-          <p className="ent-conversation-status" role="status">
-            {isReplying ? <span className="ent-reply-dot" aria-hidden /> : null}{statusText}
-          </p>
+          <div className="ent-conversation-status-row">
+            <p className="ent-conversation-status" role="status">
+              {isReplying ? <span className="ent-reply-dot" aria-hidden /> : null}{statusText}
+            </p>
+            {work.conversationPermission ? <RunPermissionSelect conversation {...work.conversationPermission}
+              disabled={configurationLocked || configurationPending}
+              disabledHint={configurationPending ? '正在更新会话设置' : '请等待当前回复和排队消息处理完毕后再修改会话权限'}
+              onChange={preset => void workspace.switchPermission(work.id, preset)} /> : null}
+          </div>
           {canSkip ? <button type="button" className="ent-btn sm ent-conversation-skip" disabled={queued.busy || conversationBusy || sending} onClick={() => void queued.skip()}><SkipForward size={13} aria-hidden />跳过本轮，继续对话</button> : null}
           {unstarted ? <button type="button" className="ent-btn sm" disabled={queued.busy || conversationBusy} onClick={() => void queued.resume()}>开始执行</button> : null}
           {work.scheduledFollowup && <ScheduledFollowupPrompts draft={draft} rerunDisabled={rerunDisabled || isReplying || queued.queue.paused || work.status === 'paused'}
@@ -479,7 +488,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
               onReorder={queued.reorder}
               onResume={queued.resume}
               onRecover={queued.recover}
-              onStopWork={() => void workspace.stopWork(work.id, '用户终止了这项工作')}
+              onStopWork={() => void workspace.stopWork(work.id, '用户终止了这项工作').then(() => queued.refresh())}
             />
             <AttachmentDropZone className="ent-ask" composerId={composerId} disabled={workspace.busy || sending || speech.busy || attachmentsBusy || mention.pending || !attachmentSession}>
           <div className="ent-composer-attachments" ref={setAttachmentListContainer} />
@@ -525,14 +534,13 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
                     />
                   ) : null}
                   <KnowledgeSelector value={knowledge} onChange={setKnowledge} disabled={workspace.busy || sending} scopeKey={workspace.attachmentScopeKey} />
-                  {work.kind === 'conversation' ? <ModelSelector models={models} value={work.modelId ?? ''} title={configurationLocked ? '请等待当前回复和排队消息处理完毕后切换模型' : switchingEmployee ? '选择新伙伴的模型，伙伴切换完成后生效' : work.modelId || '选择模型'} allowEmpty={false} disabled={configurationLocked || switchingModel} onChange={modelId => { if (switchingEmployee || modelId !== work.modelId) void workspace.switchModel(work.id, modelId); }} /> : null}
-                  {modelFeedback}
+                  {work.kind === 'conversation' ? <ModelSelector models={models} value={work.modelId ?? ''} title={configurationLocked ? '请等待当前回复和排队消息处理完毕后切换模型' : switchingEmployee ? '选择新伙伴的模型，伙伴切换完成后生效' : work.modelId || '选择模型'} allowEmpty={false} showCompactIcon disabled={configurationLocked || switchingModel} onChange={modelId => { if (switchingEmployee || modelId !== work.modelId) void workspace.switchModel(work.id, modelId); }} /> : null}
                 </div>
                 <div className="ent-ask-actions">
                   {over || (!hasInitialInput && !work.lastRunId && !isReplying && queued.queue.items.length === 0) ? null : (
-                    <button type="button" className="ent-ask-stop" disabled={conversationBusy} onClick={() => { void workspace.stopWork(work.id, '用户终止了这项工作'); }}>
+                    <button type="button" className="ent-ask-stop" aria-label="终止" title="终止" disabled={conversationBusy} onClick={() => { void workspace.stopWork(work.id, '用户终止了这项工作').then(() => queued.refresh()); }}>
                       <StopCircle size={13} aria-hidden />
-                      终止
+                      <span>终止</span>
                     </button>
                   )}
                   <ContextUsageIndicator taskId={work.id} scopeKey={workspace.attachmentScopeKey} />
@@ -542,6 +550,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
                   </button>
                 </div>
               </div>
+              {modelFeedback ? <div className="ent-ask-model-feedback">{modelFeedback}</div> : null}
           </AttachmentDropZone>
           </div>
         </div>
