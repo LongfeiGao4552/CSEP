@@ -218,50 +218,26 @@
 .ent-shell.dark { background: var(--work-canvas); }
 .ent-shell.dark .ent-shell-main { background: var(--work-canvas); }
 
-/* 内容区域滚动容器 - 添加最大宽度约束 */
+/* 内容区域滚动容器：始终撑满工作区宽度，滚动条贴合窗口右缘 */
 .ent-scroll {
   min-height: 0;
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
-  max-width: 1600px;
-  margin: 0 auto;
   width: 100%;
+  max-width: none;
+  margin: 0;
   background: transparent;
 }
 
-/* 首页需要更宽的空间展示伙伴墙 */
-.ent-scroll-home {
-  max-width: 1800px;
-}
-
-/* 不需要约束的页面（全宽展示）*/
-.ent-scroll-no-overflow {
-  max-width: none;
-}
-
-/* 安排工作页面保持原有布局 */
-.ent-scroll-arrange {
-  max-width: none;
-}
-
-/* 详情页使用较窄的阅读宽度 */
+.ent-scroll-home,
+.ent-scroll-no-overflow,
+.ent-scroll-arrange,
 .ent-scroll-detail {
-  max-width: 1200px;
+  max-width: none;
 }
 
-/* 超宽屏优化 */
-@media (min-width: 2560px) {
-  .ent-scroll {
-    max-width: 1800px;
-  }
-
-  .ent-scroll-home {
-    max-width: 2000px;
-  }
-}
-
-.ent-page { width: min(1180px, 100%); margin: 0 auto; padding: 22px 28px 32px; }
+.ent-page { width: 100%; max-width: none; margin: 0; padding: 22px 28px 32px; }
 .ent-page.wide { width: 100%; max-width: none; }
 
 /*
@@ -1653,7 +1629,7 @@
 /* ── 组织架构 ───────────────────────────────────────────────────────── */
 
 /* 组织页把样板图的「关系图 + 详情」结构接到当前客户端的伙伴模型上。 */
-.ent-organization { width: 100%; max-width: 1440px; padding-top: 20px; }
+.ent-organization { width: 100%; max-width: none; padding-top: 20px; }
 .org-page-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 15px; }
 .org-page-heading h1 { margin: 3px 0 4px; color: var(--ent-ink); font-size: var(--ent-fs-display); font-weight: 600; line-height: 1.25; }
 .org-page-heading p { margin: 0; color: var(--ent-ink-3); font-size: var(--ent-fs-body); line-height: 1.6; }
@@ -1769,7 +1745,7 @@
 }
 
 /* 组织架构的新数据层：企业是根节点，碳基伙伴是第一层成员。 */
-.ent-organization { width: 100%; max-width: 1440px; padding-top: 16px; }
+.ent-organization { width: 100%; max-width: none; padding-top: 16px; }
 .org-page-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .org-demo-badge { margin-top: 0; }
 .org-layout { grid-template-columns: minmax(0, 1.7fr) minmax(290px, .85fr); min-height: min(620px, calc(100dvh - 142px)); }
@@ -1866,7 +1842,7 @@
 /* 覆盖上面的旧分支样式：整页固定、只在树区域内部滚动、右侧 Drawer 按需滑入。 */
 .ent-organization {
   width: 100%;
-  max-width: 1440px;
+  max-width: none;
   padding-top: 18px;
   padding-bottom: 18px;
 }

@@ -16,7 +16,7 @@ import { GENERAL_ASSISTANT_ID } from './general-assistant'
 import type { ElectronAPI } from '../../shared/ipc'
 import type { ArrangementPermissionPreset, ArrangementPlanSnapshot, TaskReadView } from '../../shared/types'
 
-function mountWorkspace(cancelTask: (id: string, reason: string) => Promise<{ success: boolean; error?: { message: string } }> = async () => ({ success: true }), api: Partial<ElectronAPI> = {}, defaultModelId = '', permission?: { preset: ArrangementPermissionPreset; confirm?: (input: FeedbackConfirmation) => Promise<boolean> }, localStorage?: Pick<Storage, 'getItem' | 'setItem'>) {
+function mountWorkspace(cancelTask: (id: string, reason: string) => Promise<{ success: boolean; error?: { message: string } }> = async () => ({ success: true }), api: Partial<ElectronAPI> = {}, defaultModelId = '', permission?: { preset: ArrangementPermissionPreset; confirm?: (input: FeedbackConfirmation) => Promise<boolean> }, localStorage?: Pick<Storage, 'getItem' | 'setItem'>, ensureConnected: (text: string) => true | Promise<boolean> = () => true) {
   const confirmations: unknown[] = []
   const failures: unknown[] = []
   const notices: Array<{ message: string; tone: string }> = []
@@ -85,7 +85,7 @@ function mountWorkspace(cancelTask: (id: string, reason: string) => Promise<{ su
   compileFunction(compiled, ['require', 'module', 'exports', 'window'], { filename })(
     (id: string) => Reflect.get(imports, id) ?? {}, module, module.exports, { electronAPI: { cancelTask, getArrangementPlan: async () => ({ success: true, plan: null }), ...api }, localStorage })
   const hook = (module.exports as typeof import('./useEnterpriseWorkspace')).useEnterpriseWorkspace
-  const render = () => { cursor = 0; return hook({ userId: 'user', userName: 'User', enterpriseId: 'ent', enterpriseName: 'Enterprise', instances: [], employeeStatuses: [], defaultModelId, defaultConversationPermission: permission?.preset }) }
+  const render = () => { cursor = 0; return hook({ ensureConnected, userId: 'user', userName: 'User', enterpriseId: 'ent', enterpriseName: 'Enterprise', instances: [], employeeStatuses: [], defaultModelId, defaultConversationPermission: permission?.preset }) }
   return { render, confirmations, failures, notices }
 }
 
@@ -546,4 +546,25 @@ test('an idle additional message succeeds without a queued notice', async () => 
   assert.equal(await ui.render().sendMessage('task', '立即执行'), true)
   assert.deepEqual(ui.notices, [])
   assert.deepEqual(ui.failures, [])
+})
+
+test('a pending connector pauses the original message and cancellation prevents submission', async () => {
+  const sent: string[] = []
+  let resume!: (ready: boolean) => void
+  const ui = mountWorkspace(undefined, {
+    async continueTask(input) { sent.push(input.prompt); return { success: true } },
+  }, '', undefined, undefined, text => {
+    assert.equal(text, '用钉钉发消息')
+    return new Promise<boolean>(resolve => { resume = resolve })
+  })
+  const workspace = ui.render()
+  const canceled = workspace.sendMessage('task', '用钉钉发消息')
+  resume(false)
+  assert.equal(await canceled, false)
+  const pending = workspace.sendMessage('task', '用钉钉发消息')
+  assert.deepEqual(sent, [])
+  resume(true)
+  resume(true)
+  assert.equal(await pending, true)
+  assert.deepEqual(sent, ['用钉钉发消息'])
 })

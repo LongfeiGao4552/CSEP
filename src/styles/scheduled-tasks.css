@@ -1,6 +1,6 @@
 @import './scheduled-task-board.css';
 
-.ent-scheduled { max-width: 1160px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; color: var(--ent-ink); }
+.ent-scheduled { width: 100%; max-width: none; margin: 0; display: flex; flex-direction: column; gap: 22px; color: var(--ent-ink); }
 .ent-scheduled > button { align-self: flex-start; }
 .ent-scheduled h2 { margin: 0; font-size: 21px; font-weight: 650; }
 .ent-scheduled h2 small, .ent-scheduled h3 small { color: var(--ent-ink-3); font-size: 12px; font-weight: 400; margin-left: 8px; }

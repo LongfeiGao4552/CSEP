@@ -43,8 +43,9 @@ const server = createServer((request, response) => {
   if (request.url === '/next' || request.url === '/next?ref=canonical') return response.end('<title>Next page</title><h1>Second page</h1>')
   if (request.url === '/qr') return response.end('<main>扫码登录</main>')
   if (request.url === '/auth-error') return response.end('<main>登录异常，请返回后重试</main>')
-  if (request.url === '/cross-site') return response.writeHead(302, { Location: 'https://example.org/elsewhere' }).end()
+  if (request.url === '/cross-site') return response.writeHead(302, { Location: 'http://127.0.0.1:1/rejected' }).end()
   if (request.url === '/canonical') return response.writeHead(302, { Location: '/next?ref=canonical' }).end()
+  if (request.url === '/js-redirect') return response.end('<script>location.replace("/next")</script>')
   if (request.url === '/data') return response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"sample":42}')
   if (request.url === '/download') {
     response.setHeader('Content-Type', 'text/plain; charset=utf-8')
@@ -165,7 +166,25 @@ try {
             { routes: [...browserWorkspaceRoutes, ...fixtureRoutes], listeners: [...browserWorkspaceListeners, approve] })
           const browserOwner = new SharedBrowserOwner()
           let failAfterType = false
-          const runtime = await browserOwner.acquire('chat', async () => createEmbeddedBrowserRuntime(host.agent(owner, 'chat'), detection => approvals.request({
+          const wrapPage = page => page && new Proxy(page, {
+            get(target, prop, receiver) {
+              if (prop === 'interact' && target.interact) {
+                return async (input, signal) => {
+                  const result = await target.interact(input, signal)
+                  if (input.action === 'type' && failAfterType) {
+                    failAfterType = false
+                    throw new Error('Lost input acknowledgement')
+                  }
+                  return result
+                }
+              }
+              const value = Reflect.get(target, prop, receiver)
+              return typeof value === 'function' ? value.bind(target) : value
+            },
+          })
+          const chatAgent = host.agent(owner, 'chat')
+          const wrappedChatAgent = { ...chatAgent, current: () => wrapPage(chatAgent.current()), open: () => wrapPage(chatAgent.open()) }
+          const runtime = await browserOwner.acquire('chat', async () => createEmbeddedBrowserRuntime(wrappedChatAgent, detection => approvals.request({
             taskId: 'chat', runId: 'test', subscriptionId: 'test', toolName: 'mcp__playwright__browser_set_mode',
             input: { operation: 'manual-handoff', embedded: true, autoDetect: !!detection?.waitForCompletion },
           }, detection), { path: join(__dirname, 'outputs'), taskId: 'chat' }, async (page, signal) => {
@@ -247,6 +266,16 @@ try {
               if (handoff) browser.reveal(true)
               this.finishTurn()
               return browser.state()
+            },
+            completeTurnAfterHandoff() {
+              const browser = host.agent(owner, 'chat')
+              browser.reveal(true)
+              browser.finishHandoff()
+              this.finishTurn()
+              return browser.state()
+            },
+            closePageFromScript() {
+              return nativeView()?.webContents.executeJavaScript('window.close()')
             },
             async confirmWebsite() {
               const browser = host.agent(owner, 'chat')
@@ -397,7 +426,8 @@ try {
               const contents = nativeView()?.webContents
               const { sandbox, contextIsolation, nodeIntegration, webSecurity, preload } = contents?.getLastWebPreferences() ?? {}
               return { sandbox, contextIsolation, nodeIntegration, webSecurity, preload: !!preload,
-                webRTC: contents?.getWebRTCIPHandlingPolicy() }
+                webRTC: contents?.getWebRTCIPHandlingPolicy(),
+                userAgent: contents?.getUserAgent() }
             },
             isolated: () => host.agent({ ...owner, memberId: 'b' }, 'chat').state(),
             clear: () => host.clear(),
@@ -427,7 +457,7 @@ try {
         steps: [], deliverables: [], timeline: [], messages: [], activities: [], participants: [],
         sharedContext: { goal: '读取测试网页', confirmedInputs: [], previousResults: [], userNotes: [] },
       }
-      const workspace = { works: [work, { ...work, id: 'other', title: '新对话' }], employees: [], myEmployees: [], busy: false, canGoBack: false, attachmentScopeKey: 'fixture' }
+      const workspace = { works: [work, { ...work, id: 'other', title: '新对话' }], employees: [], myEmployees: [], busy: false, canGoBack: false, attachmentScopeKey: 'fixture', pendingEmployeeId: () => undefined, isSwitchingModel: () => false }
       function LoginFixture() {
         const taskId = 'schedule-login-fixture'
         const browser = useBrowserWorkspace(taskId)
@@ -643,9 +673,12 @@ try {
   assert.equal(retained.tabs.length, 1, 'manual tab survives a completed browser turn')
   await waitAttached(true)
   process.stdout.write('PASS: completed turns close AI tabs and preserve manual tabs\n')
-  assert.deepEqual(await electron.evaluate(() => globalThis.browserTest.security()), {
+  const security = await electron.evaluate(() => globalThis.browserTest.security())
+  assert.match(security.userAgent, /Chrome\/\d+/)
+  assert.doesNotMatch(security.userAgent, /Electron\/|longsilicon\/|元机AI\//i)
+  assert.deepEqual({ ...security, userAgent: undefined }, {
     sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, preload: false,
-    webRTC: 'disable_non_proxied_udp',
+    webRTC: 'disable_non_proxied_udp', userAgent: undefined,
   })
   const divider = app.getByRole('separator', { name: '调整浏览器宽度' })
   const initialWidth = (await panel.boundingBox()).width
@@ -713,9 +746,13 @@ try {
   await panel.getByRole('button', { name: '暂停并接管' }).waitFor()
   assert.ok(await pointer(), 'resume restores the pointer before the next call')
   assert.equal((await tool('snapshot')).details.isError, false)
-  const screenshot = await tool('take_screenshot')
+  const unnamedShot = await tool('take_screenshot')
+  assert.equal(unnamedShot.details.notExecuted, true, 'unnamed intermediate screenshot is blocked')
+  const screenshot = await tool('take_screenshot', { filename: '首页截图.png' })
   assert.equal(screenshot.details.isError, false, screenshot.content[0].text)
   assert.equal(screenshot.browserImage, undefined)
+  assert.equal(JSON.parse(screenshot.content[0].text).path, '成果/chat/首页截图.png')
+  assert.equal((await readdir(join(fixture, 'outputs', '成果', 'chat'))).includes('网页截图'), false)
   const protectedView = await tool('visual_snapshot')
   const downloadTarget = controls.find(control => control.label === 'Download').ref
   const download = approved => electron.evaluate((_electron, args) => globalThis.browserTest.download(...args), [downloadTarget, approved])
@@ -733,6 +770,7 @@ try {
   assert.equal((await billDownload(true)).details.notExecuted, true, 'stale bill period blocks a reused button')
   await changePeriod('2026-11-01 至 2026-11-30')
   const billResult = await billDownload(true)
+  assert.equal(billResult.details.browserTiming.connections, 0, 'button download runs natively without CDP')
   assert.equal(JSON.parse(billResult.content[0].text).saved, 'fixture download', billResult.content[0].text)
   assert.equal((await readdir(join(fixture, 'downloads'))).length, 0, 'no duplicate native download')
   assert.equal(JSON.parse((await tool('tabs', { action: 'list' })).content[0].text).length, 1)
@@ -747,6 +785,7 @@ try {
   const html = await electron.evaluate((_electron, target) => globalThis.browserTest.download(target, true), htmlTarget)
   assert.equal(html.details.notExecuted,true,'ordinary navigation is not a download')
   assert.equal(protectedView.details.isError, true)
+  assert.equal(protectedView.details.browserTiming.connections, 0, 'protected visual_snapshot rejects natively without CDP')
   assert.equal(protectedView.browserImage, undefined)
   assert.match(protectedView.content[0].text, /未附图/)
   await electron.evaluate(() => globalThis.browserTest.restoreView())
@@ -765,6 +804,8 @@ try {
   const nextReceipt = await tool('click', { target: second.ref })
   console.log('Fixture click with inline snapshot ms', Math.round(performance.now() - clickStart))
   assert.equal(nextReceipt.details.isError, false)
+  assert.equal(nextReceipt.details.browserTiming.connections, 0, 'click runs natively without CDP')
+  assert.equal(nextReceipt.details.browserTiming.reuses, 0)
   const cue = await pointer()
   assert.equal(cue?.target, 'Next', JSON.stringify(cue))
   assert.ok(cue.centered && cue.arrowOnly, JSON.stringify(cue))
@@ -787,7 +828,7 @@ try {
     return black
   })
   assert.ok(pointerPixels > 35, 'visible pointer near button, black pixels=' + pointerPixels)
-  assert.equal((await tool('take_screenshot')).details.isError, false)
+  assert.equal((await tool('take_screenshot', { filename: '指针恢复检查.png' })).details.isError, false)
   assert.ok(await pointer(), 'capture restores the AI cursor')
   const afterClick = JSON.parse(nextReceipt.content[0].text).observed
   assert.match(afterClick.text, /Page 2/)
@@ -815,7 +856,8 @@ try {
   assert.equal(await readFile(join(fixture, 'downloads', csv), 'utf8'), 'order,amount')
   assert.equal((await tool('wait_for', { text: 'Page 2' })).details.isError, false)
   const extracted = await tool('extract', { container: 'body', item: 'p', fields: [{ key: 'page', kind: 'text' }] })
-  assert.equal(extracted.details.browserTiming.reuses, 1)
+  assert.equal(extracted.details.browserTiming.connections, 0, 'extract runs natively in isolated world without CDP')
+  assert.equal(extracted.details.browserTiming.reuses, 0)
   assert.deepEqual(JSON.parse(extracted.content[0].text).rows, [{ page: 'Page 2' }])
   const steps = [{ label: '报名记录' }, { label: '报名详情' }]
   const protectedSequence = await tool('click_sequence', { steps })
@@ -860,7 +902,8 @@ try {
   const filtered = await tool('click_sequence', { steps: [{ label: '筛选' }], waitForText: '筛选完成', resultContainer: '#dates' })
   console.log('Fixture filter with 350ms response', filtered.details.browserTiming)
   assert.equal(filtered.details.isError, false, filtered.content[0].text)
-  assert.equal(filtered.details.browserTiming.reuses, 1)
+  assert.equal(filtered.details.browserTiming.connections, 0, 'click_sequence runs natively without CDP')
+  assert.equal(filtered.details.browserTiming.reuses, 0)
   assert.deepEqual(JSON.parse(filtered.content[0].text).region.rows, [{ text: '筛选完成 14 条' }])
   assert.equal(JSON.parse(filtered.content[0].text).observed, undefined)
   await fixtureScript('document.querySelector("#dates").remove()')
@@ -947,6 +990,7 @@ try {
   assert.equal(batchConfirm.details.isError,false,batchConfirm.content[0].text)
   const iconRef = collision.observed.controls.find(c=>c.role==='button'&&!c.label).ref
   const markedView = await tool('visual_snapshot')
+  assert.equal(markedView.details.browserTiming.connections, 0, 'visual_snapshot runs natively without CDP')
   assert.ok(JSON.parse(markedView.content[0].text).markedRefs?.includes(iconRef),markedView.content[0].text)
   await fixtureScript('document.querySelector("#signals").remove()')
   await fixtureScript(`(() => {
@@ -990,6 +1034,8 @@ try {
   await tool('snapshot')
   const allRows = await tool('collect_table',{table:'#collection table',expectedRows:220,maxPages:11,keyColumn:1})
   assert.equal(allRows.details.isError,false,allRows.content[0].text)
+  assert.equal(allRows.details.browserTiming.connections, 0, 'collect_table runs natively without CDP')
+  assert.equal(allRows.details.browserTiming.reuses, 0)
   const collected = JSON.parse(allRows.content[0].text)
   assert.equal(collected.pages,11)
   assert.equal(collected.rowCount,220)
@@ -1154,6 +1200,8 @@ try {
   await tool('snapshot')
   const queries = ['p', '#report'].map(container => ({ container, fields: [{ key: 'data', kind: 'text' }] }))
   const batch = await tool('extract_batch', { queries })
+  assert.equal(batch.details.browserTiming.connections, 0, 'extract_batch runs natively in isolated world without CDP')
+  assert.equal(batch.details.browserTiming.reuses, 0)
   assert.deepEqual(JSON.parse(batch.content[0].text).results.map(r => r.rows[0].data), ['Page 2', '已打开'])
   await fixtureScript(`document.body.insertAdjacentHTML('afterbegin','<section id="checks"><button>提交</button><button>确认导出</button><button>删除订单</button><button>删除记录</button><button>立即支付</button><button>下载支付明细</button></section>')`)
   const checkView = JSON.parse((await tool('snapshot')).content[0].text)
@@ -1198,11 +1246,19 @@ try {
   assert.equal((await readdir(join(fixture, 'downloads'))).length, 2)
   await electron.evaluate(({ webContents }) => webContents.fromId(globalThis.browserTest.tabState().id)
     .executeJavaScript("document.querySelectorAll('input').forEach(el => el.hidden = false)"))
-  assert.equal(JSON.parse((await tool('scroll', { container: 'body' })).content[0].text).found, true)
+  const scrolled = await tool('scroll', { container: 'body' })
+  assert.equal(scrolled.details.browserTiming.connections, 0, 'scroll runs natively in isolated world without CDP')
+  assert.equal(scrolled.details.browserTiming.reuses, 0)
+  assert.equal(JSON.parse(scrolled.content[0].text).found, true)
   const selectedOption = await tool('select_option', { target: controls.find(c => c.label === 'City').ref, values: ['B'] })
   assert.equal(selectedOption.details.isError, false, selectedOption.content[0].text)
+  assert.equal(selectedOption.details.browserTiming.connections, 0, 'select_option runs natively without CDP')
   const filledForm = await tool('fill_form', { fields: [{ target: name, type: 'textbox', name: 'Name', value: 'Test' }] })
   assert.equal(filledForm.details.isError, false, filledForm.content[0].text)
+  assert.equal(filledForm.details.browserTiming.connections, 0, 'fill_form runs natively without CDP')
+  const pressedKey = await tool('press_key', { key: 'Escape' })
+  assert.equal(pressedKey.details.isError, false, pressedKey.content[0].text)
+  assert.equal(pressedKey.details.browserTiming.connections, 0, 'press_key runs natively without CDP')
   assert.equal((await pointer())?.target, 'Name')
   await delay(1200)
   assert.equal((await pointer())?.target, 'Name', 'pointer stays during model thinking')
@@ -1373,6 +1429,7 @@ try {
   assert.deepEqual(orders.rows.flat(), Array.from({length:220}, (_, i) => String(i + 1)))
   assert.equal(orders.submissions, 0, 'verified pagination is not a business submission')
   assert.equal(orders.timing.steps, 10)
+  assert.equal(orders.timing.connections, 0, 'scheduled collectOrders runs natively without CDP')
   assert.equal(orders.timing.collection.lostReceipts, 0)
   process.stdout.write('PASS: scheduled hidden window collected 220 unique orders on 11 pages\n')
   const runs = await electron.evaluate((_, url) => globalThis.browserTest.scheduled(url), base)
@@ -1381,20 +1438,46 @@ try {
   assert.match(runs.anonymous.result, /anonymous fixture/)
   assert.match(runs.separate.result, /anonymous fixture/)
   assert.equal(runs.released, true)
-  const redirect = await tool('navigate', { url: `${base}/cross-site` })
-  assert.equal(redirect.details.isError, true)
-  assert.match(redirect.content[0].text, /跨站跳转到 https:\/\/example\.org 已拦截/)
-  assert.doesNotMatch(redirect.content[0].text, /elsewhere/)
+  const blockedLoopback = await tool('navigate', { url: `${base}/cross-site` })
+  assert.equal(blockedLoopback.details.isError, true)
   await tool('navigate', { url: base + '/next' })
   const data = await tool('navigate', { url: base + '/data' })
-  assert.equal(data.details.isError, true, data.content[0].text)
-  assert.equal(data.details.browserWorkspaceRetained, undefined, data.content[0].text)
-  assert.match(data.content[0].text, /原始数据/)
-  const restored = await electron.evaluate(() => globalThis.browserTest.tabState())
-  assert.equal(restored.error, null)
-  assert.equal(restored.title, 'Next page')
+  assert.equal(data.details.isError, false, data.content[0].text)
+  assert.equal(JSON.parse(data.content[0].text).text, '{"sample":42}')
   const canonical = await tool('navigate', { url: base + '/canonical' })
   assert.equal(canonical.details.isError, false)
+  assert.equal(canonical.details.browserTiming.connections, 0, 'navigate runs natively without attaching CDP')
+  const jsRedirect = await tool('navigate', { url: base + '/js-redirect' })
+  assert.equal(jsRedirect.details.isError, false, jsRedirect.content[0].text)
+  assert.equal(jsRedirect.details.browserTiming.connections, 0)
+  assert.match(jsRedirect.content[0].text, /Second page/)
+  const nativeWait = await tool('wait_for', { text: 'Second page' })
+  assert.equal(nativeWait.details.isError, false, nativeWait.content[0].text)
+  assert.equal(nativeWait.details.browserTiming.connections, 0)
+  const nativeScroll = await tool('scroll', { container: 'body', direction: 'down' })
+  assert.equal(nativeScroll.details.isError, false, nativeScroll.content[0].text)
+  assert.equal(nativeScroll.details.browserTiming.connections, 0)
+  assert.equal(JSON.parse(nativeScroll.content[0].text).found, true)
+  const nativeExtract = await tool('extract', { container: 'h1', fields: [{ key: 'heading', kind: 'text' }] })
+  assert.equal(nativeExtract.details.isError, false, nativeExtract.content[0].text)
+  assert.equal(nativeExtract.details.browserTiming.connections, 0)
+  assert.deepEqual(JSON.parse(nativeExtract.content[0].text).rows, [{ heading: 'Second page' }])
+  const nativeBatch = await tool('extract_batch', { queries: [
+    { container: 'h1', fields: [{ key: 'heading', kind: 'text' }] },
+    { container: 'body', fields: [{ key: 'text', kind: 'text' }] },
+  ] })
+  assert.equal(nativeBatch.details.isError, false, nativeBatch.content[0].text)
+  assert.equal(nativeBatch.details.browserTiming.connections, 0)
+  assert.deepEqual(JSON.parse(nativeBatch.content[0].text).results.map(r => r.rows[0]), [
+    { heading: 'Second page' }, { text: 'Second page' },
+  ])
+  const nativeShot = await tool('take_screenshot', { filename: '原生截图.png' })
+  assert.equal(nativeShot.details.isError, false, nativeShot.content[0].text)
+  assert.equal(nativeShot.details.browserTiming.connections, 0)
+  assert.equal(JSON.parse(nativeShot.content[0].text).path, '成果/chat/原生截图.png')
+  const nativeBack = await tool('navigate_back')
+  assert.equal(nativeBack.details.isError, false, nativeBack.content[0].text)
+  assert.equal(nativeBack.details.browserTiming.connections, 0)
   const confirmation = await electron.evaluate(() => globalThis.browserTest.confirmWebsite())
   assert.deepEqual(confirmation, { verifiedWebsite: base + '/next?ref=canonical' }, JSON.stringify(confirmation))
   assert.equal(JSON.parse(canonical.content[0].text).source, 'untrusted-web-page')
@@ -1418,6 +1501,19 @@ try {
   await loginPrompt.waitFor({ state: 'hidden', timeout: 7500 })
   assert.equal((await emptyTabHandoff).details.isError, false)
   process.stdout.write('PASS: empty-tab handoff waits and resumes when user opens target site\n')
+  // Test completed-handoff tab retention across turns and workspace notice on unexpected page-initiated close.
+  await electron.evaluate(() => globalThis.browserTest.closeAllChatTabs())
+  await electron.evaluate(() => globalThis.browserTest.beginTurn())
+  await electron.evaluate(() => globalThis.browserTest.openAgentTab())
+  const handoffTab = await electron.evaluate(() => globalThis.browserTest.tabState())
+  const retainedAfterHandoff = await electron.evaluate(() => globalThis.browserTest.completeTurnAfterHandoff())
+  assert.ok(retainedAfterHandoff.tabs.some(tab => tab.id === handoffTab.id), 'AI tab survives turn completion after user handoff')
+  await waitAttached(true)
+  await electron.evaluate(() => globalThis.browserTest.closePageFromScript())
+  await panel.getByRole('status').filter({ hasText: '当前标签页已被网页主动关闭' }).waitFor({ timeout: 5000 })
+  await panel.getByRole('button', { name: '新建标签页' }).click()
+  await panel.getByRole('status').filter({ hasText: '当前标签页已被网页主动关闭' }).waitFor({ state: 'hidden', timeout: 5000 })
+  process.stdout.write('PASS: handoff tab retained across turns and unexpected page close surfaces notice\n')
   await electron.evaluate(() => globalThis.browserTest.clear())
   await panel.getByRole('button', { name: 'Next page', exact: true }).waitFor({ state: 'hidden' })
   await waitAttached(false)

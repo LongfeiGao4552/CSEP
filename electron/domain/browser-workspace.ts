@@ -33,15 +33,34 @@ export type BrowserPageAction =
   | { action: 'snapshot'; generation: string; clicked?: { generation: string; index: number }; waitForChange?: 'open' | 'search'
       nextControl?: { label: string; role?: string; group?: string; writing: boolean; occurrence?: number; maskedContext?: string } }
   | { action: 'marks'; generation: string }
+  | { action: 'visualMask' }
   | { action: 'authentication'; requireContent?: boolean }
   | { action: 'readTable'; generation: string; table: string; pager?: string; page: number; prepareNext?: boolean }
   | { action: 'waitForText'; text: string }
+  | { action: 'waitFor'; text?: string; textGone?: string; timeoutMs?: number }
   | { action: 'verify'; generation: string; index: number; submit?: boolean; preview?: boolean; sequence?: boolean; writingText?: boolean; downloadButton?: boolean }
   | { action: 'matchesValue'; generation: string; index: number; value: string }
   | { action: 'verifyKey'; key: string }
+  | { action: 'prepareTarget'; path: string; kind: 'click' | 'type' | 'checkbox' | 'radio' | 'slider'; text?: string; slowly?: boolean; want?: boolean; doubleClick?: boolean; timeoutMs?: number }
+  | { action: 'selectOption'; path: string; values: string[] }
+  | { action: 'prepareKeyAck' }
+  | { action: 'waitInputAck'; kind: 'mouse' | 'key'; timeoutMs?: number }
   | { action: 'scroll'; container: string; direction?: 'up' | 'down' }
   | { action: 'extract'; container: string; item?: string; limit?: number; offset?: number;
       fields: Array<{ key: string; selector?: string; kind: 'text' | 'link' | 'media' }> }
+
+export interface BrowserVisualSnapshot {
+  png: Uint8Array
+  viewport: { width: number; height: number }
+  masks: Array<{ x: number; y: number; width: number; height: number }>
+}
+
+export type BrowserPageInteract =
+  | { action: 'click'; path: string; button?: 'left' | 'right' | 'middle'; doubleClick?: boolean }
+  | { action: 'type'; path: string; text: string; submit?: boolean; slowly?: boolean }
+  | { action: 'fill_form'; fields: Array<{ path: string; type: 'textbox' | 'checkbox' | 'radio' | 'combobox' | 'slider'; value: string }> }
+  | { action: 'select_option'; path: string; values: string[] }
+  | { action: 'press_key'; key: string }
 
 export interface BrowserPageTransport {
   send(message: object): void
@@ -59,7 +78,11 @@ export interface BrowserWorkspacePage {
   readonly status: number | undefined
   readonly error: string | null
   connect(signal: AbortSignal): BrowserPageTransport
-  navigate(url: string, signal: AbortSignal, dispatch: () => Promise<void>): Promise<void>
+  navigate(url: string, signal: AbortSignal, dispatch?: () => Promise<void>): Promise<void>
+  goBack?(signal: AbortSignal): Promise<boolean>
+  screenshot?(signal: AbortSignal): Promise<Uint8Array>
+  visualSnapshot?(signal: AbortSignal): Promise<BrowserVisualSnapshot | null>
+  interact?(input: BrowserPageInteract, signal: AbortSignal): Promise<void>
   inspect(action: BrowserPageAction): Promise<unknown>
   download?(url: string, signal: AbortSignal): Promise<Uint8Array>
   captureDownload?(signal: AbortSignal, dispatch: () => Promise<void>): Promise<Uint8Array>

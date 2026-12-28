@@ -31,6 +31,7 @@ const serversSchema = z.array(z.object({
   transport: transportSchema,
   enabledTools: mcpToolNamesSchema.optional(), autoApproveTools: mcpToolNamesSchema.optional(),
   timeoutMs: z.number().int().min(100).max(120_000).optional(),
+  redactUrlPath: z.literal(true).optional(),
 }).strict()).max(16).superRefine((servers, context) => {
   if (new Set(servers.map(server => server.name)).size !== servers.length) {
     context.addIssue({ code: 'custom', message: 'Duplicate server name' })

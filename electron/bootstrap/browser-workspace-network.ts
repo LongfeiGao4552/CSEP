@@ -1,26 +1,38 @@
 import { BlockList, isIP } from 'node:net'
 import type { Session } from 'electron'
+import { logger } from '../common/logger'
 import { withTimeout } from '../common/with-timeout'
 
-const localName = /(?:^|\.)(?:localhost|local|internal|lan|home|corp|onion|test|invalid|example)$/i
-const domainName = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
-const nonPublicV4 = new BlockList()
+const log = logger.child('browser-workspace-network')
+const loopbackHost = /^(?:localhost|.*\.localhost)$/i
+// Block only loopback, unspecified, and link-local/cloud-metadata addresses so
+// proxy Fake-IPs (198.18.0.0/15), CGNAT (100.64.0.0/10), and enterprise LAN sites work normally.
+const blockedV4 = new BlockList()
 for (const [prefix, bits] of [
-  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12],
-  ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15],
-  ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 3],
-] as const) nonPublicV4.addSubnet(prefix, bits)
-const unicastV6 = new BlockList()
-unicastV6.addSubnet('2000::', 3, 'ipv6')
-const nonPublicV6 = new BlockList()
-for (const [prefix, bits] of [
-  ['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20],
-] as const) nonPublicV6.addSubnet(prefix, bits, 'ipv6')
+  ['0.0.0.0', 8], ['127.0.0.0', 8], ['169.254.0.0', 16],
+] as const) blockedV4.addSubnet(prefix, bits)
+const blockedV6 = new BlockList()
+blockedV6.addAddress('::', 'ipv6')
+blockedV6.addAddress('::1', 'ipv6')
+blockedV6.addSubnet('fe80::', 10, 'ipv6')
 
-function publicAddress(address: string): boolean {
-  const family = isIP(address)
-  if (family === 4) return !nonPublicV4.check(address)
-  return family === 6 && unicastV6.check(address, 'ipv6') && !nonPublicV6.check(address, 'ipv6')
+const dnsCacheTtlMs = 30_000
+const maxDnsCacheEntries = 256
+const maxPendingDns = 128
+const dnsTimeoutMs = 5_000
+const blockedLogTtlMs = 15_000
+const dnsCheckedResourceTypes = new Set(['mainFrame', 'subFrame', 'webSocket'])
+
+function isBlockedAddress(address: string): boolean {
+  const normalized = address.replace(/^\[|\]$/g, '').split('%')[0] ?? ''
+  if (/^::ffff:/i.test(normalized)) {
+    const mapped = normalized.slice(7)
+    if (isIP(mapped) === 4) return blockedV4.check(mapped)
+  }
+  const family = isIP(normalized)
+  if (family === 4) return blockedV4.check(normalized)
+  if (family === 6) return blockedV6.check(normalized, 'ipv6')
+  return false
 }
 
 function parseUrl(raw: string): URL | undefined {
@@ -28,11 +40,25 @@ function parseUrl(raw: string): URL | undefined {
   try { return new URL(raw) } catch { return undefined }
 }
 
-function publicHost(url: URL): string | undefined {
-  const hostname = url.hostname.replace(/\.$/, '')
-  if (!url.username && !url.password && hostname.length <= 253 && !isIP(hostname) && domainName.test(hostname) && !localName.test(hostname)) {
-    return hostname
-  }
+function allowedHost(url: URL): string | undefined {
+  const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
+  if (!hostname || url.username || url.password || hostname.length > 253) return undefined
+  if (loopbackHost.test(hostname) || isBlockedAddress(hostname)) return undefined
+  return hostname
+}
+
+export function isAboutBlankUrl(raw: string): boolean {
+  return raw === 'about:blank' || raw.startsWith('about:blank#') || raw.startsWith('about:blank?')
+}
+
+/** Remove Electron and desktop app-name tokens from the embedded Chromium UA for standard web compatibility. */
+export function browserWorkspaceUserAgent(raw: string): string {
+  const cleaned = raw
+    .replace(/(\(KHTML,\s*like Gecko\)\s+).*?(Chrome\/)/i, '$1$2')
+    .replace(/\s+Electron\/[^\s]+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  return cleaned || raw
 }
 
 export function validateBrowserFixtureOrigin(value?: string): string | undefined {
@@ -47,11 +73,11 @@ export function validateBrowserFixtureOrigin(value?: string): string | undefined
 export function browserWorkspaceAllowsPage(raw: string, fixture?: string): boolean {
   const url = parseUrl(raw)
   return !!url && !url.username && !url.password &&
-    (url.origin === fixture || (url.protocol === 'https:' && publicHost(url) !== undefined))
+    (url.origin === fixture || ((url.protocol === 'https:' || url.protocol === 'http:') && allowedHost(url) !== undefined))
 }
 
 export function browserWorkspaceAllowsFrame(raw: string, mainFrame: boolean, fixture?: string): boolean {
-  if (raw === 'about:blank') return true
+  if (isAboutBlankUrl(raw)) return true
   if (!mainFrame && (raw === 'about:srcdoc' || raw.startsWith('data:') || raw.startsWith('blob:null/'))) return true
   if (!mainFrame && raw.startsWith('blob:')) return browserWorkspaceAllowsPage(raw.slice(5), fixture)
   return browserWorkspaceAllowsPage(raw, fixture)
@@ -61,58 +87,106 @@ export function installBrowserWorkspaceNetworkGuard(partition: Session, active: 
   report?: (id: number, message: string, jsonStatus?: number, url?: string) => void,
   allowsDocument?: (id: number, url: string, mainFrame: boolean) => boolean): void {
   const pending = new Map<string, Promise<string | undefined>>()
+  const verifiedHosts = new Map<string, number>()
+  const recentBlocked = new Map<string, number>()
+
+  const logBlocked = (resourceType: string, raw: string, reason: string) => {
+    const parsed = parseUrl(raw)
+    const protocol = parsed?.protocol ?? 'unknown'
+    const host = parsed?.hostname ?? ''
+    const key = `${resourceType}:${protocol}:${host}:${reason}`
+    const now = Date.now()
+    const seen = recentBlocked.get(key)
+    if (seen !== undefined && now - seen < blockedLogTtlMs) return
+    if (recentBlocked.size >= 128) recentBlocked.delete(recentBlocked.keys().next().value!)
+    recentBlocked.set(key, now)
+    log.warn('request.blocked', { resourceType, protocol, host, reason })
+  }
+
+  const usesProxy = async (raw: string): Promise<boolean> => {
+    if (typeof partition.resolveProxy !== 'function') return false
+    try {
+      const proxy = await withTimeout(Promise.resolve().then(() => partition.resolveProxy(raw)), 1_500, 'Browser workspace proxy check')
+      return typeof proxy === 'string' && proxy.trim() !== '' && !/^DIRECT\b/i.test(proxy.trim())
+    } catch {
+      return false
+    }
+  }
+
   const permittedDns = (hostname: string): Promise<string | undefined> => {
+    if (isIP(hostname) !== 0) return Promise.resolve(isBlockedAddress(hostname) ? '网络策略已拦截本机回环或元数据地址。' : undefined)
+    const now = Date.now()
+    const expiresAt = verifiedHosts.get(hostname)
+    if (expiresAt !== undefined) {
+      if (expiresAt > now) return Promise.resolve(undefined)
+      verifiedHosts.delete(hostname)
+    }
     const existing = pending.get(hostname)
     if (existing) return existing
-    // Same Chromium resolver used by the embedded session. This is a preflight
-    // check, not endpoint pinning or a replacement for a network egress policy.
-    if (pending.size >= 64) return Promise.resolve('域名检查繁忙，请稍后重试。')
-    const lookup = withTimeout(Promise.resolve().then(() => partition.resolveHost(hostname)), 5_000, 'Browser workspace DNS preflight')
-      .then(({ endpoints }) => endpoints.length === 0 ? '域名解析失败，未取得可用的网络地址。'
-        : endpoints.every(endpoint => publicAddress(endpoint.address)) ? undefined : '网络策略已拦截此网页，域名解析结果包含内网或保留地址。')
-      .catch(() => '域名解析失败或超时，请检查 DNS 设置后重试。')
+    if (pending.size >= maxPendingDns) return Promise.resolve(undefined)
+    const lookup = withTimeout(Promise.resolve().then(() => partition.resolveHost(hostname)), dnsTimeoutMs, 'Browser workspace DNS preflight')
+      .then(({ endpoints }) => {
+        if (endpoints.length === 0) return undefined
+        if (endpoints.some(endpoint => isBlockedAddress(endpoint.address))) {
+          return '网络策略已拦截此网页，域名解析结果指向本机回环或保留元数据地址。'
+        }
+        if (active()) {
+          if (verifiedHosts.size >= maxDnsCacheEntries) verifiedHosts.delete(verifiedHosts.keys().next().value!)
+          verifiedHosts.set(hostname, Date.now() + dnsCacheTtlMs)
+        }
+        return undefined
+      })
+      // Let Chromium's own network/DoH/proxy stack handle transient DNS errors instead of preemptively canceling.
+      .catch(() => undefined)
       .finally(() => { pending.delete(hostname) })
     pending.set(hostname, lookup)
     return lookup
   }
 
-  // Use one handler for the dedicated partition. This covers browser-started
-  // requests as well as agent navigation, including redirects and worker requests.
+  // Guard only real local safety boundaries (invalid schemes, loopback/metadata SSRF,
+  // and unattended scheduled scope) without disrupting normal redirects or subresources.
   partition.webRequest.onBeforeRequest(({ url: raw, resourceType, webContentsId }, callback) => {
-    const deny = (message = '网页请求已拦截。浏览器工作区只允许访问公网 HTTPS 地址。') => {
+    const deny = (message = '网页请求已拦截。浏览器工作区仅支持 HTTP/HTTPS 网页且不允许访问本机地址。', reason = 'policy') => {
+      logBlocked(resourceType, raw, reason)
       if (resourceType === 'mainFrame' && webContentsId !== undefined) {
         report?.(webContentsId, message)
       }
       callback({ cancel: true })
     }
-    if (!active()) { callback({ cancel: true }); return }
+    if (!active()) {
+      verifiedHosts.clear()
+      callback({ cancel: true })
+      return
+    }
     const mainFrame = resourceType === 'mainFrame'
     if ((mainFrame || resourceType === 'subFrame') && webContentsId !== undefined &&
-      allowsDocument?.(webContentsId, raw, mainFrame) === false) { deny('此站点超出了定时任务保存的网页来源。'); return }
+      allowsDocument?.(webContentsId, raw, mainFrame) === false) { deny('此站点超出了定时任务保存的网页来源。', 'scheduled-scope'); return }
     const url = parseUrl(raw)
-    if (!url) { callback({ cancel: true }); return }
+    if (!url) { deny(undefined, 'invalid-url'); return }
     const fixtureRequest = url.origin === fixture && !url.username && !url.password
-    if (fixtureRequest || (url.protocol !== 'https:' && url.protocol !== 'wss:' &&
-      browserWorkspaceAllowsFrame(raw, mainFrame, fixture))) {
+    if (fixtureRequest) {
       callback({})
       return
     }
-    const hostname = (url.protocol === 'https:' || (url.protocol === 'wss:' && !mainFrame)) ? publicHost(url) : undefined
-    if (!hostname) { deny(); return }
-    void permittedDns(hostname).then(reason => {
-      if (reason) deny(reason)
-      else callback({ cancel: !active() })
+    const webProtocol = url.protocol === 'https:' || url.protocol === 'http:' ||
+      (!mainFrame && (url.protocol === 'wss:' || url.protocol === 'ws:'))
+    if (!webProtocol) {
+      if (browserWorkspaceAllowsFrame(raw, mainFrame, fixture)) callback({})
+      else deny(undefined, 'disallowed-scheme')
+      return
+    }
+    const hostname = allowedHost(url)
+    if (!hostname) { deny(undefined, 'loopback-or-credentials'); return }
+    if (!dnsCheckedResourceTypes.has(resourceType)) {
+      callback({ cancel: false })
+      return
+    }
+    void usesProxy(raw).then(proxied => proxied ? undefined : permittedDns(hostname)).then(reason => {
+      if (reason) deny(reason, 'dns-loopback')
+      else if (!active()) {
+        verifiedHosts.clear()
+        callback({ cancel: true })
+      } else callback({ cancel: false })
     })
-  })
-  partition.webRequest.onHeadersReceived((details, callback) => {
-    if (details.resourceType !== 'mainFrame' || [301, 302, 303, 307, 308].includes(details.statusCode)) {
-      callback({})
-      return
-    }
-    const json = Object.entries(details.responseHeaders ?? {}).some(([key, values]) =>
-      key.toLowerCase() === 'content-type' && values.some(value =>
-        /^(?:application\/(?:json|[^;\s]+\+json|x-ndjson)|text\/json)$/i.test(value.split(';')[0].trim())))
-    if (json && details.webContentsId !== undefined) report?.(details.webContentsId, '此地址返回原始数据，请使用网页界面。', details.statusCode, details.url)
-    callback({ cancel: json })
   })
 }

@@ -1,5 +1,5 @@
 import type { EmployeeAvatarAsset } from '../../shared/types'
-import type { ArrangementExecutionSnapshot, WorkTypeReadResult } from '../../shared/types'
+import type { ArrangementExecutionSnapshot, ArrangementPermissionPreset, WorkTypeReadResult } from '../../shared/types'
 import type { WorkActivity } from '../../shared/work-activity'
 import type { KnowledgeSelection } from '../../shared/knowledge-selection'
 
@@ -189,6 +189,7 @@ export interface WorkItem {
   conversationFileDeliveries?: import('../../shared/types').ConversationFileDelivery[];
   cloudDocuments?: import('../../shared/cloud-document-result').CloudDocumentResult[];
   modelId?: string;
+  conversationPermission?: { preset: ArrangementPermissionPreset; needsConfirmation: boolean };
   executionGroup?: { rootTaskId: string; number: number; discussionMessageId?: string };
   scheduledOrigin?: import('../../shared/scheduled-tasks').ScheduledOrigin;
   scheduledFollowup?: import('../../shared/scheduled-output-requirements').ScheduledFollowup;

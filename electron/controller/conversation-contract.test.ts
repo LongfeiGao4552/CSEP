@@ -19,7 +19,7 @@ const source = readFileSync(new URL('./routes/conversation.ts', import.meta.url)
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 const dependencies: Record<string, unknown> = {
   zod: { z }, 'node:crypto': { randomUUID }, '../channels': { INVOKE_CHANNELS },
-  '../router': { route: (channel: string, schema: z.ZodType, handle: Route['handle']) => ({ channel, schema, handle }) },
+  '../router': { route: (channel: string, schema: z.ZodType, handle: Route['handle'], options?: object) => ({ channel, schema, handle, ...options }) },
   './task': { createTaskInput: z.object({}), CREATE_TASK_INVALID: '' },
   '../../../src/shared/attachment-contracts': { attachmentImportLimits, attachmentRefSchema },
   '../../../src/shared/knowledge-selection': { knowledgeSelectionSchema },
@@ -33,6 +33,22 @@ compileFunction(compiled, ['require', 'exports', 'module'])((id: string) => {
 const route = loaded.exports.conversationRoutes!.find(item => item.channel === INVOKE_CHANNELS.TASK_CONTINUE)!
 const queueRoute = loaded.exports.conversationRoutes!.find(item => item.channel === INVOKE_CHANNELS.CONVERSATION_QUEUE)!
 const switchRoute = loaded.exports.conversationRoutes!.find(item => item.channel === INVOKE_CHANNELS.TASK_SWITCH_EMPLOYEE)!
+
+test('permission changes require a trusted frame and explicit consent for full access', async () => {
+  const permissionRoute = loaded.exports.conversationRoutes!.find(item => item.channel === INVOKE_CHANNELS.TASK_SWITCH_PERMISSION)!
+  assert.equal(permissionRoute.trustedMainFrame, true)
+  const input = { taskId: 'chat', preset: 'full-local', approveFullFileAccess: true }
+  const context = { conversations: { async switchPermission(value: unknown) {
+    assert.deepEqual(value, input)
+    return { id: 'chat' }
+  } } } as unknown as RequestContext
+  assert.deepEqual(await permissionRoute.handle(context, permissionRoute.schema.parse(input) as never), { success: true, plan: { id: 'chat' } })
+  for (const invalid of [
+    { taskId: 'chat', preset: 'full-local' }, { ...input, approveFullFileAccess: false },
+    { ...input, preset: 'workspace-edit' }, { taskId: 'chat', preset: 'unknown' },
+  ]) assert.equal(permissionRoute.schema.safeParse(invalid).success, false)
+  for (const preset of ['workspace-edit', 'read-only']) assert.equal(permissionRoute.schema.safeParse({ taskId: 'chat', preset }).success, true)
+})
 
 test('conversation handoff validates employee and general targets and returns the changed plan', async () => {
   const targets = [

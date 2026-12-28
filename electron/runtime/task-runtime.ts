@@ -95,6 +95,7 @@ function filePathFromInput(input: unknown): string | null {
 export interface TaskRuntimeOptions {
   wechatFullFileAccess?: ConversationExecutorOptions['wechatFullFileAccess']
   browserWorkspace?: ConversationExecutorOptions['browserWorkspace']
+  virtualDesktop?: ConversationExecutorOptions['virtualDesktop']
   wechatFiles?: ConversationExecutorOptions['wechatFiles']
   wechatOutbound?: ConversationExecutorOptions['wechatOutbound']
   wechatScheduledResults?: ConversationExecutorOptions['wechatScheduledResults']
@@ -105,6 +106,7 @@ export interface TaskRuntimeOptions {
   beforeNodeCompletion?: ArrangementExecutionOptions['beforeNodeCompletion']
   connectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../domain/connectors').ConnectorBinding | undefined>
   connectorBindingFor?: (id: import('../../src/shared/connectors').ConnectorId, owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../domain/connectors').ConnectorBinding | undefined>
+  customMcpBinding?: (owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../../src/shared/custom-mcp').CustomMcpRuntimeBinding | undefined>
   scheduledConnectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope, entry: ScheduledConnectorEntry, signal: AbortSignal) => Promise<ConnectorBinding>
   scheduledConnectorTools?: (owner: import('../data/scope-path').TaskOwnerScope, catalog: ScheduledConnectorCatalog) => Promise<ScheduledConnectorCatalog>
   onConversationSettled?: (taskId: string, runId: string, owner: { memberId: string; enterpriseId: string }, wechat?: true) => Promise<void>
@@ -248,6 +250,16 @@ export class TaskRuntime {
         title: context.taskTitle ?? '对话任务', phase: context.tracePhase ?? (context.arrangementNodeId ? `节点：${context.nodeTitle ?? context.arrangementNodeId}` : '对话执行') })
       const owner = this.taskManager.getCurrentUserScope()
       const tracedOptions = { ...workerOptions, context: { ...context, modelTrace,
+        resolveInteractiveConnector: !context.disableInteractiveConnector && !context.wecomOnly && !context.toolPolicy?.unattended && owner && options.connectorBindingFor
+          ? async (id: import('../../src/shared/connectors').ConnectorId, signal?: AbortSignal) => {
+            const current = this.taskManager.getCurrentUserScope()
+            if (signal?.aborted || current?.enterpriseId !== owner.enterpriseId || current.memberId !== owner.memberId) return undefined
+            const binding = await options.connectorBindingFor!(id, owner)
+            const latest = this.taskManager.getCurrentUserScope()
+            return !signal?.aborted && latest?.enterpriseId === owner.enterpriseId && latest.memberId === owner.memberId ? binding : undefined
+          } : undefined,
+        resolveCustomMcp: context.allowCustomMcp && !context.disableTools && !context.toolPolicy?.unattended && owner && options.customMcpBinding
+          ? () => options.customMcpBinding!(owner) : undefined,
         resolveConnectorBinding: context.wecomOnly ? context.wecomOnly === 'single' && owner && options.connectorBindingFor
           ? () => options.connectorBindingFor!('wecom', owner) : undefined
           : context.toolPolicy?.unattended ? context.resolveConnectorBinding
@@ -304,6 +316,7 @@ export class TaskRuntime {
     this.scriptJobs?.enable()
     this.conversationExecutor = new ConversationExecutor({
       browserWorkspace: options.browserWorkspace,
+      virtualDesktop: options.virtualDesktop,
       taskManager: this.taskManager,
       taskRunStore: this.taskRunStore,
       conversationArtifacts: options.conversationArtifactStore ?? new ConversationArtifactStore(),
@@ -865,31 +878,57 @@ export class TaskRuntime {
 
   async pauseTask(taskId: string): Promise<void> {
     this.arrangementPreparations.get(taskId)?.abort()
-    const activeArrangement = this.activeArrangements.get(taskId)
-    if (activeArrangement) {
+    const pauseArrangement = async (activeArrangement: NonNullable<ReturnType<TaskRuntime['activeArrangements']['get']>>) => {
       activeArrangement.control = 'pause'
       this.denyTaskApprovals(taskId, activeArrangement.runId)
       await activeArrangement.executor.abort()
       await activeArrangement.completion
+      if (this.startingRuns.get(taskId) === activeArrangement.runId) this.startingRuns.delete(taskId)
+      this.clearPendingFileTools(taskId, activeArrangement.runId)
+    }
+    const pauseActive = async (active: NonNullable<ReturnType<WorkerRegistry['active']>>) => {
+      active.control = 'pause'
+      active.abortController?.abort()
+      this.approvals.denyRun(active.runId)
+      await Promise.all([active.worker.abort(), this.media?.stopTask(taskId), this.video?.stopTask(taskId), this.conversationExecutor.closeBrowser(taskId)])
+      await active.completion
+      if (this.startingRuns.get(taskId) === active.runId) this.startingRuns.delete(taskId)
+      this.clearPendingFileTools(taskId, active.runId)
+    }
+    const activeArrangement = this.activeArrangements.get(taskId)
+    if (activeArrangement) {
+      await pauseArrangement(activeArrangement)
       return
     }
     const active = this.workers.active(taskId)
-    if (!active) {
-      this.removeQueuedTask(taskId)
-      await Promise.all([this.media?.stopTask(taskId), this.video?.stopTask(taskId), this.conversationExecutor.closeBrowser(taskId)])
-      const task = await this.taskManager.getTask(taskId)
-      if (task?.status === TaskStatus.PENDING && task.activeRunId) {
-        await this.taskManager.pauseTask(taskId)
-        await this.taskManager.clearTaskRun(taskId, task.activeRunId)
-        this.reportMonitorFinished({ taskId, runId: task.activeRunId, status: 'PAUSED', completedAt: Date.now() })
-      }
+    if (active) {
+      await pauseActive(active)
       return
     }
-    active.control = 'pause'
-    active.abortController?.abort()
-    this.approvals.denyRun(active.runId)
-    await Promise.all([active.worker.abort(), this.media?.stopTask(taskId), this.video?.stopTask(taskId), this.conversationExecutor.closeBrowser(taskId)])
-    await active.completion
+    this.removeQueuedTask(taskId)
+    if (this.startingRuns.has(taskId)) {
+      const deadline = Date.now() + 2_000
+      while (this.startingRuns.has(taskId) && Date.now() < deadline) {
+        const startedArrangement = this.activeArrangements.get(taskId)
+        if (startedArrangement) {
+          await pauseArrangement(startedArrangement)
+          return
+        }
+        const started = this.workers.active(taskId)
+        if (started) {
+          await pauseActive(started)
+          return
+        }
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
+    await Promise.all([this.media?.stopTask(taskId), this.video?.stopTask(taskId), this.conversationExecutor.closeBrowser(taskId)])
+    const task = await this.taskManager.getTask(taskId)
+    if (task?.status === TaskStatus.PENDING && task.activeRunId) {
+      await this.taskManager.pauseTask(taskId)
+      await this.taskManager.clearTaskRun(taskId, task.activeRunId)
+      this.reportMonitorFinished({ taskId, runId: task.activeRunId, status: 'PAUSED', completedAt: Date.now() })
+    }
   }
 
   async interruptConversation(taskId: string, expectedRunId: string, mode: 'steer' | 'discard' = 'steer'): Promise<void> {
@@ -935,8 +974,7 @@ export class TaskRuntime {
   private async cancelTaskRun(taskId: string, reason?: string): Promise<void> {
     this.arrangementPreparations.get(taskId)?.abort()
     const stopReason = redactText(reason?.trim() || '用户终止了这项工作')
-    const activeArrangement = this.activeArrangements.get(taskId)
-    if (activeArrangement) {
+    const cancelArrangement = async (activeArrangement: NonNullable<ReturnType<TaskRuntime['activeArrangements']['get']>>) => {
       activeArrangement.control = 'cancel'
       activeArrangement.controlReason = stopReason
       await this.enqueueEvent({
@@ -951,38 +989,65 @@ export class TaskRuntime {
       this.denyTaskApprovals(taskId, activeArrangement.runId)
       await activeArrangement.executor.abort()
       await activeArrangement.completion
+      if (this.startingRuns.get(taskId) === activeArrangement.runId) this.startingRuns.delete(taskId)
+      this.clearPendingFileTools(taskId, activeArrangement.runId)
+    }
+    const cancelActive = async (active: NonNullable<ReturnType<WorkerRegistry['active']>>) => {
+      active.control = 'cancel'
+      active.controlReason = stopReason
+      active.abortController?.abort()
+      const closingBrowser = this.conversationExecutor.closeBrowser(taskId)
+      await this.enqueueEvent({
+        taskId,
+        runId: active.runId,
+        subscriptionId: active.subscriptionId,
+        sequence: 0,
+        type: 'cancel_requested',
+        occurredAt: Date.now(),
+        data: null,
+      })
+      this.approvals.denyRun(active.runId)
+      await Promise.all([active.worker.abort(), this.media?.stopTask(taskId), this.video?.stopTask(taskId), closingBrowser])
+      await active.completion
+      if (this.startingRuns.get(taskId) === active.runId) this.startingRuns.delete(taskId)
+      this.clearPendingFileTools(taskId, active.runId)
+    }
+    const activeArrangement = this.activeArrangements.get(taskId)
+    if (activeArrangement) {
+      await cancelArrangement(activeArrangement)
       return
     }
     const active = this.workers.active(taskId)
-    if (!active) {
-      this.removeQueuedTask(taskId)
-      await Promise.all([this.media?.stopTask(taskId), this.video?.stopTask(taskId), this.conversationExecutor.closeBrowser(taskId)])
-      const task = await this.taskManager.getTask(taskId)
-      if (task?.activeRunId && task.status !== TaskStatus.COMPLETED && task.status !== TaskStatus.FAILED) {
-        await this.taskManager.settleTaskRun(taskId, task.activeRunId, TaskStatus.PAUSED, stopReason)
-        this.reportMonitorFinished({ taskId, runId: task.activeRunId, status: 'CANCELLED', error: stopReason, completedAt: Date.now() })
-        await this.taskManager.addTaskLog(taskId, `工作已终止：${stopReason}`, 'warning')
-      } else if (task?.status === TaskStatus.PENDING) {
-        await this.taskManager.updateTaskStatus(taskId, TaskStatus.PAUSED, stopReason)
-      }
+    if (active) {
+      await cancelActive(active)
       return
     }
-    active.control = 'cancel'
-    active.controlReason = stopReason
-    active.abortController?.abort()
-    const closingBrowser = this.conversationExecutor.closeBrowser(taskId)
-    await this.enqueueEvent({
-      taskId,
-      runId: active.runId,
-      subscriptionId: active.subscriptionId,
-      sequence: 0,
-      type: 'cancel_requested',
-      occurredAt: Date.now(),
-      data: null,
-    })
-    this.approvals.denyRun(active.runId)
-    await Promise.all([active.worker.abort(), this.media?.stopTask(taskId), this.video?.stopTask(taskId), closingBrowser])
-    await active.completion
+    this.removeQueuedTask(taskId)
+    if (this.startingRuns.has(taskId)) {
+      const deadline = Date.now() + 2_000
+      while (this.startingRuns.has(taskId) && Date.now() < deadline) {
+        const startedArrangement = this.activeArrangements.get(taskId)
+        if (startedArrangement) {
+          await cancelArrangement(startedArrangement)
+          return
+        }
+        const started = this.workers.active(taskId)
+        if (started) {
+          await cancelActive(started)
+          return
+        }
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
+    await Promise.all([this.media?.stopTask(taskId), this.video?.stopTask(taskId), this.conversationExecutor.closeBrowser(taskId)])
+    const task = await this.taskManager.getTask(taskId)
+    if (task?.activeRunId && task.status !== TaskStatus.COMPLETED && task.status !== TaskStatus.FAILED) {
+      await this.taskManager.settleTaskRun(taskId, task.activeRunId, TaskStatus.PAUSED, stopReason)
+      this.reportMonitorFinished({ taskId, runId: task.activeRunId, status: 'CANCELLED', error: stopReason, completedAt: Date.now() })
+      await this.taskManager.addTaskLog(taskId, `工作已终止：${stopReason}`, 'warning')
+    } else if (task?.status === TaskStatus.PENDING) {
+      await this.taskManager.updateTaskStatus(taskId, TaskStatus.PAUSED, stopReason)
+    }
   }
 
   async stopAll(): Promise<void> {

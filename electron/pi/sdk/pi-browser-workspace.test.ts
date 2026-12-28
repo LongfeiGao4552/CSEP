@@ -1,12 +1,15 @@
 import * as assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from '@earendil-works/pi-coding-agent'
 import { browserWorkspaceFixture } from './browser-workspace-fixture'
-import { browserContinuationTools, compactBrowserHistory, createEmbeddedBrowserRuntime } from './pi-browser-workspace'
+import { BROWSER_TAKE_SCREENSHOT, browserContinuationTools, compactBrowserHistory, createEmbeddedBrowserRuntime } from './pi-browser-workspace'
 import { SharedBrowserOwner } from './pi-browser-owner'
 import { browserWorkspaceAllowsPage } from '../../bootstrap/browser-workspace-network'
 import { buildExtensions } from './pi-coding-agent-adapter'
-import { BrowserWorkspaceDataResponse, BrowserWorkspacePolicyDenied } from '../../domain/browser-workspace'
+import { BrowserWorkspaceDataResponse, BrowserWorkspaceNavigationFailed, BrowserWorkspacePolicyDenied } from '../../domain/browser-workspace'
 import { browserWorkspaceAllowsRedirect, browserWorkspaceLoadError, sameLoginSite } from '../../common/browser-workspace-navigation'
 import { isScheduledWebsiteSource } from '../../../src/shared/browser-navigation'
 import type { PiAgentSessionConfig } from './pi-agent-runtime'
@@ -307,11 +310,12 @@ test('discard invalid, oversized or stale frames after capture', async () => {
 
 test('rejects unsupported navigation before approval and preserves host policy errors', async () => {
   const f = fixture()
-  for (const url of ['http://example.com', 'https://192.168.1.1', 'https://localhost', 'https://intranet', 'https://[::1]']) {
+  for (const url of ['https://127.0.0.1', 'https://localhost', 'http://169.254.169.254/latest/meta-data/', 'https://[::1]', 'file:///tmp/a']) {
     const admission = f.prepare('navigate', url, { url })
-    assert.equal(admission?.kind, 'blocked')
-    assert.match(admission.reason, /公网 HTTPS/)
+    assert.equal(admission?.kind, 'blocked', url)
+    assert.match(admission.reason, /HTTP\/HTTPS/)
   }
+  assert.equal(f.prepare('navigate', 'http-ok', { url: 'http://example.com' })?.kind, 'allow')
   const page = f.workspace.current()!
   page.navigate = async () => { throw new BrowserWorkspacePolicyDenied('目标地址被网络策略拒绝。') }
   const permission = f.prepare('navigate', 'denied', { url: 'https://example.com' })
@@ -411,7 +415,7 @@ test('browser workspace tools execute directly without requesting approval', asy
     ['click', { target: 'e1' }], ['type', { target: 'e1', text: 'Example' }],
     ['fill_form', { fields: [{ name: 'Name', target: 'e1', type: 'textbox', value: 'Example' }] }],
     ['select_option', { target: 'e1', values: ['example'] }], ['press_key', { key: 'Tab' }],
-    ['take_screenshot', {}], ['tabs', { action: 'list' }], ['tabs', { action: 'new' }],
+    ['take_screenshot', { filename: '网页截图.png' }], ['tabs', { action: 'list' }], ['tabs', { action: 'new' }],
     ['tabs', { action: 'select', index: 0 }], ['tabs', { action: 'close', index: 0 }], ['close', {}],
     ['wait_for', { time: 0 }], ['navigate_back', {}],
   ] as const) {
@@ -450,6 +454,24 @@ test('browser-only continuations defer unrelated schemas until tab listing, down
     assert.equal(browserContinuationTools([result(n), click], tools), tools)
   }
   assert.equal(browserContinuationTools([click, { role: 'user', content: 'next', timestamp: 2 }], tools), tools)
+})
+
+test('browserContinuationTools hides take_screenshot unless the user explicitly asked for a screenshot', () => {
+  const tools = [name('tabs'), name('snapshot'), BROWSER_TAKE_SCREENSHOT, 'read']
+    .map(toolName => ({ name: toolName, description: 'description' }))
+  const browsePrompt = { role: 'user' as const, content: '打开 BOSS 直聘，查看适合我的 Java 岗位并整理报告', timestamp: 1 }
+  const hiddenTurn1 = browserContinuationTools([browsePrompt], tools)!
+  assert.deepEqual(hiddenTurn1.map(tool => tool.name), [name('tabs'), name('snapshot'), 'read'])
+  const afterSnapshot = { role: 'toolResult' as const, toolCallId: '1', toolName: name('snapshot'), isError: false, timestamp: 2, content: [{ type: 'text' as const, text: '{}' }] }
+  const hiddenTurn2 = browserContinuationTools([browsePrompt, afterSnapshot], tools)!
+  assert.deepEqual(hiddenTurn2.map(tool => tool.name), [name('tabs'), name('snapshot'), 'read'])
+
+  const screenshotPrompt = { role: 'user' as const, content: [{ type: 'text' as const, text: '打开 BOSS 直聘，把推荐职位页面截图保存下来' }], timestamp: 3 }
+  const exposedTurn1 = browserContinuationTools([screenshotPrompt], tools)!
+  assert.equal(exposedTurn1, tools)
+  const followupTurn = { role: 'user' as const, content: '登录好了，继续', timestamp: 4 }
+  const exposedAfterLogin = browserContinuationTools([screenshotPrompt, afterSnapshot, followupTurn], tools)!
+  assert.equal(exposedAfterLogin, tools)
 })
 
 test('identical bodies are omitted only for the same URL and only on the inference copy', () => {
@@ -660,4 +682,244 @@ test('cancelling set_mode handoff returns browserSessionClosed cleanly even afte
   assert.equal(released, true)
   assert.equal(result.details.isError, true)
   assert.equal(result.details.browserSessionClosed, true)
+})
+
+test('navigate, wait_for, navigate_back, and take_screenshot run natively without CDP when host supports them', async t => {
+  const f = browserWorkspaceFixture(undefined, browserWorkspaceAllowsPage, false)
+  t.after(() => f.runtime.dispose())
+  const page = f.workspace.current()!
+  let goBacks = 0
+  let screenshots = 0
+  let waitForCalls = 0
+  const inspect = page.inspect
+  page.goBack = async () => { goBacks++; f.changeAddress('https://example.com/previous'); f.advanceDocument(); return true }
+  page.screenshot = async () => { screenshots++; return Buffer.from([0x89, 0x50, 0x4e, 0x47]) }
+  page.inspect = async input => {
+    if (input.action === 'waitFor') {
+      waitForCalls++
+      if (waitForCalls === 1) throw new Error('document navigating')
+      return true
+    }
+    return inspect(input)
+  }
+
+  f.prepare('navigate', 'nav', { url: 'https://example.com/page' })
+  const nav = await f.execute('navigate', 'nav', { url: 'https://example.com/page' })
+  assert.equal(nav.details.isError, false)
+  assert.equal(nav.details.browserTiming?.connections, 0)
+
+  f.prepare('wait_for', 'wait', { text: 'Example', time: 0 })
+  const waited = await f.execute('wait_for', 'wait', { text: 'Example', time: 0 })
+  assert.equal(waited.details.isError, false)
+  assert.equal(waited.details.browserTiming?.connections, 0)
+  assert.equal(waitForCalls, 2)
+
+  f.prepare('navigate_back', 'back')
+  const back = await f.execute('navigate_back', 'back')
+  assert.equal(back.details.isError, false)
+  assert.equal(back.details.browserTiming?.connections, 0)
+  assert.equal(goBacks, 1)
+
+  page.navigate = async () => { throw new BrowserWorkspaceNavigationFailed('当前标签页已被网页关闭。') }
+  f.prepare('navigate', 'closed', { url: 'https://example.com/closed' })
+  const failed = await f.execute('navigate', 'closed', { url: 'https://example.com/closed' })
+  assert.equal(failed.details.isError, true)
+  assert.equal(failed.details.executionUncertain, undefined)
+  assert.match(failed.content[0]!.text, /当前标签页已被网页关闭/)
+  assert.equal(screenshots, 0)
+})
+
+test('take_screenshot rejects unnamed intermediate calls and saves explicit user-named png deliverables cleanly without CDP', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'csep-browser-shot-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await mkdir(join(root, '成果', 'task-shot'), { recursive: true })
+  const f = browserWorkspaceFixture(undefined, browserWorkspaceAllowsPage, false)
+  t.after(() => f.runtime.dispose())
+  let nativeShots = 0
+  const page = f.workspace.current()!
+  page.screenshot = async () => { nativeShots++; return Buffer.from([0x89, 0x50, 0x4e, 0x47, nativeShots]) }
+  const runtime = createEmbeddedBrowserRuntime(f.workspace, undefined, { path: root, taskId: 'task-shot' })
+  t.after(() => runtime.dispose())
+
+  const unnamed = runtime.prepareBrowserCall!(BROWSER_TAKE_SCREENSHOT, 'unnamed', {}, { vision: false })
+  assert.equal(unnamed?.kind, 'blocked')
+  if (unnamed?.kind === 'blocked') assert.match(unnamed.reason, /browser_snapshot|中间过程截图/)
+  assert.deepEqual(await readdir(join(root, '成果', 'task-shot')), [])
+
+  const badExt = runtime.prepareBrowserCall!(BROWSER_TAKE_SCREENSHOT, 'bad-ext', { filename: 'check.jpg' }, { vision: false })
+  assert.equal(badExt?.kind, 'blocked')
+
+  const ok = runtime.prepareBrowserCall!(BROWSER_TAKE_SCREENSHOT, 'named-1', { filename: 'BOSS直聘_职位页.png' }, { vision: false })
+  assert.equal(ok?.kind, 'allow')
+  const tool = runtime.tools.find(item => item.name === BROWSER_TAKE_SCREENSHOT)!
+  const first = await tool.execute('named-1', { filename: 'BOSS直聘_职位页.png' }, undefined)
+  assert.equal(first.details.isError, false)
+  assert.equal(first.details.browserTiming?.connections, 0)
+  assert.equal(nativeShots, 1)
+  assert.deepEqual(JSON.parse(first.content[0]!.text), { path: '成果/task-shot/BOSS直聘_职位页.png', status: 'saved' })
+
+  assert.equal(runtime.prepareBrowserCall!(BROWSER_TAKE_SCREENSHOT, 'named-2', { filename: 'BOSS直聘_职位页.png' }, { vision: false })?.kind, 'allow')
+  const second = await tool.execute('named-2', { filename: 'BOSS直聘_职位页.png' }, undefined)
+  assert.equal(second.details.isError, false)
+  assert.deepEqual(JSON.parse(second.content[0]!.text), { path: '成果/task-shot/BOSS直聘_职位页-2.png', status: 'saved' })
+  assert.deepEqual((await readdir(join(root, '成果', 'task-shot'))).sort(), ['BOSS直聘_职位页-2.png', 'BOSS直聘_职位页.png'])
+})
+
+test('scroll, extract, and extract_batch run natively in isolated world without attaching CDP', async t => {
+  const f = browserWorkspaceFixture(undefined, browserWorkspaceAllowsPage, false, async () => ({
+    found: true, total: 1, rows: [{ title: 'Java' }],
+  }))
+  t.after(() => f.runtime.dispose())
+  let cdpCalls = 0
+  f.workspace.current()!.connect = () => { cdpCalls++; throw new Error('CDP must not attach') }
+
+  assert.equal(f.prepare('scroll', 'scroll-1', { container: 'body', direction: 'down' })?.kind, 'allow')
+  const scrolled = await f.execute('scroll', 'scroll-1', { container: 'body', direction: 'down' })
+  assert.equal(scrolled.details.isError, false)
+  assert.equal(scrolled.details.browserTiming?.connections, 0)
+  assert.equal(scrolled.details.browserTiming?.reuses, 0)
+  assert.equal(JSON.parse(scrolled.content[0]!.text).found, true)
+
+  const extractInput = { container: 'main', fields: [{ key: 'title', kind: 'text' }] }
+  assert.equal(f.prepare('extract', 'extract-1', extractInput)?.kind, 'allow')
+  const extracted = await f.execute('extract', 'extract-1', extractInput)
+  assert.equal(extracted.details.isError, false)
+  assert.equal(extracted.details.browserTiming?.connections, 0)
+  assert.equal(extracted.details.browserTiming?.reuses, 0)
+  assert.deepEqual(JSON.parse(extracted.content[0]!.text).rows, [{ title: 'Java' }])
+
+  const batchInput = { queries: [extractInput, { container: 'aside', fields: [{ key: 'title', kind: 'text' }] }] }
+  assert.equal(f.prepare('extract_batch', 'batch-1', batchInput)?.kind, 'allow')
+  const batched = await f.execute('extract_batch', 'batch-1', batchInput)
+  assert.equal(batched.details.isError, false)
+  assert.equal(batched.details.browserTiming?.connections, 0)
+  assert.equal(batched.details.browserTiming?.reuses, 0)
+  assert.equal(JSON.parse(batched.content[0]!.text).results.length, 2)
+  assert.equal(cdpCalls, 0)
+})
+
+test('visual_snapshot and interactive browser tools run natively without attaching CDP', async t => {
+  const { createCanvas, loadImage } = await import('@napi-rs/canvas')
+  const sampleCanvas = createCanvas(200, 100)
+  const ctx = sampleCanvas.getContext('2d')
+  ctx.fillStyle = '#00cc00'
+  ctx.fillRect(0, 0, 200, 100)
+  const samplePng = sampleCanvas.toBuffer('image/png')
+
+  let cdpCalls = 0
+  let protectedView = false
+  const dispatched: Array<Record<string, unknown>> = []
+  let tablePage = 1
+  const f = browserWorkspaceFixture(undefined, browserWorkspaceAllowsPage, true)
+  t.after(() => f.runtime.dispose())
+  const page = f.workspace.current()!
+  const originalInspect = page.inspect
+  page.connect = () => { cdpCalls++; throw new Error('CDP must not attach') }
+  page.visualSnapshot = async () => protectedView ? null : {
+    png: samplePng,
+    viewport: { width: 100, height: 50 },
+    masks: [{ x: 10, y: 10, width: 30, height: 20 }],
+  }
+  page.interact = async input => {
+    dispatched.push(input as unknown as Record<string, unknown>)
+    if (input.action === 'click' && input.path === ':root > :nth-child(9)') tablePage++
+  }
+  page.captureDownload = async (_signal, dispatch) => {
+    await dispatch()
+    return Buffer.from('native csv body')
+  }
+  page.inspect = async input => {
+    if (input.action === 'verifyKey') return true
+    if (input.action === 'matchesValue') return true
+    if (input.action === 'marks') return []
+    if (input.action === 'readTable') {
+      return {
+        headers: ['id'],
+        rows: [[String(tablePage)]],
+        current: tablePage,
+        next: tablePage < 2 ? 0 : undefined,
+        path: input.prepareNext ? ':root > :nth-child(9)' : undefined,
+      }
+    }
+    if (input.action === 'snapshot') {
+      return {
+        text: 'Native fixture',
+        limited: false,
+        controls: [
+          { role: 'button', label: 'Next' },
+          { role: 'input', label: 'Name', inputType: 'text' },
+          { role: 'select', label: 'City' },
+          { role: 'button', label: '导出账单' },
+        ],
+      }
+    }
+    return originalInspect(input)
+  }
+
+  assert.equal(f.prepare('snapshot', 'snap-0')?.kind, 'allow')
+  assert.equal((await f.execute('snapshot', 'snap-0')).details.isError, false)
+
+  // Native visual_snapshot masks in memory without CDP and scales to CSS viewport.
+  assert.equal(f.prepare('visual_snapshot', 'vis-1')?.kind, 'allow')
+  const visual = await f.execute('visual_snapshot', 'vis-1')
+  assert.equal(visual.details.isError, false)
+  assert.equal(visual.details.browserTiming?.connections, 0)
+  assert.ok(visual.browserImage)
+  const decoded = await loadImage(Buffer.from(visual.browserImage!.data, 'base64'))
+  assert.equal(decoded.width, 100)
+  assert.equal(decoded.height, 50)
+  const probe = createCanvas(100, 50).getContext('2d')
+  probe.drawImage(decoded, 0, 0)
+  const maskedPx = probe.getImageData(25, 20, 1, 1).data
+  const greenPx = probe.getImageData(80, 40, 1, 1).data
+  assert.ok(Math.abs(maskedPx[0] - 48) < 10 && Math.abs(maskedPx[1] - 48) < 10 && Math.abs(maskedPx[2] - 48) < 10)
+  assert.ok(greenPx[1] > 180 && greenPx[0] < 30)
+
+  // Protected view rejects without falling back to CDP.
+  protectedView = true
+  assert.equal(f.prepare('visual_snapshot', 'vis-2')?.kind, 'allow')
+  const blockedVisual = await f.execute('visual_snapshot', 'vis-2')
+  assert.equal(blockedVisual.details.isError, true)
+  assert.equal(blockedVisual.browserImage, undefined)
+  assert.equal(blockedVisual.details.browserTiming?.connections, 0)
+
+  // Native click, type, fill_form, select_option, press_key, button download, and collect_table.
+  for (const [action, id, input] of [
+    ['click', 'clk-1', { target: 'e1' }],
+    ['type', 'typ-1', { target: 'e2', text: 'Yuanji', submit: true }],
+    ['fill_form', 'frm-1', { fields: [{ target: 'e2', type: 'textbox', value: 'Filled' }] }],
+    ['select_option', 'sel-1', { target: 'e3', values: ['B'] }],
+    ['press_key', 'key-1', { key: 'Enter' }],
+  ] as const) {
+    assert.equal(f.prepare(action, id, input)?.kind, 'allow', action)
+    const res = await f.execute(action, id, input)
+    assert.equal(res.details.isError, false, `${action}: ${res.content[0]!.text}`)
+    assert.equal(res.details.browserTiming?.connections, 0, action)
+    assert.equal(res.details.browserTiming?.reuses, 0, action)
+  }
+
+  // Native button-triggered download.
+  let savedBytes = ''
+  assert.equal(f.runtime.prepareBrowserCall!(name('download'), 'dl-1', { target: 'e4', filename: 'bill.csv' }, {
+    vision: false,
+    output: { publish: async (_file, bytes) => { savedBytes = Buffer.from(bytes).toString(); return { path: 'bill.csv', registered: true } } },
+  })?.kind, 'allow')
+  const dl = await f.execute('download', 'dl-1', { target: 'e4', filename: 'bill.csv' })
+  assert.equal(dl.details.isError, false, dl.content[0]!.text)
+  assert.equal(dl.details.browserTiming?.connections, 0)
+  assert.equal(savedBytes, 'native csv body')
+
+  // Native collect_table pagination click.
+  const tableInputs = new Map<string, Buffer>()
+  assert.equal(f.runtime.prepareBrowserCall!(name('collect_table'), 'tbl-1', { expectedRows: 2 }, {
+    allowExtract: true, vision: false, tableInputs,
+  })?.kind, 'allow')
+  const tbl = await f.execute('collect_table', 'tbl-1', { expectedRows: 2 })
+  assert.equal(tbl.details.isError, false, tbl.content[0]!.text)
+  assert.equal(tbl.details.browserTiming?.connections, 0)
+  assert.equal(tbl.details.browserTiming?.reuses, 0)
+  assert.equal(tablePage, 2)
+
+  assert.deepEqual(dispatched.map(entry => entry.action), ['click', 'type', 'fill_form', 'select_option', 'press_key', 'click', 'click'])
+  assert.equal(cdpCalls, 0)
 })

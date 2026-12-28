@@ -280,6 +280,7 @@ export function ArrangeWorkPage({ workspace, templateId, employeeId, mode, onWor
             employees={employees}
             busy={workspace.busy}
             onStart={startAuto}
+            ensureConnected={workspace.ensureConnected}
             onPlanningStart={taskModel.commit}
             attachmentBindingKey={workspace.attachmentScopeKey}
             settings={settings}

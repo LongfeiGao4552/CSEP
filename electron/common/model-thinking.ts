@@ -2,7 +2,7 @@ import type { TaskExecutionEvent } from '../../src/shared/types'
 import { redactModelTraceText } from './redact'
 
 export const MODEL_THINKING_LANGUAGE_PROMPT =
-  '如果模型会输出可展示的思考过程、推理摘要或进度说明，请用简体中文撰写。没有这些输出时正常执行任务并回复。'
+  '始终尽可能使用简体中文进行内部思考与推理，包括分析、计划、反思和可展示的思考过程。代码、命令、路径、API、字段名、专有名词以及需要引用的英文原文保留原文，不要为使用中文而翻译、删改或省略。回复语言跟随用户当前请求的语言，除非用户明确要求使用其他语言。没有思考或进度内容时正常执行任务并回复。'
 
 /** Use the completed message so credentials split across stream chunks can be redacted together. */
 export function projectModelThinking(event: TaskExecutionEvent): TaskExecutionEvent | null {

@@ -19,9 +19,11 @@ import type { WorkPlanStorePort } from '../data/work-plan-store'
 import type { KnowledgeSelection } from '../../src/shared/knowledge-selection'
 import type { ConversationScheduleDraftAction } from '../../src/shared/scheduled-creation'
 import type { ConversationQueueService } from './conversation-queue-service'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { ConversationQueueInput, ConversationQueueView } from '../../src/shared/conversation-queue'
 import type { WorkPlan } from '../domain/arrangement-plan'
+import { effectivePermissionPolicy } from '../domain/arrangement-plan'
+import type { SwitchConversationPermissionInput } from '../../src/shared/ipc'
 import type { WechatBindingService } from './wechat-binding-service'
 import { logger } from '../common/logger'
 
@@ -298,6 +300,50 @@ export class ConversationService {
     else await change()
     if (!updated) throw new AppError('INTERNAL_ERROR')
     return updated
+  }
+
+  async switchPermission(input: SwitchConversationPermissionInput): Promise<WorkPlan> {
+    const { taskId, preset } = input
+    const scope = requireScope(this.deps.scope)
+    const busyMessage = '请等待当前回复和排队消息处理完毕后再修改会话权限。'
+    const assertScope = () => {
+      const current = requireScope(this.deps.scope)
+      if (current.memberId !== scope.memberId || current.enterpriseId !== scope.enterpriseId) throw new AppError('AUTH_REQUIRED')
+    }
+    const change = async (): Promise<WorkPlan> => {
+      assertScope()
+      const task = await this.deps.taskManager.getTask(taskId)
+      if (!task || task.ownerId !== scope.memberId || task.ownerEnterpriseId !== scope.enterpriseId) throw new AppError('NOT_FOUND')
+      if (task.activeRunId || task.status === 'running' || task.status === 'waiting_approval') {
+        throw new AppError('INVALID_STATE', { message: busyMessage })
+      }
+      const store = this.deps.workPlans
+      const plan = await store?.get(scope, taskId)
+      assertScope()
+      // Channel provisioning uses the task itself as the source instead of a desktop draft.
+      if (!store || plan?.mode !== 'conversation' || plan.sourceDraftId === taskId || plan.scheduledOrigin ||
+          task.scheduledOrigin || task.scheduledFollowup || task.wechatOrigin) {
+        throw new AppError('INVALID_STATE', { message: '此记录没有可修改的桌面会话权限。' })
+      }
+      const { conversationFullFileAccess, ...previous } = plan
+      const fullAccess = preset === 'full-local' && input.approveFullFileAccess === true
+      if (preset === 'full-local' && !fullAccess) throw new AppError('INVALID_ARGUMENT', { message: '完全访问需要明确确认。' })
+      if (plan.permissions.preset === preset && (conversationFullFileAccess === true) === fullAccess) return plan
+      const permissions = effectivePermissionPolicy({
+        preset, allowedPaths: plan.permissions.allowedPaths, deniedPaths: plan.permissions.deniedPaths,
+        approvalMode: 'confirm-each',
+      })
+      const next: WorkPlan = {
+        ...previous, permissions,
+        // Background script delivery and summaries revalidate this hash before using their captured policy.
+        planHash: randomUUID(),
+        ...(fullAccess ? { conversationFullFileAccess: true as const } : {}),
+      }
+      await store.save(scope, next)
+      assertScope()
+      return next
+    }
+    return this.deps.queue ? this.deps.queue.whenIdle(taskId, change, busyMessage) : change()
   }
 
   async queue(input: ConversationQueueInput): Promise<ConversationQueueView> {

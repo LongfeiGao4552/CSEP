@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { withComposerConnector } from './composer-connectors'
+import { composerConnectorNames, requiredConnectors, requiredCustomMcps, withComposerConnector } from './composer-connectors'
+import type { CustomMcpSummary } from '../../shared/custom-mcp'
+import type { ConnectorId } from '../../shared/connectors'
 
 test('all composers preserve ordinary prompts and identify the selected connector', () => {
   assert.equal(withComposerConnector('  查询本周日程  '), '查询本周日程')
@@ -14,4 +16,24 @@ test('all composers preserve ordinary prompts and identify the selected connecto
   assert.equal(withComposerConnector('检查待处理 PR', 'github'), '请使用GitHub连接器完成以下需求：\n\n检查待处理 PR')
   assert.equal(withComposerConnector('查部门', 'yutong'), '请使用宇彤云 OS连接器完成以下需求：\n\n查部门')
   assert.equal(withComposerConnector('查分仓库存', 'wangdiantong'), '请使用旺店通旗舰版 ERP连接器完成以下需求：\n\n查分仓库存')
+})
+
+test('connection requests follow selected tools and explicit actions only once', () => {
+  for (const id of Object.keys(composerConnectorNames) as ConnectorId[]) {
+    assert.deepEqual(requiredConnectors(withComposerConnector('执行任务', id)), [id])
+  }
+  assert.deepEqual(requiredConnectors('使用钉钉连接器给马良泽发消息：测试'), ['dingtalk'])
+  assert.deepEqual(requiredConnectors('用钉钉发消息，然后从 GitHub 查询 issue，再用钉钉发送'), ['dingtalk', 'github'])
+  assert.deepEqual(requiredConnectors('不要用钉钉连接器，介绍飞书连接器。数据库的原理是什么？'), [])
+})
+
+test('explicit conversation requests detect saved disabled custom MCP services', () => {
+  const mcp = (name: string, enabled = false): CustomMcpSummary => ({ id: name, name, origin: 'https://example.com', enabled, tools: [] })
+  const directory = [mcp('microsoft-learn'), mcp('Team Search', true), mcp('github'), mcp('日志库')]
+  assert.deepEqual(requiredCustomMcps('请用 Microsoft Learn 连接器查文档，再调用「日志库」', directory), ['microsoft-learn', '日志库'])
+  assert.deepEqual(requiredCustomMcps('Use Team Search. 不要使用 Microsoft Learn，使用GitHub连接器。', directory), [])
+  assert.deepEqual(requiredCustomMcps('介绍 Microsoft Learn 连接器。查询产品文档。', directory), [])
+  assert.deepEqual(requiredCustomMcps('用 Microsoft Learned 查文档', directory), [])
+  assert.deepEqual(requiredCustomMcps('用日志库查文档', [...directory, mcp('日志')]), ['日志库'])
+  assert.deepEqual(requiredCustomMcps('用 Microsoft Learn 查文档', [...directory, mcp('Microsoft Learn')]), [])
 })

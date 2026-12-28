@@ -43,6 +43,29 @@ async function invoke(tool: ReturnType<typeof pythonTool>, input: unknown, id = 
   return JSON.parse(item.text) as { export: PythonExportResult; exportReceipt?: string; jobId?: string; mode?: string }
 }
 
+test('scheduled Python replaces binary outputs and preserves only the first version', async t => {
+  const { config, root, workspaceDir, guest, fake } = await fixture(t)
+  const filename = 'report.bin'
+  const original = Buffer.from([0, 255, 1])
+  const first = Buffer.from([32, 254, 0])
+  const second = Buffer.from([100, 253, 0])
+  const target = join(workspaceDir, filename)
+  config.scheduledBackupDirectory = join(root, 'task', 'backups')
+  await writeFile(target, original)
+  const tool = pythonTool(config, '', fake)
+  await writeFile(join(guest, filename), first)
+  const saved = await invoke(tool, request, 'first')
+  assert.equal(saved.export.error, undefined, JSON.stringify(saved))
+  assert.deepEqual(await readFile(target), first)
+  await writeFile(join(guest, filename), second)
+  const updated = await invoke(tool, request, 'second')
+  assert.equal(updated.export.error, undefined, JSON.stringify(updated))
+  assert.deepEqual(await readFile(target), second)
+  const backups = (await readdir(config.scheduledBackupDirectory)).filter(name => name.startsWith('CSEP-备份-'))
+  assert.equal(backups.length, 1)
+  assert.deepEqual(await readFile(join(config.scheduledBackupDirectory, backups[0]!)), original)
+})
+
 test('attached script timeouts match authorization, obey the scheduled budget and never submit a background job', async t => {
   const { config } = await fixture(t, false)
   let remaining = 4 * 60 * 60_000
@@ -536,7 +559,7 @@ test('fixed external script results ask only for the exact write, including same
   }
 })
 
-test('non-desktop exports and external script inputs keep the original selection requirement', async t => {
+test('external script inputs need no original selection while non-desktop replacement still does', async t => {
   const { config, root, guest, fake } = await fixture(t, false)
   const path = join(root, 'original.txt')
   await writeFile(path, 'before')
@@ -551,9 +574,13 @@ test('non-desktop exports and external script inputs keep the original selection
   assert.equal((await invoke(tool, input)).export.error?.code, 'PATH_DENIED')
   assert.deepEqual(requests.splice(0), ['run_python', 'file_select_original'])
   assert.equal(await readFile(path, 'utf8'), 'before')
-  config.toolPolicy!.allowFixedTargetScriptReplacement = true
-  await assert.rejects(invoke(tool, { purpose: 'Read external file', code: 'pass', inputs: [{ name: 'original.txt', path }] }, 'read'), /input was denied/)
-  assert.deepEqual(requests, ['run_python', 'file_select_original'])
+  const read = { purpose: 'Read external file', code: 'pass', inputs: [{ name: 'original.txt', path }] }
+  assert.equal((await invoke(tool, read, 'read')).export.status, 'not_requested')
+  assert.deepEqual(requests.splice(0), ['run_python'])
+  config.toolPolicy!.deniedPaths = [path]
+  await assert.rejects(invoke(tool, read, 'denied'), /input was denied/)
+  assert.deepEqual(requests, ['run_python'])
+  assert.equal(await readFile(path, 'utf8'), 'before')
 })
 
 test('legacy single output keeps the selected text original route without allowing a stale binding', async t => {

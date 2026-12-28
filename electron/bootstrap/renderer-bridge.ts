@@ -1,4 +1,5 @@
 import type { UpdateState } from '../../src/shared/ipc'
+import type { VirtualDesktopState } from '../../src/shared/virtual-desktop'
 import type { SkillImportStateView } from '../../src/shared/skill-import-contracts'
 import type { PlanningRecordChange } from '../../src/shared/auto-planning'
 import type { NotificationUpdate } from '../../src/shared/notification-contracts'
@@ -26,6 +27,7 @@ export interface RendererBridgeTaskObserver {
 export class RendererBridge implements RendererPort {
   wechatShareAvailable(): void { this.send(EVENT_CHANNELS.WECHAT_SHARE_AVAILABLE) }
   browserWorkspaceChanged(taskId: string): void { this.send(EVENT_CHANNELS.BROWSER_WORKSPACE_CHANGED, taskId) }
+  virtualDesktopChanged(state: VirtualDesktopState): void { this.send(EVENT_CHANNELS.VIRTUAL_DESKTOP_CHANGED, state) }
   openTaskNotification(taskId: string): void { this.send(EVENT_CHANNELS.TASK_NOTIFICATION_OPENED, taskId) }
   private window: BrowserWindow | null = null
   private rendererDocument?: RendererDocument

@@ -16,6 +16,9 @@ import { RUNTIME_FAILURE_MESSAGES } from '../../src/shared/runtime-feedback'
 export const ERROR_CODES = {
   CONVERSATION_QUEUE_FULL: { status: 409, retryable: false, level: 'warn', message: '任务队列已经满了' },
   AUTH_REQUIRED: { status: 401, retryable: false, level: 'warn', message: '请重新登录。' },
+  MCP_OAUTH_REQUIRED: { status: 401, retryable: false, level: 'warn', message: '此 MCP 服务需要 OAuth 授权。请点击「浏览器授权」，或填写服务商提供的凭据。' },
+  MCP_CREDENTIALS_REQUIRED: { status: 401, retryable: false, level: 'warn', message: 'MCP 服务要求有效凭据。请按服务商文档填写或更新请求头，再重试连接。' },
+  MCP_OAUTH_FAILED: { status: 401, retryable: false, level: 'warn', message: 'MCP OAuth 授权失败。请检查账号或服务商的授权设置，再重试。' },
   INVALID_ARGUMENT: { status: 400, retryable: false, level: 'warn', message: '请求参数不合法。' },
   MISSING_SPEC: { status: 422, retryable: false, level: 'warn', message: '生成规格尚未确定，请根据用途补充方案或向用户确认。' },
   SPEC_CONFLICT: { status: 422, retryable: false, level: 'warn', message: '生成规格相互矛盾，请核对尺寸、比例和明确要求。' },

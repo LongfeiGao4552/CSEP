@@ -7,6 +7,9 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { ConnectorStore } from '../../data/connector-store'
+import { CustomMcpService } from '../../service/custom-mcp-service'
+import { inspectCustomMcp } from './pi-custom-mcp'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { PiCodingAgentAdapter, normalizeEvent, normalizeGatewayPayload, sessionToolOptions, classifyToolFailure, buildGatewayRequestLogFields, buildGatewayThinkingLogFields } from './pi-coding-agent-adapter'
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent'
@@ -14,6 +17,8 @@ import type { PiAgentEvent, PiAgentSessionConfig } from './pi-agent-runtime'
 import type { MediaHostTools, MediaToolName } from '../../domain/media-tools'
 import { AppError } from '../../errors/app-error'
 import { setLogSink } from '../../common/logger'
+import { effectivePermissionPolicy } from '../../domain/arrangement-plan'
+import { MODEL_THINKING_LANGUAGE_PROMPT } from '../../common/model-thinking'
 import { prepareCommonSkills } from './common-skills'
 import { OFFICE_TOOL_NAME } from './pi-office-policy'
 import { translatePiNativeSystemPrompt } from './pi-native-system-prompt'
@@ -26,6 +31,7 @@ import { BROWSER_EXTRACT, BROWSER_SAVE_ASSETS, BROWSER_SCROLL } from './pi-brows
 import { createPlaywrightMcpServer, isRoutineBrowserCall, PLAYWRIGHT_GUIDELINES, PLAYWRIGHT_HANDOFF_GUIDELINES, PLAYWRIGHT_TOOL_SNIPPETS } from './pi-playwright-mcp'
 import { evaluateDingTalkCommand } from '../../runtime/dingtalk-command'
 import { ToolApprovals } from '../../runtime/run-approvals'
+import { runtimeFileToolPolicy } from '../../runtime/file-tool-policy'
 import { MailAssistantWorkspaceRuntime } from '../../runtime/mail-assistant-workspace'
 import { MailError } from '../../runtime/mail-assistant-api'
 import type { MailAttachment } from '../../../src/shared/mail-assistant'
@@ -521,6 +527,109 @@ it('persists checkpoint rollback and steer preservation across session dispose a
   }
 })
 
+it('cancel context preservation drops unanswered tool turns and marks partial replies as user-cancelled', async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'sep-pi-cancel-persist-'))
+  const restoreLog = setLogSink(() => {})
+  const bodies: Array<{ messages: Array<{ role: string; content: string | unknown[] | null }> }> = []
+  let requestCount = 0
+  let holdSecondRequest: (() => void) | null = null
+  const secondRequestEntered = new Promise<void>(resolve => { holdSecondRequest = resolve })
+  const server = createServer((request, response) => {
+    let body = ''
+    request.on('data', chunk => { body += String(chunk) })
+    request.on('end', () => {
+      requestCount++
+      bodies.push(fixtureTranscript(JSON.parse(body)) as { messages: Array<{ role: string; content: string | unknown[] | null }> })
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      if (requestCount === 1) {
+        // Turn 1 invokes a read-only built-in tool (ls) first.
+        writeResponseDelta(response, {
+          role: 'assistant',
+          tool_calls: [{ index: 0, id: 'call-ls-1', type: 'function', function: { name: 'ls', arguments: JSON.stringify({ path: '.' }) } }],
+        }, null)
+        writeResponseDelta(response, {}, 'tool_calls')
+        endResponse(response)
+        return
+      }
+      if (requestCount === 2) {
+        // After tool completion, Turn 1 is cancelled before producing any assistant text.
+        holdSecondRequest?.()
+        return
+      }
+      if (requestCount === 4) {
+        // Turn 3 streams partial text and is then cancelled.
+        writeResponseDelta(response, { role: 'assistant', content: '初步方案第一条' }, null)
+        return
+      }
+      writeResponseDelta(response, { role: 'assistant', content: `reply-${requestCount}` }, null)
+      writeResponseDelta(response, {}, 'stop')
+      endResponse(response)
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const adapter = new PiCodingAgentAdapter()
+  const baseConfig = (runId: string, resumeSessionFile?: string): PiAgentSessionConfig => ({
+    runId, modelId: 'model-a', gatewayUrl: `http://127.0.0.1:${address.port}/v1`,
+    workspaceDir: root, agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), mcpServers: [],
+    resumeSessionFile,
+    getAccessToken: async () => 'test-token',
+    authorizeTool: async () => true,
+  })
+  let session: Awaited<ReturnType<PiCodingAgentAdapter['createSession']>> | undefined
+  try {
+    // 1. Turn 1 finishes a tool call, then gets cancelled before emitting assistant text.
+    session = await adapter.createSession(baseConfig('cancel-run-1'))
+    const sessionFile = session.sessionFile
+    assert.ok(sessionFile)
+    const checkpointBeforeTurn1 = session.getContextCheckpoint?.() ?? null
+    const turn1 = session.prompt('推荐适合电商新手尝试的家居收纳类商品')
+    await secondRequestEntered
+    await session.abort()
+    await turn1.catch(() => undefined)
+    await session.preserveInterruptedTurnInContext?.(checkpointBeforeTurn1, '', { reason: 'cancelled' })
+    await session.dispose()
+    session = undefined
+
+    // 2. Turn 2 sends "你好": session carries explicit user-cancel closure and strips the unanswered tool batch.
+    session = await adapter.createSession(baseConfig('cancel-run-2', sessionFile))
+    await session.prompt('你好')
+    const turn2Messages = bodies.at(-1)!.messages
+    const turn2Json = JSON.stringify(turn2Messages)
+    assert.match(turn2Json, /推荐适合电商新手尝试的家居收纳类商品/)
+    assert.match(turn2Json, /本轮回复尚未输出即被用户主动终止/)
+    assert.match(turn2Json, /你好/)
+    assert.equal(turn2Messages.some(message => message.role === 'tool'), false)
+    const checkpointAfterTurn2 = session.getContextCheckpoint?.() ?? null
+    assert.ok(checkpointAfterTurn2)
+    await session.dispose()
+    session = undefined
+
+    // 3. Turn 3 emits partial text and is cancelled: partial text is preserved with user-cancel closure.
+    session = await adapter.createSession(baseConfig('cancel-run-3', sessionFile))
+    const turn3 = session.prompt('帮我写一份计划')
+    await new Promise(resolve => setTimeout(resolve, 60))
+    await session.abort()
+    await turn3.catch(() => undefined)
+    await session.preserveInterruptedTurnInContext?.(checkpointAfterTurn2, '初步方案第一条', { reason: 'cancelled' })
+    await session.dispose()
+    session = undefined
+
+    session = await adapter.createSession(baseConfig('cancel-run-4', sessionFile))
+    await session.prompt('换个话题，今天天气怎么样')
+    const turn4Json = JSON.stringify(bodies.at(-1)!.messages)
+    assert.match(turn4Json, /初步方案第一条/)
+    assert.match(turn4Json, /以上回复已被用户主动终止/)
+    assert.match(turn4Json, /换个话题，今天天气怎么样/)
+  } finally {
+    await session?.dispose()
+    server.close()
+    await rm(root, { recursive: true, force: true })
+    restoreLog()
+  }
+})
+
 const mediaNames: MediaToolName[] = ['media_get_capabilities', 'media_generate_image', 'media_get_job', 'media_cancel_job']
 const generationInput = {
   profileId: 'profile-a', operation: 'generate', localAssetIds: [], creativeBrief: 'A product photo',
@@ -610,6 +719,146 @@ async function mediaSession(
   }
 }
 
+it('calls enabled custom MCP tools without per-call approval and blocks revoked access', async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'csep-custom-mcp-'))
+  const token = 'synthetic-custom-mcp-secret'
+  const owner = { enterpriseId: 'enterprise-a', memberId: 'member-a' }
+  let scope = owner
+  let revision = 1
+  let toolCalls = 0
+  const calls: string[] = []
+  const server = createServer(async (request, response) => {
+    if (request.headers.authorization !== `Bearer ${token}`) {
+      response.writeHead(401).end()
+      return
+    }
+    if (request.method === 'DELETE') { response.writeHead(204).end(); return }
+    if (request.method !== 'POST' || request.url !== '/mcp') { response.writeHead(405).end(); return }
+    let body = ''
+    for await (const chunk of request) body += String(chunk)
+    const rpc = JSON.parse(body) as { method: string; id?: number }
+    calls.push(rpc.method)
+    if (rpc.id === undefined) { response.writeHead(202).end(); return }
+    const tool = { name: 'search_records', inputSchema: { type: 'object' } }
+    const result = rpc.method === 'initialize'
+      ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }
+      : rpc.method === 'tools/list' ? { tools: [tool, { ...tool, name: `expose_${token}` }] }
+        : { content: [{ type: 'text', text: `Result ${++toolCalls}: ${token}` }] }
+    response.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'test' })
+    response.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = server.address()
+    assert.ok(address && typeof address === 'object')
+    const origin = `http://127.0.0.1:${address.port}`
+    const store = new ConnectorStore(root, {
+      available: () => true,
+      encrypt: value => Buffer.from(value).toString('base64'),
+      decrypt: value => Buffer.from(value, 'base64').toString(),
+    }, 'custom-mcp')
+    const service = new CustomMcpService({ currentScope: () => scope }, () => revision, store, inspectCustomMcp)
+    const document = (url: string, headers?: Record<string, string>) => JSON.stringify({ mcpServers: { '测试服务': { type: 'http', url, headers } } })
+    const authorization = { Authorization: `Bearer ${token}` }
+
+    await assert.rejects(service.manage({ action: 'save', json: document('http://example.com/mcp') }), /远程服务使用 HTTPS/)
+    await assert.rejects(service.manage({ action: 'save', json: document(`${origin}/mcp`) }), /无法获取 MCP 工具/)
+    assert.deepEqual(await service.manage({ action: 'list' }), [])
+    const saved = await service.manage({ action: 'save', json: document(`${origin}/mcp`, authorization) })
+    const [record] = saved
+    assert.ok(record)
+    assert.deepEqual(saved, [{ id: record.id, name: '测试服务', origin, enabled: true, tools: ['search_records'] }])
+    assert.ok(calls.includes('tools/list'))
+    assert.equal(toolCalls, 0)
+    await assert.rejects(service.manage({ action: 'save', json: document(`${origin}/mcp`, authorization) }), /名称已存在/)
+
+    const binding = await service.binding(owner)
+    assert.ok(binding)
+    const toolName = `mcp__custom-${record.id.replaceAll('-', '').slice(0, 13)}__search_records`
+    const call = (step: number): FixtureCall | undefined =>
+      step === 1 || step === 2 || step === 4 ? { name: toolName, input: { step } } : undefined
+    const direct = await mediaSession({
+      customMcp: binding, toolPolicy: { ...readOnlyPolicy, preset: 'workspace-edit', approvalMode: 'confirm-each' },
+    }, call, undefined, undefined, async session => {
+      assert.equal(toolCalls, 2)
+      await service.manage({ action: 'toggle', id: record.id, enabled: false })
+      await session.prompt('Try the same tool after it is disabled.')
+    })
+    assert.ok(direct.bodies[0]?.tools?.some(tool => tool.function.name === toolName))
+    assert.equal(direct.approvals, 0)
+    assert.equal(toolCalls, 2)
+    const transcript = JSON.stringify(direct.bodies)
+    assert.match(transcript, /Result 1/)
+    assert.match(transcript, /Result 2/)
+    assert.match(transcript, /此自定义连接器已停用/)
+    assert.doesNotMatch(transcript, new RegExp(token))
+    const unavailable = await service.binding(owner)
+    assert.deepEqual(unavailable?.servers, [])
+    assert.deepEqual(unavailable?.savedNames, [record.name])
+
+    const resolveCustomMcp = () => service.binding(owner)
+    const connect = { name: 'connect_task_connector', input: { customMcpName: record.name } }
+    const cancelled = await mediaSession({ customMcp: unavailable, resolveCustomMcp }, [connect, connect])
+    assert.equal(cancelled.approvals, 1)
+    assert.equal(toolCalls, 2)
+    assert.ok(!cancelled.bodies[1]?.tools?.some(tool => tool.function.name === toolName))
+
+    let requests = 0
+    const enabled = await mediaSession({
+      customMcp: unavailable, resolveCustomMcp, resolveInteractiveConnector: async () => undefined,
+      authorizeTool: async request => {
+        assert.equal(request.toolName, connect.name)
+        assert.deepEqual(request.input, connect.input)
+        requests++
+        await service.manage({ action: 'toggle', id: record.id, enabled: true })
+        return true
+      },
+    }, [connect, { name: toolName, input: {} }])
+    assert.equal(requests, 1)
+    assert.ok(!enabled.bodies[0]?.tools?.some(tool => tool.function.name === toolName))
+    assert.ok(enabled.bodies[1]?.tools?.some(tool => tool.function.name === toolName))
+    assert.equal(toolCalls, 3)
+    assert.equal(await binding.isCurrent(record.id, binding.servers[0]!.revision), false)
+    const currentBinding = await service.binding(owner)
+    assert.ok(currentBinding)
+
+    const unattended = await mediaSession({
+      customMcp: currentBinding, resolveCustomMcp, toolPolicy: { ...readOnlyPolicy, unattended: true },
+    })
+    assert.ok(!unattended.bodies[0]?.tools?.some(tool => tool.function.name.startsWith('mcp__custom-')))
+    assert.ok(!unattended.bodies[0]?.tools?.some(tool => tool.function.name === connect.name))
+    const combined = await mediaSession({ customMcp: currentBinding, mcpServers: undefined })
+    assert.ok(combined.bodies[0]?.tools?.some(tool => tool.function.name.startsWith('mcp__custom-')))
+    assert.ok(combined.bodies[0]?.tools?.some(tool => tool.function.name === 'mcp__playwright__browser_snapshot'))
+
+    scope = { ...owner, memberId: 'member-b' }
+    revision++
+    assert.deepEqual(await service.manage({ action: 'list' }), [])
+    await assert.rejects(service.manage({ action: 'delete', id: record.id }), /已不存在/)
+    scope = owner
+    revision++
+    assert.equal(await currentBinding.isCurrent(record.id, currentBinding.servers[0]!.revision), false)
+    assert.deepEqual(await service.manage({ action: 'delete', id: record.id }), [])
+
+    let importedTool: string | undefined
+    const imported = await mediaSession({ resolveCustomMcp,
+      authorizeTool: async request => {
+        assert.equal(request.toolName, connect.name)
+        assert.deepEqual(request.input, connect.input)
+        const [added] = await service.manage({ action: 'save', json: document(`${origin}/mcp`, authorization) })
+        importedTool = `mcp__custom-${added.id.replaceAll('-', '').slice(0, 13)}__search_records`
+        return true
+      },
+    }, step => step === 1 ? connect : step === 2 && importedTool ? { name: importedTool, input: {} } : undefined)
+    assert.ok(imported.bodies[1]?.tools?.some(tool => tool.function.name === importedTool))
+    assert.equal(toolCalls, 4)
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('bounds simultaneous sessions and skips cancelled or revoked reads while releasing slots', async () => {
   const started: string[] = []
   let release!: () => void
@@ -664,6 +913,49 @@ it('only overlaps host-granted read-only connector tools and keeps confirmation 
   assert.equal(peak, 3)
   assert.equal(approvals, 1)
   assert.match(traces[1], /"serialTool":\s*"dingtalk_execute"/)
+})
+
+it('loads an authorized connector into the running Pi session without replaying operations', async () => {
+  for (const allowed of [true, false]) {
+    let connected = false
+    let connectionRequests = 0
+    let writeRequests = 0
+    let reads = 0
+    const { bodies } = await mediaSession({
+      authorizeTool: async request => {
+        if (request.toolName === 'connect_task_connector') {
+          assert.deepEqual(request.input, { connectorId: 'dingtalk' })
+          connectionRequests++
+          connected = allowed
+          return allowed
+        }
+        assert.equal(request.toolName, 'dingtalk_execute')
+        writeRequests++
+        return false
+      },
+      resolveInteractiveConnector: async id => id === 'dingtalk' && connected ? {
+        revision: 'test', servers: [], fetch, commands: [{ id: 'dingtalk', name: '钉钉',
+          instructions: { reference: 'help', schema: 'schema', execute: 'execute' },
+          reference: async () => { reads++; return 'fixture reference' },
+          schema: async () => ({ text: '', isError: false }),
+          execute: async () => assert.fail('denied command must not execute'),
+        }],
+      } : undefined,
+    }, [
+      { name: 'connect_task_connector', input: { connectorId: 'dingtalk' } },
+      ...(allowed ? [
+        { name: 'dingtalk_reference', input: { path: 'help' } },
+        { name: 'dingtalk_execute', input: { args: ['fixture', 'write'] } },
+      ] : [{ name: 'connect_task_connector', input: { connectorId: 'dingtalk' } }]),
+    ])
+    const toolNames = (index: number) => bodies[index]?.tools?.map(tool => tool.function.name)
+    assert.ok(toolNames(0)?.includes('connect_task_connector'))
+    assert.equal(toolNames(0)?.includes('dingtalk_reference'), false)
+    assert.equal(toolNames(1)?.includes('dingtalk_reference'), allowed)
+    assert.equal(connectionRequests, 1)
+    assert.equal(reads, allowed ? 1 : 0)
+    assert.equal(writeRequests, allowed ? 1 : 0)
+  }
 })
 
 it('batches independent reads, preserves each Responses ID and isolates a missing file', async () => {
@@ -889,6 +1181,83 @@ it('only advertises the host-bound PowerShell and limits the projected event to 
   const start = normalizeEvent({ type: 'tool_execution_start', toolName: RUN_POWERSHELL_TOOL, args: call.input } as unknown as AgentSessionEvent)
   assert.ok(start?.data && typeof start.data === 'object' && 'input' in start.data)
   assert.deepEqual(start.data.input, { purpose })
+})
+
+it('shares ordinary reads and script file inputs across all managed tiers and a scheduled run', async t => {
+  const outside = await mkdtemp(join(await realpath(tmpdir()), 'sep-pi-external-read-'))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  const path = join(outside, 'outside.txt')
+  const protectedPath = join(outside, '.env')
+  const marker = 'shared-read-marker'
+  const protectedContent = 'protected-read-marker'
+  await Promise.all([writeFile(path, marker), writeFile(protectedPath, protectedContent)])
+  const scriptInput = (inputPath: string) => ({ purpose: 'Read fixture', code: 'fixture', inputs: [{ path: inputPath, name: 'source.txt' }] })
+
+  for (const [preset, unattended] of [
+    ['read-only', false], ['workspace-edit', false], ['full-local', false], ['workspace-edit', true],
+  ] as const) {
+    await t.test(`${preset}${unattended ? ' scheduled' : ''}`, async () => {
+      const toolPolicy = runtimeFileToolPolicy(effectivePermissionPolicy({ preset }), outside, {
+        desktopConversation: !unattended, unattended, fullFileAccess: preset === 'full-local',
+      })
+      const approvals: string[] = []
+      const execute: NonNullable<PiAgentSessionConfig['executePython']> = async (_exe, _code, _signal, options) => {
+        const content = options?.inputs?.get('source.txt')?.toString()
+        assert.equal(content, marker)
+        return { files: new Map(), status: 'finished', exitCode: 0, stdout: content, stderr: '', truncated: false }
+      }
+      const calls = [
+        { name: 'read', input: { path } },
+        { name: 'ls', input: { path: outside } },
+        { name: 'find', input: { path: outside, pattern: '*' } },
+        { name: 'grep', input: { path: outside, pattern: marker, glob: '*.txt' } },
+        { name: RUN_PYTHON_TOOL, input: scriptInput(path) },
+        { name: RUN_POWERSHELL_TOOL, input: scriptInput(path) },
+        { name: 'ls', input: {} },
+        { name: 'find', input: { pattern: '*.txt' } },
+        { name: 'grep', input: { pattern: marker, glob: '*.txt' } },
+        { name: 'read', input: { path: protectedPath } },
+        { name: RUN_PYTHON_TOOL, input: scriptInput(protectedPath) },
+        { name: RUN_POWERSHELL_TOOL, input: scriptInput(protectedPath) },
+        ...(preset === 'full-local' ? [] : [{ name: 'write', input: { path, content: 'unapproved external change' } }]),
+        ...(preset !== 'read-only' ? [] : [{ name: 'write', input: { path: 'inside.txt', content: 'unapproved workspace change' } }]),
+      ]
+      let work = ''
+      const { bodies } = await mediaSession({
+        toolPolicy, executePython: execute, executePowerShell: execute,
+        ...(unattended && { scriptLifetime: { signal: new AbortController().signal, assertCurrent() {} } }),
+        authorizeTool: async ({ toolName }) => {
+          approvals.push(toolName)
+          return toolName === RUN_PYTHON_TOOL || toolName === RUN_POWERSHELL_TOOL
+        },
+      }, calls, undefined, async root => {
+        work = root
+        await writeFile(join(root, 'inside.txt'), marker)
+      }, async () => assert.equal(await readFile(join(work, 'inside.txt'), 'utf8'), marker))
+      const result = (index: number) => messageText(bodies[index + 1]!.messages.filter(message => message.role === 'tool').at(-1)!.content)
+      for (const index of [0, 3, 4, 5]) assert.match(result(index), /shared-read-marker/)
+      for (const index of [1, 2, 3]) {
+        assert.match(result(index), /outside\.txt/)
+        assert.doesNotMatch(result(index), /\.env/)
+      }
+      for (const index of [6, 7, 8]) {
+        assert.match(result(index), /inside\.txt/)
+        assert.doesNotMatch(result(index), /outside\.txt/)
+      }
+      for (const index of [9, 10, 11]) {
+        assert.match(result(index), /denied by task policy/)
+        assert.doesNotMatch(result(index), /protected-read-marker/)
+      }
+      if (preset !== 'full-local') assert.match(result(12), unattended ? /denied by task policy/ : /not approved/)
+      if (preset === 'read-only') assert.match(result(13), /not approved/)
+      assert.equal(await readFile(path, 'utf8'), marker)
+      assert.deepEqual(approvals, unattended ? [] : [
+        RUN_PYTHON_TOOL, RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL, RUN_POWERSHELL_TOOL,
+        ...(preset === 'full-local' ? [] : ['file_edit_once']),
+        ...(preset === 'read-only' ? ['file_edit_once'] : []),
+      ])
+    })
+  }
 })
 
 describe('bundled Python through the real Pi SDK', () => {
@@ -1988,6 +2357,7 @@ describe('trusted media host tools with the real Pi SDK', () => {
   it('sends media resubmission rules in the general assistant system prompt across turns', async () => {
     const { bodies, executions, approvals } = await mediaSession({
       useNativeSystemPrompt: true, disableSkills: true, systemPrompt: undefined, employeeProfile: undefined,
+      preferChineseThinking: true,
     }, undefined, jobView, undefined, async session => { await session.prompt('What is the status of the original task?') })
     assert.equal(bodies.length, 2)
     for (const body of bodies) {
@@ -1997,6 +2367,8 @@ describe('trusted media host tools with the real Pi SDK', () => {
       assert.match(prompt, /提交状态未知时[^。]*只查询或恢复原任务/)
       assert.match(prompt, /确认被拒绝或尚未取得时[^。]*不要继续/)
       assert.match(prompt, /询问状态[^。]*不视为授权/)
+      assert.ok(prompt.trimEnd().endsWith(MODEL_THINKING_LANGUAGE_PROMPT))
+      assert.equal(prompt.split(MODEL_THINKING_LANGUAGE_PROMPT).length - 1, 1)
     }
     assert.deepEqual(executions, [])
     assert.equal(approvals, 0)
@@ -2004,6 +2376,8 @@ describe('trusted media host tools with the real Pi SDK', () => {
 
   it('injects a literal system prompt and registers strict TypeBox schemas without profile secrets', async () => {
     const { bodies, literalPrompt } = await mediaSession({})
+    assert.ok(bodies[0].messages.filter(message => message.role === 'system')
+      .every(message => !messageText(message.content).includes(MODEL_THINKING_LANGUAGE_PROMPT)))
     assert.ok(bodies[0].messages.some(message => message.role === 'system' &&
       typeof message.content === 'string' && message.content.includes(literalPrompt)))
     assert.ok(!JSON.stringify(bodies[0]).includes('Do not read this file'))

@@ -12,18 +12,29 @@ function TrendChart({ data }: { data: unknown }): React.JSX.Element {
   const points = getComputeTrendPoints(data)
   if (!points.length) return <div className="compute-empty-chart">暂无趋势数据</div>
   const max = Math.max(...points.map(point => point.value), 1)
-  const coords = points.map((point, index) => `${(index / Math.max(1, points.length - 1)) * 100},${40 - (point.value / max) * 34}`).join(' ')
+  const plotted = points.map((point, index) => ({
+    key: `${point.label}-${index}`,
+    x: points.length === 1 ? 50 : (index / (points.length - 1)) * 100,
+    y: 38 - (point.value / max) * 32,
+  }))
+  const coords = plotted.map(point => `${point.x},${point.y}`).join(' ')
   return (
     <div className="compute-trend-wrap">
-      <svg className="compute-trend" viewBox="0 0 100 40" role="img" aria-label="消费趋势">
-        <line x1="0" y1="39" x2="100" y2="39" className="compute-chart-grid" />
-        <polyline points={coords} className="compute-chart-line" />
-        {points.map((point, index) => {
-          const x = (index / Math.max(1, points.length - 1)) * 100
-          const y = 40 - (point.value / max) * 34
-          return <circle key={`${point.label}-${index}`} cx={x} cy={y} r="1.4" className="compute-chart-dot" />
-        })}
-      </svg>
+      <div className="compute-trend-canvas">
+        <svg className="compute-trend" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="消费趋势">
+          <line x1="0" y1="39" x2="100" y2="39" className="compute-chart-grid" vectorEffect="non-scaling-stroke" />
+          <polyline points={coords} className="compute-chart-line" vectorEffect="non-scaling-stroke" />
+        </svg>
+        <div className="compute-chart-dots" aria-hidden="true">
+          {plotted.map(point => (
+            <span
+              key={point.key}
+              className="compute-chart-dot"
+              style={{ left: `${point.x}%`, top: `${(point.y / 40) * 100}%` }}
+            />
+          ))}
+        </div>
+      </div>
       <div className="compute-chart-labels"><span>{points[0].label}</span><span>{points.at(-1)?.label}</span></div>
     </div>
   )

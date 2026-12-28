@@ -20,7 +20,7 @@ import { hasScheduledImageContract, scheduledCreateOnlyRule, scheduledFileConfli
 import { scheduledExternalWorkTool } from '../domain/scheduled-failure-evidence'
 import { retiredScheduledExecutionMessage } from '../../src/shared/scheduled-tasks'
 import { attachmentSpreadsheetFormat } from '../../src/shared/document-formats'
-import { assertScheduledPathAvailable } from '../data/scheduled-output-directory'
+import { assertScheduledPathSafe } from '../data/scheduled-output-directory'
 import { ArrangementDeliveryValidation, buildArrangementDeliveryCorrection, resolveArrangementNodeFailure } from './arrangement-delivery-validation'
 import { inspectScheduledOutputRequirements, scheduledOutputRequirementsPrompt } from './scheduled-output-requirements'
 import { trackToolProgress } from './arrangement-tool-progress'
@@ -53,7 +53,6 @@ import type { PiTaskWorkerOptions } from '../pi/sdk/pi-task-worker'
 import { translatePiNativeSystemPrompt } from '../pi/sdk/pi-native-system-prompt'
 import { buildArrangementNodeSystemPrompt, scheduledExecutionPrompt } from './arrangement-node-prompts'
 import { buildAssistantIdentityPrompt } from './assistant-identity-prompt'
-import { MODEL_THINKING_LANGUAGE_PROMPT } from '../common/model-thinking'
 import { advanceModelRequestProgress, type ModelRequestKind, type ModelRequestProgress } from '../domain/model-request-progress'
 import { ScheduledImageAuthorizationError, type MediaRunPort, type MediaHostTools } from '../domain/media-tools'
 import type { VideoRunPort, VideoHostTools } from '../domain/video-tools'
@@ -581,6 +580,7 @@ export class ArrangementExecutor {
     let mediaSession: ArrangementMediaSession | undefined
     let terminalMediaFailure: unknown
     let scheduledAccessError: ScheduledPathDeniedError | undefined
+    let scheduledWriteAccessError: ScheduledPathDeniedError | undefined
     let websiteBlocker: DeliveryIssue | undefined
     let browserIssue: { code: string; reason: string } | undefined
     let navigationStatus: number | undefined
@@ -700,7 +700,7 @@ export class ArrangementExecutor {
           : scheduledFullFileAccess ? scheduledFullFileAccessRule : scheduledCreateOnlyRule
         prompt += `\n\n【无人值守文件权限】${fileRule}`
         if (!recovery) for (const file of node.deliverables ?? []) {
-          await assertScheduledPathAvailable(workspaceDir, file.path)
+          await assertScheduledPathSafe(workspaceDir, file.path)
         }
       }
       if (checkpoint.inputReply) prompt += `\n\n【用户补充的媒体需求】\n${JSON.stringify(checkpoint.inputReply.text)}\n根据用户补充内容更新拟提交的结构化规格与来源；保留已确认硬要求，不重复提交已有或状态未知的媒体任务。`
@@ -968,7 +968,6 @@ export class ArrangementExecutor {
         ? this.options.browserWorkspace?.scheduledAgent?.(this.options.scope, nodeRunId, browserSources,
           plan.scheduledOrigin?.manualWebsiteLogin) : undefined
       const identityPrompt = buildAssistantIdentityPrompt(plan.scheduledOrigin?.execution === 'general' ? 'general' : 'employee', employee, node.modelId)
-      const fixedPrompt = `${identityPrompt}\n\n${MODEL_THINKING_LANGUAGE_PROMPT}`
       worker = this.options.createWorker({
         context: {
           taskId, runId: nodeRunId, subscriptionId: node.subscriptionId, modelId: node.modelId,
@@ -999,6 +998,7 @@ export class ArrangementExecutor {
           tracePhase: `节点：${node.title}`,
           gatewayUrl: employee.gatewayUrl, workspaceDir,
           pythonExportStateDir: paths ? join(paths.taskDir, 'python-exports') : undefined,
+          ...(plan.scheduledOrigin && paths ? { scheduledBackupDirectory: join(paths.taskDir, 'backups') } : {}),
           ...(scriptLifetime && (executePython || executePowerShell) ? { scriptLifetime, executePython, executePowerShell } : {}),
           ...(localOnly ? {} : { scriptTimeout }),
           agentDir: paths?.agentDir ?? `${workspaceDir}/.pi-runs/${nodeRunId}`,
@@ -1012,15 +1012,16 @@ export class ArrangementExecutor {
           scheduledTextDeliverables,
           scheduledConnectorDeliverables,
           scheduledBrowserPaths: scheduledBrowserDeliverables.map(file => file.path),
+          preferChineseThinking: true,
           ...(structured ? {
             useNativeSystemPrompt: true,
             modelRequestAwareness: false,
             transformSystemPrompt: translatePiNativeSystemPrompt,
-            fixedSystemPrompt: fixedPrompt + '\n\n' + buildArrangementNodeSystemPrompt(plan, executionNode, dependencies, employee, knowledgeContext) +
+            fixedSystemPrompt: identityPrompt + '\n\n' + buildArrangementNodeSystemPrompt(plan, executionNode, dependencies, employee, knowledgeContext) +
                 scheduledOutputRequirementsPrompt(outputRequirements) + scheduledTextDeliveryPrompt +
               (scheduledConnectorDeliverables.length ? '\n如用旺店通 report 生成计划中的 Excel，传入对应的 deliverableId，不传文件名；以工具返回路径提交。' : '') +
               (mediaSession ? `\n【已授权媒体输入与原任务】\n${mediaSession.inputPrompt}\n媒体最终文件由主进程根据 mediaDeliverables 自动保存，勿自行写入或覆盖计划中的媒体路径。不要等待或轮询媒体任务；恢复时使用原任务，不重新生成。` : ''),
-          } : { systemPrompt: employee.systemPrompt, fixedSystemPrompt: fixedPrompt }),
+          } : { systemPrompt: employee.systemPrompt, fixedSystemPrompt: identityPrompt }),
           mediaTools: mediaEvidence ? mediaEvidence.wrap(mediaTools) : mediaTools,
           videoTools: mediaEvidence ? mediaEvidence.wrap(videoTools) : videoTools, toolPolicy,
           ...(attachmentInputs?.images.length ? { inputImages: attachmentInputs.images.map(image => ({ data: Buffer.from(image.bytes).toString('base64'), mimeType: image.mediaType })) } : {}),
@@ -1053,7 +1054,12 @@ export class ArrangementExecutor {
           }
           if (!structured) return
           const result = await deliveryValidation.settle(response)
-          if (result.status === 'failed') { diagnosticPhase = result.stage; throw result.error }
+          if (result.status === 'failed') {
+            diagnosticPhase = result.stage
+            if (scheduledWriteAccessError && result.stage === 'decision' && delivery.issues.every(issue =>
+              issue.code === 'FILE_MISSING' || issue.code === 'STALE_SCHEDULED_FILE')) throw scheduledWriteAccessError
+            throw result.error
+          }
           if (result.status === 'accepted') {
             output = result.submission.summary
             if (plan.scheduledOrigin && result.submission.externalWorkBlocked) {
@@ -1095,9 +1101,11 @@ export class ArrangementExecutor {
             }
           }
           if (plan.scheduledOrigin && !scheduledAccessError && event.type === 'tool_call_blocked') {
-            const reason = (event.data as { reason?: unknown } | null)?.reason
-            if (reason === 'path-not-allowed' || reason === 'scheduled-skill-unavailable' || reason === 'scheduled-file-exists') {
-              scheduledAccessError = new ScheduledPathDeniedError(reason === 'scheduled-file-exists' ? scheduledFileConflict : reason === 'scheduled-skill-unavailable' ? scheduledSkillUnavailable : undefined)
+            const { reason, toolName } = (event.data as { reason?: unknown; toolName?: unknown } | null) ?? {}
+            if (reason === 'scheduled-file-exists' || reason === 'path-not-allowed' && (toolName === 'write' || toolName === 'edit')) {
+              scheduledWriteAccessError ??= new ScheduledPathDeniedError(reason === 'scheduled-file-exists' ? scheduledFileConflict : undefined)
+            } else if (reason === 'path-not-allowed' || reason === 'scheduled-skill-unavailable') {
+              scheduledAccessError = new ScheduledPathDeniedError(reason === 'scheduled-skill-unavailable' ? scheduledSkillUnavailable : undefined)
               // The SDK is waiting for this policy event; do not await shutdown here.
               abortWorker()
             }
@@ -1152,6 +1160,11 @@ export class ArrangementExecutor {
       })
       this.activeWorkers.set(nodeRunId, worker)
       checkControl()
+      if (plan.scheduledOrigin && node.deliverables?.some(file => file.artifact?.kind !== 'image' && file.artifact?.kind !== 'video') &&
+          delivery.scheduledFilesStartedAt === undefined && !recovery) {
+        delivery = { ...delivery, scheduledFilesStartedAt: Date.now() }
+        await saveDelivery(delivery)
+      }
       startedAt = new Date().toISOString()
       await this.emitNodeEvent(taskId, arrangementRunId, {
         type: 'arrangement_node_started', arrangementRunId, nodeId: node.id, nodeRunId,

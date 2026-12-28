@@ -196,6 +196,7 @@ const electronAPI = {
   resumeScheduledTasks: () => ipcRenderer.invoke(INVOKE_CHANNELS.SCHEDULE_RESUME_SCHEDULER),
   requestKnowledge: (input: KnowledgeRequestInput) => ipcRenderer.invoke(INVOKE_CHANNELS.KNOWLEDGE_REQUEST, input),
   downloadKnowledgeDocument: (input: import('../src/shared/knowledge-contracts').KnowledgeDownloadRequest) => ipcRenderer.invoke(INVOKE_CHANNELS.KNOWLEDGE_DOWNLOAD_DOCUMENT, input),
+  manageCustomMcp: (input: import('../src/shared/custom-mcp').CustomMcpAction) => ipcRenderer.invoke(INVOKE_CHANNELS.CUSTOM_MCP, input),
   getConnectorState: (id: import('../src/shared/connectors').ConnectorId) => ipcRenderer.invoke(INVOKE_CHANNELS.CONNECTOR_STATE, id),
   configureWecomChannel: input => ipcRenderer.invoke(INVOKE_CHANNELS.WECOM_CHANNEL_CONFIGURE, input),
   connectConnector: (id: import('../src/shared/connectors').ConnectorId) => ipcRenderer.invoke(INVOKE_CHANNELS.CONNECTOR_CONNECT, id),
@@ -411,6 +412,12 @@ const electronAPI = {
     ipcRenderer.on(EVENT_CHANNELS.BROWSER_WORKSPACE_CHANGED, handler);
     return () => ipcRenderer.removeListener(EVENT_CHANNELS.BROWSER_WORKSPACE_CHANGED, handler);
   },
+  virtualDesktopCommand: input => ipcRenderer.invoke(INVOKE_CHANNELS.VIRTUAL_DESKTOP_COMMAND, input),
+  onVirtualDesktopChanged: callback => {
+    const handler = (_event: IpcRendererEvent, state: import('../src/shared/virtual-desktop').VirtualDesktopState) => callback(state);
+    ipcRenderer.on(EVENT_CHANNELS.VIRTUAL_DESKTOP_CHANGED, handler);
+    return () => ipcRenderer.removeListener(EVENT_CHANNELS.VIRTUAL_DESKTOP_CHANGED, handler);
+  },
   onTaskUpdated: callback => {
     const handler = (_event: IpcRendererEvent, task: ClientTask) => callback(task);
     ipcRenderer.on(EVENT_CHANNELS.TASK_UPDATED, handler);
@@ -442,6 +449,7 @@ const electronAPI = {
   createConversation: data => ipcRenderer.invoke(INVOKE_CHANNELS.CONVERSATION_CREATE, data),
   switchConversationEmployee: data => ipcRenderer.invoke(INVOKE_CHANNELS.TASK_SWITCH_EMPLOYEE, data),
   switchConversationModel: data => ipcRenderer.invoke(INVOKE_CHANNELS.TASK_SWITCH_MODEL, data),
+  switchConversationPermission: data => ipcRenderer.invoke(INVOKE_CHANNELS.TASK_SWITCH_PERMISSION, data),
   getArrangementContext: () => ipcRenderer.invoke(INVOKE_CHANNELS.ARRANGE_GET_CONTEXT),
   getArrangementPlan: taskId => ipcRenderer.invoke(INVOKE_CHANNELS.ARRANGE_GET_PLAN, taskId),
   getArrangementExecution: taskId => ipcRenderer.invoke(INVOKE_CHANNELS.ARRANGE_GET_EXECUTION, taskId),
