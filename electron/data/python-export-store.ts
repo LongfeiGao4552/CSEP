@@ -5,6 +5,7 @@ import { basename, dirname, join, relative } from 'node:path'
 import { z } from 'zod'
 import type { ExternalResultReceipt } from '../../src/shared/result-files'
 import { diagnoseJsonWithBackup, writeJsonAtomic } from './atomic-file'
+import { replaceScheduledFile } from './scheduled-file-backup'
 import { copyPythonBytes, pythonDirectory, pythonErrno, pythonFileIdentity, pythonRelativePath, pythonSameFile,
   PythonFileError, pythonTreeBudget, scanPythonTree, type PythonFileErrorCode } from './python-file-tree'
 
@@ -44,6 +45,7 @@ export interface PythonExportContext {
   single?: { guestName: string; external: boolean }
   requireExisting?: boolean
   requirePrivateStage?: boolean
+  scheduledBackupDirectory?: string
   signal?: AbortSignal
   assertCurrent?: () => void
   validateDirectory: (path: string) => Promise<void>
@@ -115,7 +117,7 @@ export async function openPythonExport(context: PythonExportContext) {
       }
     }
   }
-  const finish = async (journal: Journal): Promise<PythonExportResult> => {
+  const finish = async (journal: Journal, resuming = false): Promise<PythonExportResult> => {
     try {
       for (const [index, file] of journal.files.entries()) {
         checkActive()
@@ -124,10 +126,12 @@ export async function openPythonExport(context: PythonExportContext) {
         await context.validateDirectory(destinationDir)
         const previous = journal.previous
         const current = await missingStat(path)
+        const scheduledReplacement = !!context.scheduledBackupDirectory && !file.saved && current &&
+          pythonFileIdentity(current) !== file.identity
         const mayReplace = previous && current && !file.saved && pythonFileIdentity(current) === previous.identity
-        let published = mayReplace ? undefined : await verifyFile(file, path)
+        let published = mayReplace || scheduledReplacement ? undefined : await verifyFile(file, path)
         if (!published) {
-          if (file.saved) throw conflict()
+          if (file.saved || context.scheduledBackupDirectory && resuming) throw conflict()
           await verifyStage(journal)
           if (!await verifyFile(file, staged)) throw new PythonFileError('OUTPUT_SAVE_FAILED', 'Python staged output is missing. It was not regenerated.')
           const approvalParent = !previous && context.approveCreation ? await inspectParent(destinationDir) : undefined
@@ -148,7 +152,7 @@ export async function openPythonExport(context: PythonExportContext) {
           checkActive()
           const parent = await pythonDirectory(destinationDir, !single?.external)
           let approvedCurrent
-          if (previous) {
+          if (previous && !context.scheduledBackupDirectory) {
             if (!mayReplace || !context.canReplaceExisting?.(path, previous.identity) || !context.approveReplacement ||
               !await verifyFile(previous, path)) throw conflict()
             await context.approveReplacement(path, staged, previous, file.sha256)
@@ -169,7 +173,15 @@ export async function openPythonExport(context: PythonExportContext) {
           if (approvedStage && (stagedNow.size !== approvedStage.size || stagedNow.mtimeNs !== approvedStage.mtimeNs ||
             stagedNow.ctimeNs !== approvedStage.ctimeNs || stagedNow.nlink !== approvedStage.nlink)) throw conflict()
           // Only the legacy single-file text route can replace an approved existing file.
-          if (approvedCurrent) {
+          if (context.scheduledBackupDirectory) {
+            await replaceScheduledFile({ backupDirectory: context.scheduledBackupDirectory, target: path, staged,
+              expected: current ?? null, forcePublish: true, assertCurrent: async () => {
+                checkActive()
+                context.validateFile(path)
+                await context.validateDirectory(destinationDir)
+                await verifyStage(journal)
+              } })
+          } else if (approvedCurrent) {
             const now = lstatSync(path, { bigint: true })
             if (!pythonSameFile(now, approvedCurrent) || now.ctimeNs !== approvedCurrent.ctimeNs || now.mtimeNs !== approvedCurrent.mtimeNs || now.size !== approvedCurrent.size) throw conflict()
             renameSync(staged, path)
@@ -213,7 +225,7 @@ export async function openPythonExport(context: PythonExportContext) {
         (journal.previous && !single) || dirname(journal.stage) !== base ||
         !basename(journal.stage).startsWith(stagePrefix + key + '-') || journal.files.some(file => !pythonRelativePath(file.parts.join('/'))) ||
         (single && (journal.files.length !== 1 || journal.files[0]?.parts.join('/') !== single.guestName))) throw denied()
-      return finish(journal)
+      return finish(journal, true)
     },
     async collect(root: string): Promise<PythonExportResult> {
       checkActive()
@@ -227,7 +239,9 @@ export async function openPythonExport(context: PythonExportContext) {
         context.validateFile(path)
         const existing = await missingStat(path)
         if (!existing && context.requireExisting) throw conflict()
-        if (existing) {
+        if (existing && context.scheduledBackupDirectory) {
+          if (!existing.isFile() || existing.nlink !== 1n || existing.ino === 0n) throw conflict()
+        } else if (existing) {
           const id = pythonFileIdentity(existing)
           if (!single || !context.canReplaceExisting?.(path, id) || !existing.isFile() || existing.nlink !== 1n ||
             existing.size > 128n * 1024n || existing.ino === 0n) throw conflict()

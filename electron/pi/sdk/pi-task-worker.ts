@@ -85,6 +85,7 @@ export interface PiTaskWorkerContext {
   summarizeScriptJob?: PiAgentSessionConfig['summarizeScriptJob']
   scriptSummary?: { jobId: string }
   pythonExportStateDir?: PiAgentSessionConfig['pythonExportStateDir']
+  scheduledBackupDirectory?: PiAgentSessionConfig['scheduledBackupDirectory']
   disableTools?: boolean
   jsonObjectResponse?: PiAgentSessionConfig['jsonObjectResponse']
   onPlanSubmission?: PiAgentSessionConfig['onPlanSubmission']
@@ -272,6 +273,7 @@ export class PiTaskWorker {
         scriptPublication: this.context.scriptPublication,
         summarizeScriptJob: this.context.summarizeScriptJob,
         pythonExportStateDir: this.context.pythonExportStateDir,
+        scheduledBackupDirectory: this.context.scheduledBackupDirectory,
         disableTools: this.context.disableTools,
         jsonObjectResponse: this.context.jsonObjectResponse,
         onPlanSubmission: this.context.onPlanSubmission,

@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -32,6 +32,22 @@ function write(config: PiAgentSessionConfig) {
   const [tool] = managedFileTools(config)
   return (path: string, content: string, signal?: AbortSignal) => tool.execute('call', { path, content }, signal, undefined, {} as never)
 }
+
+test('scheduled full-local editing preserves an authorized original without prompting', async t => {
+  const { root, workspaceDir, config } = await fixture(t)
+  config.scheduledBackupDirectory = join(root, 'task', 'backups')
+  const policy = effectivePermissionPolicy({ preset: 'full-local', approvalMode: 'confirm-each' })
+  config.toolPolicy = runtimeFileToolPolicy(policy, workspaceDir, { unattended: true, scheduledFullFileAccess: true })
+  config.authorizeTool = async () => assert.fail('authorized scheduled edit prompted')
+  const target = join(root, 'outside.txt')
+  await writeFile(target, 'original content')
+  const tool = managedFileTools(config).find(tool => tool.name === 'edit')!
+  await tool.execute('call', { path: target, edits: [{ oldText: 'original', newText: 'updated' }] }, undefined, undefined, {} as never)
+  assert.equal(await readFile(target, 'utf8'), 'updated content')
+  const backups = (await readdir(config.scheduledBackupDirectory)).filter(name => name.startsWith('CSEP-备份-'))
+  assert.equal(backups.length, 1)
+  assert.equal(await readFile(join(config.scheduledBackupDirectory, backups[0]!), 'utf8'), 'original content')
+})
 
 test('spreadsheet tool forwards the format for authorized work files and rejects outside files', async t => {
   const { root, workspaceDir, config } = await fixture(t)

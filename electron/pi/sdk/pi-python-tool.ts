@@ -298,7 +298,7 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
           if (await realpath(config.workspaceDir) !== cwd) throw new Error('The task workspace changed before saving.')
           response.content.push({ type: 'text', text: await original.replace(binaryFile, purpose) })
         }
-        if (policy?.unattended && exported.error?.code === 'OUTPUT_CONFLICT') {
+        if (policy?.unattended && !config.scheduledBackupDirectory && exported.error?.code === 'OUTPUT_CONFLICT') {
           await config.reportPolicyEvent?.('tool_call_blocked', { reason: 'scheduled-file-exists' })
         }
         return response
@@ -385,6 +385,7 @@ async function prepareExport(config: PiAgentSessionConfig, workspace: string, id
   const pythonStateDir = config.pythonExportStateDir ?? join(config.agentDir, 'python-exports')
   const stateDir = toolName === RUN_PYTHON_TOOL ? pythonStateDir : join(dirname(pythonStateDir), 'powershell-exports')
   const store = await openPythonExport({ workspace, stateDir, callId: key, target: candidate, signal, assertCurrent,
+    scheduledBackupDirectory: policy.unattended ? config.scheduledBackupDirectory : undefined,
     single: output && { guestName: output.name, external }, validateDirectory, validateFile, register: config.registerWrittenFile,
     requireExisting: !!binding || external && existingExternal,
     requirePrivateStage: external && existingExternal && policy.fileAccess !== 'local',

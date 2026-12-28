@@ -141,6 +141,8 @@ export interface PiAgentSessionConfig {
   scriptPublication?: import('../../runtime/scoped-script-jobs').ScriptJobPublication
   summarizeScriptJob?: NonNullable<import('../../runtime/script-job-manager').ScriptJobRequest['summarize']>
   pythonExportStateDir?: string
+  /** App-owned per-task directory used to retain original scheduled files before replacement. */
+  scheduledBackupDirectory?: string
   /** Host-only: no local resource discovery, tools, attachments or disk session recovery. */
   isolatedTextOnly?: boolean
   isolatedImageInput?: boolean
