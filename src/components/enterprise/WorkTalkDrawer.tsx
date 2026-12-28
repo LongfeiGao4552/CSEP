@@ -525,14 +525,13 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
                     />
                   ) : null}
                   <KnowledgeSelector value={knowledge} onChange={setKnowledge} disabled={workspace.busy || sending} scopeKey={workspace.attachmentScopeKey} />
-                  {work.kind === 'conversation' ? <ModelSelector models={models} value={work.modelId ?? ''} title={configurationLocked ? '请等待当前回复和排队消息处理完毕后切换模型' : switchingEmployee ? '选择新员工的模型，员工切换完成后生效' : work.modelId || '选择模型'} allowEmpty={false} disabled={configurationLocked || switchingModel} onChange={modelId => { if (switchingEmployee || modelId !== work.modelId) void workspace.switchModel(work.id, modelId); }} /> : null}
-                  {modelFeedback}
+                  {work.kind === 'conversation' ? <ModelSelector models={models} value={work.modelId ?? ''} title={configurationLocked ? '请等待当前回复和排队消息处理完毕后切换模型' : switchingEmployee ? '选择新员工的模型，员工切换完成后生效' : work.modelId || '选择模型'} allowEmpty={false} showCompactIcon disabled={configurationLocked || switchingModel} onChange={modelId => { if (switchingEmployee || modelId !== work.modelId) void workspace.switchModel(work.id, modelId); }} /> : null}
                 </div>
                 <div className="ent-ask-actions">
                   {over || (!hasInitialInput && !work.lastRunId && !isReplying && queued.queue.items.length === 0) ? null : (
-                    <button type="button" className="ent-ask-stop" disabled={conversationBusy} onClick={() => { void workspace.stopWork(work.id, '用户终止了这项工作').then(() => queued.refresh()); }}>
+                    <button type="button" className="ent-ask-stop" aria-label="终止" title="终止" disabled={conversationBusy} onClick={() => { void workspace.stopWork(work.id, '用户终止了这项工作').then(() => queued.refresh()); }}>
                       <StopCircle size={13} aria-hidden />
-                      终止
+                      <span>终止</span>
                     </button>
                   )}
                   <ContextUsageIndicator taskId={work.id} scopeKey={workspace.attachmentScopeKey} />
@@ -542,6 +541,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
                   </button>
                 </div>
               </div>
+              {modelFeedback ? <div className="ent-ask-model-feedback">{modelFeedback}</div> : null}
           </AttachmentDropZone>
           </div>
         </div>
