@@ -987,4 +987,25 @@ describe('WorkDetailPage media entry', () => {
     assert.match(html, /aria-label="预览文档：report\.docx"/);
     assert.match(html, /打开所在文件夹/);
   });
+
+  it('renders resizable split divider without redundant header buttons for scheduled work detail on desktop width', () => {
+    const previousWindow = Reflect.get(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { innerWidth: 1440, localStorage: { getItem: () => null, setItem() {}, removeItem() {} } },
+    });
+    try {
+      const scheduledFlow: WorkItem = {
+        ...work, kind: 'flow', status: 'running', isActive: true,
+        workType: { state: 'resolved', kind: 'arrangement' },
+        scheduledOrigin: { definitionId: 'schedule', occurrenceId: 'occurrence' },
+      };
+      const html = renderDetail(scheduledFlow);
+      assert.match(html, /role="separator"[^>]*aria-label="调整定时任务详情宽度"/);
+      assert.doesNotMatch(html, /aria-label="展开定时任务详情"|aria-label="收起定时任务详情"/);
+    } finally {
+      if (previousWindow === undefined) Reflect.deleteProperty(globalThis, 'window');
+      else Object.defineProperty(globalThis, 'window', { configurable: true, value: previousWindow });
+    }
+  });
 });

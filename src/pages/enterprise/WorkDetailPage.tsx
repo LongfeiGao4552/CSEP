@@ -4,7 +4,7 @@ import {
   AlertTriangle, CheckCircle2, ChevronDown, Cloud, Copy, ExternalLink, FileOutput, History, Inbox, Info, LoaderCircle, MessageCircle,
   PanelRight, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Empty, StepStateChip } from '../../components/enterprise/atoms';
 import { EmployeeFace } from '../../components/enterprise/EmployeeFace';
 import { ArrangementTranscript } from '../../components/enterprise/arrange/ArrangementTranscript';
@@ -45,6 +45,71 @@ const scheduledDetailTabs = [
   { id: 'runs', label: '运行记录' },
   { id: 'configuration', label: '任务配置' },
 ] as const;
+
+const runHistorySplitPreference = 'sep.work.runHistory.split';
+
+function readSavedRunHistoryShare(): number | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const saved = Number(window.localStorage.getItem(runHistorySplitPreference));
+    return saved > 0 && saved < 1 ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function useRunHistorySplit(active: boolean) {
+  const divider = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ pointerId: number; startX: number; width: number } | null>(null);
+  const [available, setAvailable] = useState(0);
+  const [share, setShare] = useState<number | null>(readSavedRunHistoryShare);
+  const currentShare = useRef<number | null>(share);
+  const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    const handle = divider.current;
+    const container = handle?.parentElement;
+    if (!handle || !container || !active || typeof ResizeObserver === 'undefined') return;
+    const measure = () => setAvailable(Math.max(0, container.clientWidth - handle.offsetWidth));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [active]);
+
+  const min = Math.min(240, Math.round(available * 0.36));
+  const max = Math.max(min, available - Math.min(320, Math.round(available * 0.42)));
+  const clamp = (value: number) => Math.max(min, Math.min(max, Math.round(value)));
+  const defaultWidth = Math.min(360, Math.max(288, Math.round(available * 0.32)));
+  const width = available > 0 ? clamp(share === null ? defaultWidth : available * share) : undefined;
+
+  const remember = (next: number | null) => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (next === null) window.localStorage.removeItem(runHistorySplitPreference);
+      else window.localStorage.setItem(runHistorySplitPreference, String(next));
+    } catch { /* Local storage is optional. */ }
+  };
+
+  const change = (next: number | null, save = false) => {
+    currentShare.current = next;
+    setShare(next);
+    if (save) remember(next);
+  };
+
+  const resize = (pixels: number, save = false) => {
+    if (available > 0) change(clamp(pixels) / available, save);
+  };
+
+  const finish = (pointerId: number) => {
+    if (drag.current?.pointerId !== pointerId) return;
+    drag.current = null;
+    setDragging(false);
+    remember(currentShare.current);
+  };
+
+  return { divider, drag, width, min, max, resize, finish, dragging, setDragging, reset: () => change(null, true) };
+}
 
 interface Props {
   workspace: EnterpriseWorkspace;
@@ -208,6 +273,8 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
     embedded={(!origin && !work.isActive) || canDiscussResult} busy={workspace.busy} onStop={workspace.stopWork} onResults={() => openInspector('results')} />;
   const runRecord = <div className="ent-scheduled-run-record">{transcript}</div>;
   const showRunHistory = Boolean(origin && !isConversation);
+  const runHistoryVisible = showRunHistory && historyOpen && !(browserOpen && browser.expanded);
+  const historySplit = useRunHistorySplit(runHistoryVisible);
   const runHistory = historyOpen && showRunHistory && origin ? scheduledTaskRuns(schedule.data, origin.definitionId) : [];
   const worksByRun = new Map(runHistory.length ? workspace.works.flatMap(item => item.scheduledOrigin?.definitionId === origin?.definitionId
     && item.scheduledOrigin ? [[item.scheduledOrigin.occurrenceId, item.id] as const] : []) : []);
@@ -278,7 +345,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
         )}
       </div>
 
-      <div className={`ent-wk-detail${showRunHistory && historyOpen ? ' ent-wk-detail-with-run-history' : ''}`}>
+      <div className={`ent-wk-detail${runHistoryVisible ? ' ent-wk-detail-with-run-history' : ''}`}>
         {/* 主轴：两种工作类型都以内容为主体，内部滚动 */}
         <div className="ent-wk-detail-main" hidden={browserOpen && browser.expanded}>
           {!origin && !work.fromWechat && <NeedsYou work={work} workspace={workspace} mediaRetryState={isConversation ? mediaSummary.retryState : 'clear'} conversationSkipped={conversationSkipped} conversationSwitching={isConversation && conversationSwitching} onViewResults={() => openInspector('results')} />}
@@ -321,7 +388,44 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
           </section> : transcript}
           {isConversation && !origin && <InlineFileApproval taskId={work.id} />}
         </div>
-        {showRunHistory && <aside id={historyId} className="ent-wk-run-history" aria-label="定时任务详情" hidden={!historyOpen}
+        {runHistoryVisible && <div ref={historySplit.divider} className="ent-wk-split-divider" role="separator" tabIndex={0}
+          aria-label="调整定时任务详情宽度" aria-orientation="vertical" aria-controls={historyId}
+          aria-valuemin={historySplit.min} aria-valuemax={historySplit.max} aria-valuenow={historySplit.width}
+          aria-valuetext={historySplit.width === undefined ? undefined : `${historySplit.width} 像素`}
+          data-dragging={historySplit.dragging || undefined} title="拖动调整宽度，双击恢复默认"
+          onPointerDown={event => {
+            if (event.button !== 0 || historySplit.width === undefined || historySplit.drag.current) return;
+            event.preventDefault();
+            event.currentTarget.focus({ preventScroll: true });
+            event.currentTarget.setPointerCapture(event.pointerId);
+            historySplit.drag.current = { pointerId: event.pointerId, startX: event.clientX, width: historySplit.width };
+            historySplit.setDragging(true);
+          }}
+          onPointerMove={event => {
+            const start = historySplit.drag.current;
+            if (start?.pointerId === event.pointerId) historySplit.resize(start.width + start.startX - event.clientX);
+          }}
+          onPointerUp={event => historySplit.finish(event.pointerId)}
+          onPointerCancel={event => historySplit.finish(event.pointerId)}
+          onLostPointerCapture={event => historySplit.finish(event.pointerId)}
+          onDoubleClick={historySplit.reset}
+          onKeyDown={event => {
+            if (historySplit.width === undefined) return;
+            const step = event.shiftKey ? 80 : 24;
+            const positions: Record<string, number> = {
+              ArrowLeft: historySplit.width + step,
+              ArrowRight: historySplit.width - step,
+              Home: historySplit.min,
+              End: historySplit.max,
+            };
+            const next = positions[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            historySplit.resize(next, true);
+          }} />}
+        {showRunHistory && <aside id={historyId} className="ent-wk-run-history"
+          style={historySplit.width !== undefined ? { '--run-history-width': `${historySplit.width}px` } as CSSProperties : undefined}
+          aria-label="定时任务详情" hidden={!runHistoryVisible}
           onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); closeRunHistory(); } }}>
           <header className="ent-wk-run-history-heading">
             <div className="ent-sch-tabs" role="tablist" aria-label="定时任务详情">
@@ -335,7 +439,6 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
                   event.currentTarget.ownerDocument.getElementById(`${historyId}-tab-${target}`)?.focus();
                 }}>{label}</button>)}
             </div>
-            <button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="收起定时任务详情" onClick={closeRunHistory}><X size={16} aria-hidden /></button>
           </header>
           {schedule.error && <div className="ent-wk-run-history-notice" role="alert">
             <p>{schedule.error}</p>
