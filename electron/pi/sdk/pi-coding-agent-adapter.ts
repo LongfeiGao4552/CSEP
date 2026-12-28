@@ -59,6 +59,7 @@ import type {
 } from './pi-agent-runtime'
 import { MAX_RUN_AUTO_RETRIES } from './pi-agent-runtime'
 import { redactModelTraceText, redactText, redactValue } from '../../common/redact'
+import { MODEL_THINKING_LANGUAGE_PROMPT } from '../../common/model-thinking'
 import {
   BUILTIN_TOOL_NAMES,
   READ_ONLY_TOOLS,
@@ -2089,6 +2090,9 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
               if (summaryTools && !recovery) promptSections.push(arrangementToolSummaryPrompt)
               if (config.modelRequestAwareness !== false && snapshot && snapshot.kind !== 'compaction') {
                 promptSections.push(buildModelRequestAwareness(snapshot.progress, snapshot.kind))
+              }
+              if (config.preferChineseThinking && snapshot?.kind !== 'compaction') {
+                promptSections.push(MODEL_THINKING_LANGUAGE_PROMPT)
               }
               const requestContext = {
                 ...context,

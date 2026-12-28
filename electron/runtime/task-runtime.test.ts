@@ -22,7 +22,6 @@ import type { VideoHostTools, VideoRunPort } from '../domain/video-tools'
 import { ImageDownloadDeferredError } from '../domain/arrangement-media-runtime'
 import { RUNTIME_FAILURE_MESSAGES } from '../../src/shared/runtime-feedback'
 import type { TaskExecutionEvent, ToolAuthorizationRequest } from '../../src/shared/types'
-import { MODEL_THINKING_LANGUAGE_PROMPT } from '../common/model-thinking'
 import { scheduledFollowupFilePermission, type ScheduledDefinition, type ScheduledOccurrence } from '../../src/shared/scheduled-tasks'
 import { SCHEDULE_QUERY_TOOL } from '../../src/shared/scheduled-management'
 
@@ -846,7 +845,7 @@ describe('conversation task lifecycle', () => {
       resolveEmployee: id => id === employee.subscriptionId ? employee : null,
       createWorker: options => ({
         async run() {
-          assert.ok(options.context.fixedSystemPrompt?.includes(MODEL_THINKING_LANGUAGE_PROMPT))
+          assert.equal(options.context.preferChineseThinking, true)
           const base = { taskId: options.context.taskId, runId: options.context.runId, subscriptionId: options.context.subscriptionId, occurredAt: Date.now() }
           await options.onEvent({ ...base, sequence: 1, type: 'agent_start', data: {} })
           await options.onEvent({ ...base, sequence: 2, type: 'text_delta', data: { text: 'answer' } })
@@ -859,6 +858,7 @@ describe('conversation task lifecycle', () => {
           await options.onEvent({ ...base, sequence: 9, type: 'agent_settled', data: {} })
           await options.onEvent({ ...base, sequence: 10, type: 'message_end', data: { message: { role: 'assistant', content: [
             { type: 'thinking', thinking: '检查目录。 Bearer private-value' },
+            { type: 'thinking', thinking: 'Check the configuration before running the command.' },
             { type: 'thinking', thinking: 'opaque-block', redacted: true },
             { type: 'text', text: '最终回复' },
           ] } } })
@@ -886,7 +886,8 @@ describe('conversation task lifecycle', () => {
       execution: async () => runtime,
     })
     const history = await service.timeline(task.id, runs[0]!.id)
-    assert.deepEqual(pushed.at(-1), { ...timeline[9], type: 'model_thinking', data: { text: '检查目录。 Bearer [redacted]' } })
+    assert.deepEqual(pushed.at(-1), { ...timeline[9], type: 'model_thinking',
+      data: { text: '检查目录。 Bearer [redacted]\n\nCheck the configuration before running the command.' } })
     assert.deepEqual(history.filter(event => event.type === 'model_thinking'), [pushed.at(-1)])
   })
 

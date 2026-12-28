@@ -14,6 +14,7 @@ import type { PiAgentEvent, PiAgentSessionConfig } from './pi-agent-runtime'
 import type { MediaHostTools, MediaToolName } from '../../domain/media-tools'
 import { AppError } from '../../errors/app-error'
 import { setLogSink } from '../../common/logger'
+import { MODEL_THINKING_LANGUAGE_PROMPT } from '../../common/model-thinking'
 import { prepareCommonSkills } from './common-skills'
 import { OFFICE_TOOL_NAME } from './pi-office-policy'
 import { translatePiNativeSystemPrompt } from './pi-native-system-prompt'
@@ -2134,6 +2135,7 @@ describe('trusted media host tools with the real Pi SDK', () => {
   it('sends media resubmission rules in the general assistant system prompt across turns', async () => {
     const { bodies, executions, approvals } = await mediaSession({
       useNativeSystemPrompt: true, disableSkills: true, systemPrompt: undefined, employeeProfile: undefined,
+      preferChineseThinking: true,
     }, undefined, jobView, undefined, async session => { await session.prompt('What is the status of the original task?') })
     assert.equal(bodies.length, 2)
     for (const body of bodies) {
@@ -2143,6 +2145,8 @@ describe('trusted media host tools with the real Pi SDK', () => {
       assert.match(prompt, /提交状态未知时[^。]*只查询或恢复原任务/)
       assert.match(prompt, /确认被拒绝或尚未取得时[^。]*不要继续/)
       assert.match(prompt, /询问状态[^。]*不视为授权/)
+      assert.ok(prompt.trimEnd().endsWith(MODEL_THINKING_LANGUAGE_PROMPT))
+      assert.equal(prompt.split(MODEL_THINKING_LANGUAGE_PROMPT).length - 1, 1)
     }
     assert.deepEqual(executions, [])
     assert.equal(approvals, 0)
@@ -2150,6 +2154,8 @@ describe('trusted media host tools with the real Pi SDK', () => {
 
   it('injects a literal system prompt and registers strict TypeBox schemas without profile secrets', async () => {
     const { bodies, literalPrompt } = await mediaSession({})
+    assert.ok(bodies[0].messages.filter(message => message.role === 'system')
+      .every(message => !messageText(message.content).includes(MODEL_THINKING_LANGUAGE_PROMPT)))
     assert.ok(bodies[0].messages.some(message => message.role === 'system' &&
       typeof message.content === 'string' && message.content.includes(literalPrompt)))
     assert.ok(!JSON.stringify(bodies[0]).includes('Do not read this file'))

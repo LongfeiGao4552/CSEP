@@ -64,6 +64,7 @@ export interface PiTaskWorkerContext {
   virtualDesktopAvailable?: PiAgentSessionConfig['virtualDesktopAvailable']
   employeeProfile?: PiAgentSessionConfig['employeeProfile']
   fixedSystemPrompt?: string
+  preferChineseThinking?: boolean
   arrangementNodeId?: string
   toolPolicy?: PiAgentSessionConfig['toolPolicy']
   scheduledTextDeliverables?: PiAgentSessionConfig['scheduledTextDeliverables']
@@ -242,6 +243,7 @@ export class PiTaskWorker {
         virtualDesktopAvailable: this.context.virtualDesktopAvailable,
         employeeProfile: this.context.employeeProfile,
         fixedSystemPrompt: this.context.fixedSystemPrompt,
+        preferChineseThinking: this.context.preferChineseThinking,
         arrangementNodeId: this.context.arrangementNodeId,
         onModelRequest: this.onModelRequest ? async kind => {
           this.checkCancellation()
