@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { PiMessage as Message } from './pi-coding-agent-adapter'
-import { markWorkspaceImage, openWorkspaceMcp, WorkspaceMcpSession } from './pi-workspace-mcp'
+import { markWorkspaceImage, maskWorkspaceImage, openWorkspaceMcp, WorkspaceMcpSession } from './pi-workspace-mcp'
 import { Type } from 'typebox'
 import { z } from 'zod'
 import { browserWorkspaceDisplayUrl, browserWorkspaceUrl } from '../../../src/shared/browser-workspace'
@@ -10,7 +10,7 @@ import { redactText } from '../../common/redact'
 import { waitWithSignal } from '../../common/with-timeout'
 import { validOutputName } from '../../common/conversation-output-name'
 import { browserWorkspaceAllowsRedirect } from '../../common/browser-workspace-navigation'
-import { BrowserWorkspaceActionDenied, BrowserWorkspaceDataResponse, BrowserWorkspaceNavigationFailed, BrowserWorkspacePolicyDenied, BrowserWorkspaceRedirectBlocked, BrowserWorkspaceWebsiteAuthRequired, type BrowserPageAction, type BrowserWorkspaceAgent, type BrowserWorkspacePage } from '../../domain/browser-workspace'
+import { BrowserWorkspaceActionDenied, BrowserWorkspaceDataResponse, BrowserWorkspaceNavigationFailed, BrowserWorkspacePolicyDenied, BrowserWorkspaceRedirectBlocked, BrowserWorkspaceWebsiteAuthRequired, type BrowserPageAction, type BrowserPageInteract, type BrowserWorkspaceAgent, type BrowserWorkspacePage } from '../../domain/browser-workspace'
 import type { ScheduledToolExecution } from '../../domain/connectors'
 import { BrowserAssetStore } from '../../data/browser-asset-store'
 import type { BrowserHandoff } from './pi-browser-owner'
@@ -362,16 +362,19 @@ export function createEmbeddedBrowserRuntime(
     const page = current()
     assertSite(page.url, page.status)
     const revision = page.revision
-    const mcp = await session(page, signal)
+    const native = !!page.interact && (action === 'click' || action === 'type' || action === 'fill_form' || action === 'select_option' || action === 'press_key')
+    const mcp = native ? undefined : await session(page, signal)
     let clicked: { generation: string; index: number } | undefined
     let clickedDate: string | undefined
     let waitForChange: 'open' | 'search' | undefined
     const checks: Array<{ generation: string; index: number; value: string }> = []
     let paths: string[] = []
+    let formFields: { target: string; name?: string; type: string; value: string }[] | undefined
     if (referenceActions.has(action)) {
       const previous = snapshots.get(page.id)
       if (!previous || previous.revision !== page.revision || previous.url !== page.url) throw new BrowserWorkspaceActionDenied(staleTarget)
       const fields = action === 'fill_form' ? input.fields as { target: string; name?: string; type: string; value: string }[] : undefined
+      formFields = fields
       const refs = fields ? fields.map(f => f.target) : [String(input.target)]
       paths = []
       for (const [i, ref] of refs.entries()) {
@@ -400,22 +403,54 @@ export function createEmbeddedBrowserRuntime(
         if (writingText && (field || sequence)) checks.push({ generation: previous.generation, index, value: field?.value ?? String(input.text) })
         paths.push(path)
       }
-      // Only the isolated world's revalidated node paths can become MCP selectors.
-      const targets = paths.map(path => 'css:light=' + path)
-      if (fields) input = { fields: fields.map((field, i) => ({ ...field, name: field.name || field.target, target: targets[i] })) }
-      else input = { ...input, target: targets[0] }
+      if (!native) {
+        // Only the isolated world's revalidated node paths can become MCP selectors.
+        const targets = paths.map(path => 'css:light=' + path)
+        if (fields) input = { fields: fields.map((field, i) => ({ ...field, name: field.name || field.target, target: targets[i] })) }
+        else input = { ...input, target: targets[0] }
+      }
     }
     if (action === 'press_key' && await page.inspect({ action: 'verifyKey', key: String(input.key) }) !== true) {
       throw new BrowserWorkspaceActionDenied('输入目标已变化或需人工操作。')
     }
     if (revision !== page.revision) throw new BrowserWorkspaceActionDenied(staleTarget)
     // wait_for uses currentTabOrDie and does not initialize the MCP context itself.
-    if (action === 'wait_for') await mcp.call('snapshot')
+    if (action === 'wait_for') await mcp!.call('snapshot')
+    const nativeInput = (): BrowserPageInteract => {
+      if (action === 'click') {
+        return {
+          action: 'click', path: paths[0],
+          button: input.button as 'left' | 'right' | 'middle' | undefined,
+          doubleClick: input.doubleClick === true,
+        }
+      }
+      if (action === 'type') {
+        return {
+          action: 'type', path: paths[0], text: String(input.text ?? ''),
+          submit: input.submit === true, slowly: input.slowly === true,
+        }
+      }
+      if (action === 'fill_form') {
+        return {
+          action: 'fill_form',
+          fields: (formFields ?? []).map((field, i) => ({
+            path: paths[i],
+            type: field.type as 'textbox' | 'checkbox' | 'radio' | 'combobox' | 'slider',
+            value: field.value,
+          })),
+        }
+      }
+      if (action === 'select_option') {
+        return { action: 'select_option', path: paths[0], values: input.values as string[] }
+      }
+      return { action: 'press_key', key: String(input.key) }
+    }
     const dispatch = async () => {
       signal.throwIfAborted()
       if (revision !== page.revision) throw new BrowserWorkspaceActionDenied(staleTarget)
       if (sequence) sequence.inFlight = true
-      await mcp.call(action, input)
+      if (native) await page.interact!(nativeInput(), signal)
+      else await mcp!.call(action, input)
       if (sequence) {
         sequence.inFlight = false
         sequence.completedSteps++
@@ -661,13 +696,25 @@ export function createEmbeddedBrowserRuntime(
                 (name === 'navigate' && (!snapshot || snapshot.url !== page.url || snapshot.revision !== page.revision))) {
                 throw new BrowserWorkspaceActionDenied(staleTarget)
               }
-              const mcp = await session(page, combined)
-              combined.throwIfAborted()
-              if (before !== scopeKey(name)) throw new BrowserWorkspaceActionDenied(staleTarget)
               const readMarks = async () => name === 'visual_snapshot' && snapshot
                 ? page.inspect({ action: 'marks', generation: snapshot.generation }).catch(() => undefined) : undefined
-              const positions = await readMarks()
-              const image = await mcp.visualSnapshot().catch(() => undefined)
+              let image: Buffer | undefined
+              let positions: unknown
+              if (page.visualSnapshot) {
+                positions = await readMarks()
+                const captured = await page.visualSnapshot(combined).catch(() => null)
+                combined.throwIfAborted()
+                if (before !== scopeKey(name)) throw new BrowserWorkspaceActionDenied(staleTarget)
+                if (captured) {
+                  image = await maskWorkspaceImage(Buffer.from(captured.png), captured.viewport, captured.masks).catch(() => undefined)
+                }
+              } else {
+                const mcp = await session(page, combined)
+                combined.throwIfAborted()
+                if (before !== scopeKey(name)) throw new BrowserWorkspaceActionDenied(staleTarget)
+                positions = await readMarks()
+                image = await mcp.visualSnapshot().catch(() => undefined)
+              }
               combined.throwIfAborted()
               if (before !== scopeKey(name)) throw new BrowserWorkspaceActionDenied(staleTarget)
               if (!Buffer.isBuffer(image) || image.length < 4 || image.length > 2 * 1024 * 1024 ||
@@ -903,13 +950,14 @@ export function createEmbeddedBrowserRuntime(
       const startedAt = Date.now()
       try { bytes = await page.download(url, signal) } finally { timing.downloadMs = Date.now() - startedAt }
     } else if (!url && downloadButton(control) && page.captureDownload) {
-      const mcp = await session(page, signal)
+      const mcp = page.interact ? undefined : await session(page, signal)
       const path = await verify()
       const startedAt = Date.now()
       try {
         const capture = () => page.captureDownload!(signal, async () => {
           if (await verify() !== path) throw new ChangedControl(staleTarget)
-          await mcp.call('click', { target: 'css:light=' + path })
+          if (page.interact) await page.interact({ action: 'click', path }, signal)
+          else await mcp!.call('click', { target: 'css:light=' + path })
         })
         if (scheduled) {
           let captured: Uint8Array | undefined
@@ -1087,14 +1135,16 @@ export function createEmbeddedBrowserRuntime(
           return data
         }
         const advance = async (view: Parameters<typeof prepareTableAdvance>[0]) => {
-          const mcp = await session(check(), signal)
+          const targetPage = check()
+          const mcp = targetPage.interact ? undefined : await session(targetPage, signal)
           const path = await prepareTableAdvance(view, () => read(collection.page, true), checkAuth, signal, collection)
-          check()
+          const currentPage = check()
           collection.stage = 'click'
           collection.attempts++
           // Only this verified pager path is read-only. Ordinary clicks still use scheduled.submit.
           try {
-            await mcp.call('click', { target: 'css:light=' + path })
+            if (currentPage.interact) await currentPage.interact({ action: 'click', path }, signal)
+            else await mcp!.call('click', { target: 'css:light=' + path })
           } catch {
             check()
             collection.lostReceipts++

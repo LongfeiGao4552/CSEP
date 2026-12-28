@@ -295,7 +295,7 @@ function useNativeViewport(taskId: string, show: boolean, obscured: boolean) {
     // Restore may leave the layout unchanged, or report a transient overlay without a resize.
     const recovery = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return
-      if (authorized) resync()
+      if (authorized) schedule()
       else if (!attaching) void attach(0)
     }, 1500)
     const size = new ResizeObserver(schedule)

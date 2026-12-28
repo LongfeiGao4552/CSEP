@@ -1,14 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { captureButtonDownload, handleWorkspaceDownload } from './browser-workspace-download'
 import { app, session, WebContentsView, BrowserWindow, type Session, type WebContents } from 'electron'
 import { isWebsiteLoginUrl } from '../../src/shared/browser-navigation'
 import { browserWorkspaceDisplayUrl, browserWorkspaceUrl, runLoginPrefix, type BrowserWorkspaceHostCommand, type BrowserWorkspaceState, type BrowserWorkspaceViewport } from '../../src/shared/browser-workspace'
-import type { BrowserPageAction, BrowserWorkspaceAgent, BrowserWorkspaceOwner, BrowserWorkspacePage, BrowserWorkspaceRuntimePort } from '../domain/browser-workspace'
+import type { BrowserPageAction, BrowserPageInteract, BrowserVisualSnapshot, BrowserWorkspaceAgent, BrowserWorkspaceOwner, BrowserWorkspacePage, BrowserWorkspaceRuntimePort } from '../domain/browser-workspace'
 import { BrowserWorkspaceActionDenied, BrowserWorkspaceDataResponse, BrowserWorkspaceNavigationFailed, BrowserWorkspacePolicyDenied, BrowserWorkspaceRedirectBlocked } from '../domain/browser-workspace'
 import { browserWorkspaceAllowsRedirect, browserWorkspaceLoadError, sameLoginSite } from '../common/browser-workspace-navigation'
 import { logger } from '../common/logger'
 import { redactText } from '../common/redact'
+import { waitWithSignal } from '../common/with-timeout'
 import { appError } from '../errors/app-error'
 import { browserWorkspaceAllowsFrame, browserWorkspaceAllowsPage, browserWorkspaceUserAgent, installBrowserWorkspaceNetworkGuard, isAboutBlankUrl, validateBrowserFixtureOrigin } from './browser-workspace-network'
 import { connectWorkspacePage } from './browser-workspace-cdp'
@@ -19,6 +21,11 @@ const log = logger.child('browser-workspace')
 const maxTabs = 12
 const idleMs = 30 * 60_000
 const domReadyNavigationFallbackMs = 10_000
+const electronKeyMap: Record<string, string> = {
+  Enter: 'Enter', Tab: 'Tab', Escape: 'Escape', Backspace: 'Backspace', Delete: 'Delete',
+  ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+  Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+}
 const ownerKey = (owner: BrowserWorkspaceOwner) => JSON.stringify([owner.enterpriseId, owner.memberId])
 const workKey = (owner: BrowserWorkspaceOwner, taskId: string) => JSON.stringify([ownerKey(owner), taskId])
 
@@ -133,7 +140,8 @@ function usable(contents: WebContents): boolean {
 export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
   private readonly workspaces = new Map<string, Workspace>()
   private presented?: { key: string; token: string; bounds: NonNullable<BrowserWorkspaceViewport['bounds']> }
-  private readonly attached = new Map<WebContentsView, BrowserWindow>()
+  private readonly attached = new Map<WebContentsView, { parent: BrowserWindow; rect: Electron.Rectangle }>()
+  private visibleView?: WebContentsView
   private cursorView?: WebContentsView
   private readonly turns = new Map<string, symbol>()
   private backgroundWindow?: BrowserWindow
@@ -656,7 +664,7 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
       backgroundThrottling: false, disableDialogs: true,
     }
     const view = new WebContentsView(contents ? { webContents: contents } : { webPreferences })
-    view.setBounds({ x: 0, y: 0, width: 1024, height: 768 })
+    view.setBounds(this.initialTabBounds(work))
     const page = view.webContents
     if (page.session !== partition) {
       page.close()
@@ -1124,6 +1132,222 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
           if (this.cursorView === tab.view) await updateCursor(contents, 'show')
         }
       },
+      visualSnapshot: async (signal): Promise<BrowserVisualSnapshot | null> => {
+        const revision = tab.revision
+        assertSameDocument(revision)
+        signal.throwIfAborted()
+        const raw = await waitWithSignal(inspect({ action: 'visualMask' }, revision), signal)
+        if (!raw || typeof raw !== 'object' || ('protected' in raw && raw.protected !== false)) return null
+        const maskInfo = raw as {
+          viewport?: { width: number; height: number }
+          masks?: Array<{ x: number; y: number; width: number; height: number }>
+        }
+        const viewport = maskInfo.viewport
+        if (!viewport || viewport.width <= 0 || viewport.height <= 0) return null
+        assertSameDocument(revision)
+        signal.throwIfAborted()
+        await updateCursor(contents)
+        try {
+          assertSameDocument(revision)
+          signal.throwIfAborted()
+          const image = await waitWithSignal(contents.capturePage(), signal)
+          assertSameDocument(revision)
+          signal.throwIfAborted()
+          const png = image.toPNG()
+          if (!png.length) return null
+          return { png, viewport, masks: Array.isArray(maskInfo.masks) ? maskInfo.masks : [] }
+        } finally {
+          if (this.cursorView === tab.view) await updateCursor(contents, 'show')
+        }
+      },
+      interact: async (input: BrowserPageInteract, signal: AbortSignal): Promise<void> => {
+        const preserveUiFocus = async <T>(run: () => Promise<T>): Promise<T> => {
+          const ui = this.window()
+          const restore = !!(ui && !ui.isDestroyed() && this.visibleView !== tab.view && ui.webContents.isFocused())
+          try { return await run() }
+          finally {
+            if (restore && ui && !ui.isDestroyed() && !ui.webContents.isFocused()) ui.webContents.focus()
+          }
+        }
+        const waitForNavigationIfStarted = async (navStarted: () => boolean) => {
+          if (!navStarted() || signal.aborted || contents.isDestroyed() || work.activeId !== contents.id || !contents.isLoadingMainFrame()) return
+          const navSignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)])
+          await this.waitForMainFrame(contents, navSignal, undefined, { allowInPage: true, ignoreAbortWhileLoading: true }).catch(error => {
+            if (signal.aborted) throw error
+            const code = error && typeof error === 'object' && 'errno' in error && typeof error.errno === 'number' ? error.errno : -2
+            if (code === -3 && !tab.error && !tab.notice) return
+            if (error instanceof BrowserWorkspaceNavigationFailed && !tab.error && !tab.notice && !contents.isDestroyed()) return
+          })
+        }
+        const waitAck = async (kind: 'mouse' | 'key', timeoutMs = 150) => {
+          if (contents.isDestroyed()) return
+          await waitWithSignal(contents.executeJavaScriptInIsolatedWorld(1001, [{
+            code: browserPageScript({ action: 'waitInputAck', kind, timeoutMs }, false),
+          }]), signal).catch(() => undefined)
+        }
+        const dispatchKey = async (key: string) => {
+          const keyCode = electronKeyMap[key]
+          if (!keyCode) throw new BrowserWorkspaceActionDenied('不支持的按键。')
+          const revision = tab.revision
+          assertSameDocument(revision)
+          signal.throwIfAborted()
+          await waitWithSignal(inspect({ action: 'prepareKeyAck' }, revision), signal).catch(() => undefined)
+          assertSameDocument(revision)
+          signal.throwIfAborted()
+          let navStarted = false
+          const onStartNav = (_event: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean) => {
+            if (mainFrame && !inPlace) navStarted = true
+          }
+          contents.on('did-start-navigation', onStartNav)
+          try {
+            await preserveUiFocus(async () => {
+              contents.sendInputEvent({ type: 'keyDown', keyCode })
+              if (key === 'Enter') contents.sendInputEvent({ type: 'char', keyCode: '\r' })
+              contents.sendInputEvent({ type: 'keyUp', keyCode })
+            })
+            await waitAck('key')
+            await waitForNavigationIfStarted(() => navStarted)
+          } finally {
+            contents.off('did-start-navigation', onStartNav)
+          }
+        }
+        const dispatchClick = async (
+          path: string,
+          button: 'left' | 'right' | 'middle' = 'left',
+          doubleClick = false,
+          kind: 'click' | 'checkbox' | 'radio' = 'click',
+          want?: boolean,
+        ) => {
+          const revision = tab.revision
+          assertSameDocument(revision)
+          signal.throwIfAborted()
+          const raw = await waitWithSignal(inspect({ action: 'prepareTarget', path, kind, want, doubleClick }, revision), signal)
+          const prepared = raw as { ok?: boolean; done?: boolean; reason?: string; x?: number; y?: number } | null
+          if (!prepared?.ok) {
+            if (prepared?.reason === 'obscured') {
+              throw new BrowserWorkspaceActionDenied('目标元素被遮挡或暂不可交互，本次操作未执行。请滚动页面或核对当前界面。')
+            }
+            throw new BrowserWorkspaceActionDenied('浏览器页面、标签页或元素已变化，本次操作未执行。请重新读取后再操作。')
+          }
+          if (prepared.done) return
+          assertSameDocument(revision)
+          signal.throwIfAborted()
+          const cssX = prepared.x ?? 0
+          const cssY = prepared.y ?? 0
+          if (this.cursorView === tab.view) void updateCursor(contents, { x: cssX, y: cssY, pressed: true })
+          const zoom = contents.getZoomFactor()
+          const vx = Math.round(cssX * zoom)
+          const vy = Math.round(cssY * zoom)
+          let navStarted = false
+          const onStartNav = (_event: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean) => {
+            if (mainFrame && !inPlace) navStarted = true
+          }
+          contents.on('did-start-navigation', onStartNav)
+          try {
+            await preserveUiFocus(async () => {
+              contents.sendInputEvent({ type: 'mouseMove', x: vx, y: vy })
+              contents.sendInputEvent({ type: 'mouseDown', x: vx, y: vy, button, clickCount: 1 })
+              contents.sendInputEvent({ type: 'mouseUp', x: vx, y: vy, button, clickCount: 1 })
+              if (doubleClick) {
+                contents.sendInputEvent({ type: 'mouseDown', x: vx, y: vy, button, clickCount: 2 })
+                contents.sendInputEvent({ type: 'mouseUp', x: vx, y: vy, button, clickCount: 2 })
+              }
+            })
+            await waitAck('mouse')
+            await waitForNavigationIfStarted(() => navStarted)
+          } finally {
+            contents.off('did-start-navigation', onStartNav)
+          }
+        }
+        const dispatchType = async (path: string, text: string, submit = false, slowly = false) => {
+          const revision = tab.revision
+          assertSameDocument(revision)
+          signal.throwIfAborted()
+          const raw = await waitWithSignal(inspect({ action: 'prepareTarget', path, kind: 'type', text, slowly }, revision), signal)
+          const prepared = raw as { ok?: boolean; done?: boolean; hadValue?: boolean; reason?: string } | null
+          if (!prepared?.ok) {
+            if (prepared?.reason === 'readonly') throw new BrowserWorkspaceActionDenied('该控件为只读控件，本次未写入。')
+            throw new BrowserWorkspaceActionDenied('浏览器页面、标签页或元素已变化，本次操作未执行。请重新读取后再操作。')
+          }
+          if (!prepared.done) {
+            assertSameDocument(revision)
+            signal.throwIfAborted()
+            await preserveUiFocus(async () => {
+              if (slowly) {
+                const chars = [...text]
+                for (let i = 0; i < chars.length; i++) {
+                  signal.throwIfAborted()
+                  assertSameDocument(revision)
+                  const ch = chars[i]
+                  if (ch === '\n' || ch === '\r') {
+                    contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' })
+                    contents.sendInputEvent({ type: 'char', keyCode: '\r' })
+                    contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' })
+                  } else {
+                    await waitWithSignal(contents.insertText(ch), signal)
+                  }
+                  if (i + 1 < chars.length) await delay(20, undefined, { signal })
+                }
+              } else if (text.length > 0) {
+                await waitWithSignal(contents.insertText(text), signal)
+              } else if (prepared.hadValue) {
+                await waitWithSignal(inspect({ action: 'prepareKeyAck' }, revision), signal).catch(() => undefined)
+                contents.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' })
+                contents.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' })
+                await waitAck('key', 120)
+              }
+            })
+          }
+          if (submit) await dispatchKey('Enter')
+        }
+        const dispatchSelect = async (path: string, values: string[], allowTextFallback = false) => {
+          const revision = tab.revision
+          assertSameDocument(revision)
+          signal.throwIfAborted()
+          const raw = await waitWithSignal(inspect({ action: 'selectOption', path, values }, revision), signal)
+          const selected = raw as { ok?: boolean; reason?: string } | null
+          if (selected?.ok) return
+          if (allowTextFallback && selected?.reason === 'not_select') {
+            await dispatchType(path, values[0] ?? '', false, false)
+            return
+          }
+          if (selected?.reason === 'option_not_found') {
+            throw new BrowserWorkspaceActionDenied('下拉框中未找到匹配的选项，本次操作未执行。')
+          }
+          throw new BrowserWorkspaceActionDenied('浏览器页面、标签页或元素已变化，本次操作未执行。请重新读取后再操作。')
+        }
+        switch (input.action) {
+          case 'click':
+            await dispatchClick(input.path, input.button, input.doubleClick)
+            break
+          case 'type':
+            await dispatchType(input.path, input.text, input.submit, input.slowly)
+            break
+          case 'select_option':
+            await dispatchSelect(input.path, input.values)
+            break
+          case 'press_key':
+            await dispatchKey(input.key)
+            break
+          case 'fill_form':
+            for (const field of input.fields) {
+              signal.throwIfAborted()
+              if (field.type === 'textbox') await dispatchType(field.path, field.value, false, false)
+              else if (field.type === 'checkbox') await dispatchClick(field.path, 'left', false, 'checkbox', /^(?:true|1|yes|on|checked)$/i.test(field.value.trim()))
+              else if (field.type === 'radio') await dispatchClick(field.path, 'left', false, 'radio', !/^(?:false|0|no|off|unchecked)$/i.test(field.value.trim()))
+              else if (field.type === 'combobox') await dispatchSelect(field.path, [field.value], true)
+              else {
+                const revision = tab.revision
+                assertSameDocument(revision)
+                const raw = await waitWithSignal(inspect({ action: 'prepareTarget', path: field.path, kind: 'slider', text: field.value }, revision), signal)
+                if (!(raw as { ok?: boolean } | null)?.ok) {
+                  throw new BrowserWorkspaceActionDenied('浏览器页面、标签页或元素已变化，本次操作未执行。请重新读取后再操作。')
+                }
+              }
+            }
+            break
+        }
+      },
       inspect: async input => {
         if (input.action !== 'authentication') return inspect(input, tab.revision)
         assertActive()
@@ -1192,6 +1416,22 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
     }
   }
 
+  private initialTabBounds(work: Workspace): Electron.Rectangle {
+    const fallback = { x: 0, y: 0, width: 1024, height: 768 }
+    if (work.scheduledSources && !work.login) return fallback
+    const target = this.presented
+    if (!target || target.key !== workKey(work.owner, work.taskId)) return fallback
+    const window = this.window()
+    if (!window || window.isDestroyed()) return fallback
+    const [width, height] = window.getContentSize()
+    const zoom = window.webContents.getZoomFactor()
+    const x = Math.ceil(target.bounds.x * zoom)
+    const y = Math.ceil(target.bounds.y * zoom)
+    const w = Math.min(Math.floor(target.bounds.width * zoom), width - x)
+    const h = Math.min(Math.floor(target.bounds.height * zoom), height - y)
+    return w > 0 && h > 0 && x < width && y < height ? { x, y, width: w, height: h } : fallback
+  }
+
   private present(): void {
     const candidate = this.window()
     const window = candidate && !candidate.isDestroyed() ? candidate : null
@@ -1207,12 +1447,13 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
       !tab.view.webContents.isDestroyed() ? { window, view: tab.view, bounds: {
         ...bounds, width: Math.min(bounds.width, width - bounds.x), height: Math.min(bounds.height, height - bounds.y),
       } } : undefined
+    this.visibleView = visible?.view
     const cursorView = (work?.aiTurn || work?.operation) && !work.paused && !work.handoff && !work.scheduledSources ? visible?.view : undefined
     const showCursor = cursorView && cursorView !== this.cursorView
     if (this.cursorView && this.cursorView !== cursorView) void updateCursor(this.cursorView.webContents)
     this.cursorView = cursorView
     // Detached views stop producing animation frames. Keep only active operations
-    // mounted outside the client area so Playwright can check element stability.
+    // mounted outside the client area so page inspection and native input keep running.
     const views = new Map<WebContentsView, { parent: BrowserWindow; rect: Electron.Rectangle }>()
     let backgroundNeeded = false
       for (const background of this.workspaces.values()) {
@@ -1229,16 +1470,22 @@ export class BrowserWorkspace implements BrowserWorkspaceRuntimePort {
         } else if (window) views.set(view, { parent: window, rect: { x: -width - 1, y: 0, width, height } })
       }
     if (visible) views.set(visible.view, { parent: visible.window, rect: visible.bounds })
-    for (const [view, parent] of this.attached) {
-      if (!parent.isDestroyed() && parent === views.get(view)?.parent && parent.contentView.children.includes(view)) continue
-      if (!parent.isDestroyed()) parent.contentView.removeChildView(view)
+    for (const [view, entry] of this.attached) {
+      if (!entry.parent.isDestroyed() && entry.parent === views.get(view)?.parent && entry.parent.contentView.children.includes(view)) continue
+      if (!entry.parent.isDestroyed()) entry.parent.contentView.removeChildView(view)
       this.attached.delete(view)
     }
     for (const [view, { parent, rect }] of views) {
-      view.setBounds(rect)
-      if (this.attached.has(view)) continue
+      const existing = this.attached.get(view)
+      const sameRect = existing && existing.rect.x === rect.x && existing.rect.y === rect.y &&
+        existing.rect.width === rect.width && existing.rect.height === rect.height
+      if (!sameRect) view.setBounds(rect)
+      if (existing) {
+        existing.rect = rect
+        continue
+      }
       parent.contentView.addChildView(view)
-      this.attached.set(view, parent)
+      this.attached.set(view, { parent, rect })
     }
     if (!backgroundNeeded && this.backgroundWindow) {
       const hidden = this.backgroundWindow

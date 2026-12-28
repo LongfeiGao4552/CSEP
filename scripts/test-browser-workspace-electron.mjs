@@ -166,7 +166,25 @@ try {
             { routes: [...browserWorkspaceRoutes, ...fixtureRoutes], listeners: [...browserWorkspaceListeners, approve] })
           const browserOwner = new SharedBrowserOwner()
           let failAfterType = false
-          const runtime = await browserOwner.acquire('chat', async () => createEmbeddedBrowserRuntime(host.agent(owner, 'chat'), detection => approvals.request({
+          const wrapPage = page => page && new Proxy(page, {
+            get(target, prop, receiver) {
+              if (prop === 'interact' && target.interact) {
+                return async (input, signal) => {
+                  const result = await target.interact(input, signal)
+                  if (input.action === 'type' && failAfterType) {
+                    failAfterType = false
+                    throw new Error('Lost input acknowledgement')
+                  }
+                  return result
+                }
+              }
+              const value = Reflect.get(target, prop, receiver)
+              return typeof value === 'function' ? value.bind(target) : value
+            },
+          })
+          const chatAgent = host.agent(owner, 'chat')
+          const wrappedChatAgent = { ...chatAgent, current: () => wrapPage(chatAgent.current()), open: () => wrapPage(chatAgent.open()) }
+          const runtime = await browserOwner.acquire('chat', async () => createEmbeddedBrowserRuntime(wrappedChatAgent, detection => approvals.request({
             taskId: 'chat', runId: 'test', subscriptionId: 'test', toolName: 'mcp__playwright__browser_set_mode',
             input: { operation: 'manual-handoff', embedded: true, autoDetect: !!detection?.waitForCompletion },
           }, detection), { path: join(__dirname, 'outputs'), taskId: 'chat' }, async (page, signal) => {
@@ -752,6 +770,7 @@ try {
   assert.equal((await billDownload(true)).details.notExecuted, true, 'stale bill period blocks a reused button')
   await changePeriod('2026-11-01 至 2026-11-30')
   const billResult = await billDownload(true)
+  assert.equal(billResult.details.browserTiming.connections, 0, 'button download runs natively without CDP')
   assert.equal(JSON.parse(billResult.content[0].text).saved, 'fixture download', billResult.content[0].text)
   assert.equal((await readdir(join(fixture, 'downloads'))).length, 0, 'no duplicate native download')
   assert.equal(JSON.parse((await tool('tabs', { action: 'list' })).content[0].text).length, 1)
@@ -766,6 +785,7 @@ try {
   const html = await electron.evaluate((_electron, target) => globalThis.browserTest.download(target, true), htmlTarget)
   assert.equal(html.details.notExecuted,true,'ordinary navigation is not a download')
   assert.equal(protectedView.details.isError, true)
+  assert.equal(protectedView.details.browserTiming.connections, 0, 'protected visual_snapshot rejects natively without CDP')
   assert.equal(protectedView.browserImage, undefined)
   assert.match(protectedView.content[0].text, /未附图/)
   await electron.evaluate(() => globalThis.browserTest.restoreView())
@@ -784,6 +804,8 @@ try {
   const nextReceipt = await tool('click', { target: second.ref })
   console.log('Fixture click with inline snapshot ms', Math.round(performance.now() - clickStart))
   assert.equal(nextReceipt.details.isError, false)
+  assert.equal(nextReceipt.details.browserTiming.connections, 0, 'click runs natively without CDP')
+  assert.equal(nextReceipt.details.browserTiming.reuses, 0)
   const cue = await pointer()
   assert.equal(cue?.target, 'Next', JSON.stringify(cue))
   assert.ok(cue.centered && cue.arrowOnly, JSON.stringify(cue))
@@ -880,7 +902,8 @@ try {
   const filtered = await tool('click_sequence', { steps: [{ label: '筛选' }], waitForText: '筛选完成', resultContainer: '#dates' })
   console.log('Fixture filter with 350ms response', filtered.details.browserTiming)
   assert.equal(filtered.details.isError, false, filtered.content[0].text)
-  assert.equal(filtered.details.browserTiming.reuses, 1)
+  assert.equal(filtered.details.browserTiming.connections, 0, 'click_sequence runs natively without CDP')
+  assert.equal(filtered.details.browserTiming.reuses, 0)
   assert.deepEqual(JSON.parse(filtered.content[0].text).region.rows, [{ text: '筛选完成 14 条' }])
   assert.equal(JSON.parse(filtered.content[0].text).observed, undefined)
   await fixtureScript('document.querySelector("#dates").remove()')
@@ -967,6 +990,7 @@ try {
   assert.equal(batchConfirm.details.isError,false,batchConfirm.content[0].text)
   const iconRef = collision.observed.controls.find(c=>c.role==='button'&&!c.label).ref
   const markedView = await tool('visual_snapshot')
+  assert.equal(markedView.details.browserTiming.connections, 0, 'visual_snapshot runs natively without CDP')
   assert.ok(JSON.parse(markedView.content[0].text).markedRefs?.includes(iconRef),markedView.content[0].text)
   await fixtureScript('document.querySelector("#signals").remove()')
   await fixtureScript(`(() => {
@@ -1010,6 +1034,8 @@ try {
   await tool('snapshot')
   const allRows = await tool('collect_table',{table:'#collection table',expectedRows:220,maxPages:11,keyColumn:1})
   assert.equal(allRows.details.isError,false,allRows.content[0].text)
+  assert.equal(allRows.details.browserTiming.connections, 0, 'collect_table runs natively without CDP')
+  assert.equal(allRows.details.browserTiming.reuses, 0)
   const collected = JSON.parse(allRows.content[0].text)
   assert.equal(collected.pages,11)
   assert.equal(collected.rowCount,220)
@@ -1226,8 +1252,13 @@ try {
   assert.equal(JSON.parse(scrolled.content[0].text).found, true)
   const selectedOption = await tool('select_option', { target: controls.find(c => c.label === 'City').ref, values: ['B'] })
   assert.equal(selectedOption.details.isError, false, selectedOption.content[0].text)
+  assert.equal(selectedOption.details.browserTiming.connections, 0, 'select_option runs natively without CDP')
   const filledForm = await tool('fill_form', { fields: [{ target: name, type: 'textbox', name: 'Name', value: 'Test' }] })
   assert.equal(filledForm.details.isError, false, filledForm.content[0].text)
+  assert.equal(filledForm.details.browserTiming.connections, 0, 'fill_form runs natively without CDP')
+  const pressedKey = await tool('press_key', { key: 'Escape' })
+  assert.equal(pressedKey.details.isError, false, pressedKey.content[0].text)
+  assert.equal(pressedKey.details.browserTiming.connections, 0, 'press_key runs natively without CDP')
   assert.equal((await pointer())?.target, 'Name')
   await delay(1200)
   assert.equal((await pointer())?.target, 'Name', 'pointer stays during model thinking')
@@ -1398,6 +1429,7 @@ try {
   assert.deepEqual(orders.rows.flat(), Array.from({length:220}, (_, i) => String(i + 1)))
   assert.equal(orders.submissions, 0, 'verified pagination is not a business submission')
   assert.equal(orders.timing.steps, 10)
+  assert.equal(orders.timing.connections, 0, 'scheduled collectOrders runs natively without CDP')
   assert.equal(orders.timing.collection.lostReceipts, 0)
   process.stdout.write('PASS: scheduled hidden window collected 220 unique orders on 11 pages\n')
   const runs = await electron.evaluate((_, url) => globalThis.browserTest.scheduled(url), base)

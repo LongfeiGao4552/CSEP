@@ -797,3 +797,129 @@ test('scroll, extract, and extract_batch run natively in isolated world without 
   assert.equal(JSON.parse(batched.content[0]!.text).results.length, 2)
   assert.equal(cdpCalls, 0)
 })
+
+test('visual_snapshot and interactive browser tools run natively without attaching CDP', async t => {
+  const { createCanvas, loadImage } = await import('@napi-rs/canvas')
+  const sampleCanvas = createCanvas(200, 100)
+  const ctx = sampleCanvas.getContext('2d')
+  ctx.fillStyle = '#00cc00'
+  ctx.fillRect(0, 0, 200, 100)
+  const samplePng = sampleCanvas.toBuffer('image/png')
+
+  let cdpCalls = 0
+  let protectedView = false
+  const dispatched: Array<Record<string, unknown>> = []
+  let tablePage = 1
+  const f = browserWorkspaceFixture(undefined, browserWorkspaceAllowsPage, true)
+  t.after(() => f.runtime.dispose())
+  const page = f.workspace.current()!
+  const originalInspect = page.inspect
+  page.connect = () => { cdpCalls++; throw new Error('CDP must not attach') }
+  page.visualSnapshot = async () => protectedView ? null : {
+    png: samplePng,
+    viewport: { width: 100, height: 50 },
+    masks: [{ x: 10, y: 10, width: 30, height: 20 }],
+  }
+  page.interact = async input => {
+    dispatched.push(input as unknown as Record<string, unknown>)
+    if (input.action === 'click' && input.path === ':root > :nth-child(9)') tablePage++
+  }
+  page.captureDownload = async (_signal, dispatch) => {
+    await dispatch()
+    return Buffer.from('native csv body')
+  }
+  page.inspect = async input => {
+    if (input.action === 'verifyKey') return true
+    if (input.action === 'matchesValue') return true
+    if (input.action === 'marks') return []
+    if (input.action === 'readTable') {
+      return {
+        headers: ['id'],
+        rows: [[String(tablePage)]],
+        current: tablePage,
+        next: tablePage < 2 ? 0 : undefined,
+        path: input.prepareNext ? ':root > :nth-child(9)' : undefined,
+      }
+    }
+    if (input.action === 'snapshot') {
+      return {
+        text: 'Native fixture',
+        limited: false,
+        controls: [
+          { role: 'button', label: 'Next' },
+          { role: 'input', label: 'Name', inputType: 'text' },
+          { role: 'select', label: 'City' },
+          { role: 'button', label: '导出账单' },
+        ],
+      }
+    }
+    return originalInspect(input)
+  }
+
+  assert.equal(f.prepare('snapshot', 'snap-0')?.kind, 'allow')
+  assert.equal((await f.execute('snapshot', 'snap-0')).details.isError, false)
+
+  // Native visual_snapshot masks in memory without CDP and scales to CSS viewport.
+  assert.equal(f.prepare('visual_snapshot', 'vis-1')?.kind, 'allow')
+  const visual = await f.execute('visual_snapshot', 'vis-1')
+  assert.equal(visual.details.isError, false)
+  assert.equal(visual.details.browserTiming?.connections, 0)
+  assert.ok(visual.browserImage)
+  const decoded = await loadImage(Buffer.from(visual.browserImage!.data, 'base64'))
+  assert.equal(decoded.width, 100)
+  assert.equal(decoded.height, 50)
+  const probe = createCanvas(100, 50).getContext('2d')
+  probe.drawImage(decoded, 0, 0)
+  const maskedPx = probe.getImageData(25, 20, 1, 1).data
+  const greenPx = probe.getImageData(80, 40, 1, 1).data
+  assert.ok(Math.abs(maskedPx[0] - 48) < 10 && Math.abs(maskedPx[1] - 48) < 10 && Math.abs(maskedPx[2] - 48) < 10)
+  assert.ok(greenPx[1] > 180 && greenPx[0] < 30)
+
+  // Protected view rejects without falling back to CDP.
+  protectedView = true
+  assert.equal(f.prepare('visual_snapshot', 'vis-2')?.kind, 'allow')
+  const blockedVisual = await f.execute('visual_snapshot', 'vis-2')
+  assert.equal(blockedVisual.details.isError, true)
+  assert.equal(blockedVisual.browserImage, undefined)
+  assert.equal(blockedVisual.details.browserTiming?.connections, 0)
+
+  // Native click, type, fill_form, select_option, press_key, button download, and collect_table.
+  for (const [action, id, input] of [
+    ['click', 'clk-1', { target: 'e1' }],
+    ['type', 'typ-1', { target: 'e2', text: 'Yuanji', submit: true }],
+    ['fill_form', 'frm-1', { fields: [{ target: 'e2', type: 'textbox', value: 'Filled' }] }],
+    ['select_option', 'sel-1', { target: 'e3', values: ['B'] }],
+    ['press_key', 'key-1', { key: 'Enter' }],
+  ] as const) {
+    assert.equal(f.prepare(action, id, input)?.kind, 'allow', action)
+    const res = await f.execute(action, id, input)
+    assert.equal(res.details.isError, false, `${action}: ${res.content[0]!.text}`)
+    assert.equal(res.details.browserTiming?.connections, 0, action)
+    assert.equal(res.details.browserTiming?.reuses, 0, action)
+  }
+
+  // Native button-triggered download.
+  let savedBytes = ''
+  assert.equal(f.runtime.prepareBrowserCall!(name('download'), 'dl-1', { target: 'e4', filename: 'bill.csv' }, {
+    vision: false,
+    output: { publish: async (_file, bytes) => { savedBytes = Buffer.from(bytes).toString(); return { path: 'bill.csv', registered: true } } },
+  })?.kind, 'allow')
+  const dl = await f.execute('download', 'dl-1', { target: 'e4', filename: 'bill.csv' })
+  assert.equal(dl.details.isError, false, dl.content[0]!.text)
+  assert.equal(dl.details.browserTiming?.connections, 0)
+  assert.equal(savedBytes, 'native csv body')
+
+  // Native collect_table pagination click.
+  const tableInputs = new Map<string, Buffer>()
+  assert.equal(f.runtime.prepareBrowserCall!(name('collect_table'), 'tbl-1', { expectedRows: 2 }, {
+    allowExtract: true, vision: false, tableInputs,
+  })?.kind, 'allow')
+  const tbl = await f.execute('collect_table', 'tbl-1', { expectedRows: 2 })
+  assert.equal(tbl.details.isError, false, tbl.content[0]!.text)
+  assert.equal(tbl.details.browserTiming?.connections, 0)
+  assert.equal(tbl.details.browserTiming?.reuses, 0)
+  assert.equal(tablePage, 2)
+
+  assert.deepEqual(dispatched.map(entry => entry.action), ['click', 'type', 'fill_form', 'select_option', 'press_key', 'click', 'click'])
+  assert.equal(cdpCalls, 0)
+})

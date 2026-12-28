@@ -12,6 +12,36 @@ const localRequire = createRequire(import.meta.url)
 const marksSchema = z.array(z.object({ index: z.number().int().min(0).max(179), x: z.number().int(), y: z.number().int(),
   left: z.number().int(), top: z.number().int() })).max(180)
 
+// Scale a native viewport capture to CSS pixels and mask editable/embedded regions in memory.
+export async function maskWorkspaceImage(
+  png: Buffer,
+  viewport: { width: number; height: number },
+  masks: ReadonlyArray<{ x: number; y: number; width: number; height: number }>,
+): Promise<Buffer | undefined> {
+  const width = Math.round(viewport.width)
+  const height = Math.round(viewport.height)
+  if (width <= 0 || height <= 0 || width * height > 12_000_000) return
+  const { createCanvas, loadImage } = localRequire('@napi-rs/canvas') as typeof import('@napi-rs/canvas')
+  const source = await loadImage(png)
+  if (source.width <= 0 || source.height <= 0) return
+  const canvas = createCanvas(width, height)
+  const ctx = canvas.getContext('2d')
+  ctx.drawImage(source, 0, 0, width, height)
+  if (masks.length) {
+    ctx.fillStyle = '#303030'
+    for (const mask of masks) {
+      const x = Math.max(0, Math.min(width, mask.x))
+      const y = Math.max(0, Math.min(height, mask.y))
+      const w = Math.max(0, Math.min(width - x, mask.width))
+      const h = Math.max(0, Math.min(height - y, mask.height))
+      if (w > 0 && h > 0) ctx.fillRect(x, y, w, h)
+    }
+  }
+  const bytes = canvas.toBuffer('image/jpeg', 85)
+  if (bytes.length <= 2 * 1024 * 1024) return bytes
+  return undefined
+}
+
 // Draw on the masked JPEG only. No overlay or reference IDs are exposed to the website.
 export async function markWorkspaceImage(image: Buffer, positions: unknown, refs: string[]) {
   const marks = marksSchema.safeParse(positions).data
