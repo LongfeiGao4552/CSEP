@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, PanelLeftOpen } from 'lucide-react'
 import type { AppRoute } from '../../features/enterprise/types'
 import type { EnterpriseWorkspace } from '../../features/enterprise/useEnterpriseWorkspace'
@@ -15,6 +15,7 @@ import { groupWorkExecutions, resolveExecutionSelection } from '../../features/e
 import { WorkExecutionList } from './WorkExecutionList'
 import { WorkScheduleDialog } from '../../components/enterprise/scheduled/WorkScheduleDialog'
 import { useWorkListPagination } from '../../features/enterprise/use-work-list-pagination'
+import { useResponsiveSidebar } from '../../features/enterprise/use-responsive-sidebar'
 import { scheduledWorkRecords } from '../../features/enterprise/scheduled-task-model'
 
 type CreationRoute = Extract<AppRoute, { name: 'arrange' }>
@@ -33,8 +34,17 @@ export function WorkHubPage({ workspace }: { workspace: EnterpriseWorkspace }) {
   const [state, setState] = useState<WorkHubState>(() => enterWorkHubRoute({ filters: readWorkRecordFilters(route), selectedWorkId: null }, route))
   const [creation, setCreation] = useState<CreationRoute>(() => route.name === 'arrange' ? route : { name: 'arrange' })
   const [creationVersion, setCreationVersion] = useState(0)
-  const [listOpen, setListOpen] = useState(() => typeof window === 'undefined' || window.innerWidth >= 1180)
   const [filtersOpen, setFiltersOpen] = useState(false)
+  const [listCollapsed, setListCollapsed] = useResponsiveSidebar(1180)
+  const listOpen = !listCollapsed
+  const listPanel = useRef<HTMLDivElement>(null)
+  const reopenButton = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    const panel = listPanel.current
+    if (!panel) return
+    if (!listOpen && panel.contains(document.activeElement)) reopenButton.current?.focus()
+    panel.inert = !listOpen
+  }, [listOpen])
   const [order, setOrder] = useState(() => refreshWorkOrder(groupedWorks))
   const [workMenu, setWorkMenu] = useState<WorkMenuRequest | null>(null)
   const [scheduleSource, setScheduleSource] = useState<{ id: string; title: string } | null>(null)
@@ -68,7 +78,7 @@ export function WorkHubPage({ workspace }: { workspace: EnterpriseWorkspace }) {
   const selectedExecution = selectedGroup ? resolveExecutionSelection(selectedGroup, requestedExecution).detail : null
   const records = applyWorkOrder(filterWorkRecords(groupedWorks, state.filters), nextOrder)
   const pagination = useWorkListPagination(records, state.filters, selectedWorkId, listOpen)
-  useLayoutEffect(() => { dismissWorkMenu() }, [pagination.page, pagination.pageSize, dismissWorkMenu])
+  useLayoutEffect(() => { dismissWorkMenu() }, [pagination.page, pagination.pageSize, listOpen, dismissWorkMenu])
   const excluded = Boolean(selectedWork && !records.some(work => work.id === selectedWork.id))
   const updateFilters = (filters: WorkRecordFilterState) => {
     setState(current => ({ ...current, filters }))
@@ -76,11 +86,13 @@ export function WorkHubPage({ workspace }: { workspace: EnterpriseWorkspace }) {
     if (route.name === 'records') workspace.replaceRoute({ name: 'records', ...filters })
   }
   return <PlanningScope controller={workspace.planningController}><div className={`ent-work-hub${listOpen ? ' list-open' : ''}`}>
-    {listOpen && <WorkListPane works={groupedWorks} records={pagination.records} pagination={pagination} selectedWorkId={selectedWorkId} filters={state.filters} filtersOpen={filtersOpen} onToggleFilters={() => setFiltersOpen(open => !open)} onFilters={updateFilters} onSelect={workId => workspace.navigate({ name: 'work', workId })} onCreate={() => workspace.navigate(creation)} onClose={() => { setListOpen(false); dismissWorkMenu() }} onRetryTypes={() => workspace.retryWorkTypes()} menuWorkId={workMenu?.workId ?? null} onWorkMenu={openWorkMenu} />}
+    <div className="ent-work-list-panel" ref={listPanel}>
+      <WorkListPane works={groupedWorks} records={pagination.records} pagination={pagination} selectedWorkId={selectedWorkId} filters={state.filters} filtersOpen={filtersOpen} onToggleFilters={() => setFiltersOpen(open => !open)} onFilters={updateFilters} onSelect={workId => workspace.navigate({ name: 'work', workId })} onCreate={() => workspace.navigate(creation)} onClose={() => { setListCollapsed(true); dismissWorkMenu() }} onRetryTypes={() => workspace.retryWorkTypes()} menuWorkId={workMenu?.workId ?? null} onWorkMenu={openWorkMenu} />
+    </div>
     <WorkListActions key={workspace.attachmentScopeKey} works={groupedWorks} request={workMenu} busy={workspace.busy} onDismiss={dismissWorkMenu} onRename={workspace.renameWork} onPin={workspace.setWorkPinned} onRetry={workspace.rerunWork} onDelete={workspace.deleteWork} onSchedule={work => setScheduleSource({ id: work.id, title: work.title })} />
     {scheduleSource ? <WorkScheduleDialog key={`${workspace.attachmentScopeKey}:${scheduleSource.id}`} source={scheduleSource} scopeKey={workspace.attachmentScopeKey} onClose={() => setScheduleSource(null)} onCreated={definition => { setScheduleSource(null); workspace.navigate({ name: 'scheduled', taskId: definition.id, view: 'configuration' }) }} /> : null}
     <main className="ent-work-main" aria-label={selectedWork ? `工作：${selectedWork.title}` : '新建工作'}>
-      {!listOpen && <div className="ent-work-reopen"><IconHint label="展开工作列表"><button type="button" className="ent-work-icon" aria-label="展开工作列表" onClick={() => setListOpen(true)}><PanelLeftOpen size={18} aria-hidden /></button></IconHint><span>工作</span></div>}
+      {!listOpen && <div className="ent-work-reopen"><IconHint label="展开工作列表"><button ref={reopenButton} type="button" className="ent-work-icon" aria-label="展开工作列表" onClick={() => setListCollapsed(false)}><PanelLeftOpen size={18} aria-hidden /></button></IconHint><span>工作</span></div>}
       {excluded && <div className="ent-work-excluded" role="status"><span>当前工作不符合列表筛选，仍保留此对话。</span><button type="button" onClick={() => updateFilters(resetWorkRecordFilters())}>清除筛选</button></div>}
       {/* Keep the creation composer mounted while reading work so unsent input survives. */}
       <section className="ent-work-create" hidden={Boolean(selectedWorkId)} aria-label="新建工作">

@@ -34,6 +34,7 @@ import { useHomeDraftOwner } from '../features/enterprise/home-draft';
 import { ConversationPermissionProvider, useConversationPermissionPreference } from '../features/enterprise/conversation-permission-scope';
 import { useEmployeePageScroll } from '../features/enterprise/use-employee-page-scroll';
 import { useSkillPageScroll } from '../features/enterprise/use-skill-page-scroll';
+import { useResponsiveSidebar } from '../features/enterprise/use-responsive-sidebar';
 import type { EmployeeLoadState, UnsubscribedEmployeeStat } from '../features/enterprise/use-workspace-employees';
 import type { AppRoute } from '../features/enterprise/types';
 import type { UpdateModel } from '../features/update/use-update';
@@ -174,7 +175,9 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
     && (workspace.employeePageState.scope !== 'all' || workspace.organizationStatus !== 'loading');
   useEmployeePageScroll(scroll, contentRoute, workspace.employeePageState, workspace.updateEmployeePageState, employeePageReady);
   useSkillPageScroll(scroll, contentRoute, workspace.skillPageState, workspace.updateSkillPageState, !workspace.skillsLoading || workspace.skills.length > 0);
-  const visibleSidebarCollapsed = settingsOpen ? settingsSidebarCollapsed : sidebarCollapsed;
+  const isWorkPage = ['arrange', 'records', 'work'].includes(contentRoute.name);
+  const [compactNavigation, setCompactNavigation] = useResponsiveSidebar(1400);
+  const visibleSidebarCollapsed = settingsOpen ? settingsSidebarCollapsed : sidebarCollapsed || (isWorkPage && compactNavigation);
   const previousRoute = useRef(route);
   useLayoutEffect(() => {
     const previous = previousRoute.current;
@@ -220,7 +223,10 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
       sidebarCollapsed={visibleSidebarCollapsed}
       onToggleSidebar={() => {
         if (settingsOpen) setSettingsSidebarCollapsed(value => !value);
-        else setSidebarCollapsed(value => !value);
+        else {
+          setSidebarCollapsed(!visibleSidebarCollapsed);
+          if (isWorkPage) setCompactNavigation(false);
+        }
       }}
       actions={(
         <div className="ent-top-actions-group">
@@ -248,7 +254,7 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
   );
 
   return (
-    <div className={`ent-shell${darkMode ? ' dark' : ''}${visibleSidebarCollapsed ? ' sidebar-collapsed' : ''}${settingsOpen ? ' ent-shell-settings' : ''}${['arrange', 'records', 'work'].includes(contentRoute.name) ? ' ent-work-shell' : ''}`} data-theme={darkMode ? 'dark' : 'light'}>
+    <div className={`ent-shell${darkMode ? ' dark' : ''}${visibleSidebarCollapsed ? ' sidebar-collapsed' : ''}${settingsOpen ? ' ent-shell-settings' : ''}${isWorkPage ? ' ent-work-shell' : ''}`} data-theme={darkMode ? 'dark' : 'light'}>
       {handoffElsewhere && <div role="status" className="ent-browser-handoff-notice">
         <button type="button" className="ent-btn sm" onClick={() => openWorkspacePage({ name: 'work', workId: pendingBrowserHandoff.taskId })}>
           <Globe2 size={16} aria-hidden />浏览器等待登录或验证，返回对话
@@ -279,7 +285,7 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
         <EmployeeLoadNotice state={employeeLoad} loadingLabel="正在加载员工列表" retryLabel="重试加载员工列表" />
         <EmployeeLoadNotice state={employeeStatusLoad} loadingLabel="正在加载员工状态" retryLabel="重试加载员工状态" />
         <div
-          className={`ent-scroll${contentRoute.name === 'organization' ? ' ent-scroll-no-overflow' : ''}${contentRoute.name === 'skills' ? ' ent-scroll-skills' : ''}${isHome ? ' ent-scroll-home' : ''}${['arrange', 'records', 'work'].includes(contentRoute.name) ? ' ent-scroll-work' : ''}`}
+          className={`ent-scroll${contentRoute.name === 'organization' ? ' ent-scroll-no-overflow' : ''}${contentRoute.name === 'skills' ? ' ent-scroll-skills' : ''}${isHome ? ' ent-scroll-home' : ''}${isWorkPage ? ' ent-scroll-work' : ''}`}
           ref={scroll}
         >
           <ConversationSessionsContext.Provider value={conversationSessions}>
