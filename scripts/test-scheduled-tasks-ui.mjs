@@ -908,6 +908,38 @@ try {
       if (await historyToggle.getAttribute('aria-expanded') === 'false') await historyToggle.click()
       const workHistory = page.getByRole('complementary', { name: '定时任务详情', exact: true })
       await workHistory.getByRole('button', { name: /执行失败/, pressed: true }).waitFor()
+      const splitDivider = page.getByRole('separator', { name: '调整定时任务详情宽度', exact: true })
+      if (viewport.width === 1440) {
+        await splitDivider.waitFor()
+        const toolbarBox = await page.locator('.ent-transcript-toolbar').boundingBox()
+        const historyHeadingBox = await workHistory.locator('.ent-wk-run-history-heading').boundingBox()
+        assert.ok(toolbarBox && historyHeadingBox && Math.abs(toolbarBox.height - historyHeadingBox.height) <= 1,
+          JSON.stringify({ toolbarBox, historyHeadingBox }))
+        assert.equal(await workHistory.locator('.ent-wk-run-history-heading button[aria-label]').count(), 0)
+        const initialHistoryBox = await workHistory.boundingBox()
+        const dividerBox = await splitDivider.boundingBox()
+        assert.ok(initialHistoryBox && dividerBox)
+        const dragX = dividerBox.x + dividerBox.width / 2
+        const dragY = dividerBox.y + dividerBox.height / 2
+        await page.mouse.move(dragX, dragY)
+        await page.mouse.down()
+        await page.mouse.move(dragX - 160, dragY)
+        await page.mouse.up()
+        await page.waitForFunction(expected => (document.querySelector('.ent-wk-run-history')?.getBoundingClientRect().width ?? 0) >= expected,
+          initialHistoryBox.width + 140, { timeout: 2000 })
+        const widenedWidth = (await workHistory.boundingBox()).width
+        await splitDivider.press('ArrowRight')
+        await page.waitForFunction(expected => Math.abs((document.querySelector('.ent-wk-run-history')?.getBoundingClientRect().width ?? 0) - expected) <= 2,
+          widenedWidth - 24, { timeout: 2000 })
+        await workHistory.getByRole('tab', { name: '任务配置', exact: true }).click()
+        await workHistory.getByRole('tabpanel', { name: '任务配置', exact: true }).waitFor()
+        assert.equal(await workHistory.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
+        await splitDivider.dblclick()
+        await page.waitForFunction(expected => Math.abs((document.querySelector('.ent-wk-run-history')?.getBoundingClientRect().width ?? 0) - expected) <= 2,
+          initialHistoryBox.width, { timeout: 2000 })
+      } else if (viewport.width === 390) {
+        assert.equal(await splitDivider.isVisible(), false)
+      }
       await page.evaluate(() => window.scheduleNavigate({ name: 'scheduled', view: 'runs' }))
       await failedRunsInTable.last().locator('time').click()
       await page.waitForFunction(() => window.scheduleRoute.runId === 'run-uncertain')

@@ -68,7 +68,7 @@ export function KnowledgeSelector({ value = noKnowledgeSelection(), onChange, di
     onChange(next.size ? { mode: 'auto', knowledgeBaseIds: [...next] } : noKnowledgeSelection())
   }
   return <div className={`ent-knowledge-picker ${className}`} ref={root}>
-    <button type="button" className="ent-tool-button" aria-expanded={open} disabled={disabled} onClick={() => { setBasePage(1); setBases([]); setOpen(current => !current) }} title="选择知识库"><BookOpen size={15} aria-hidden />{summary}<ChevronUp size={13} aria-hidden className={open ? '' : 'down'} /></button>
+    <button type="button" className="ent-tool-button" aria-label={summary} aria-expanded={open} disabled={disabled} onClick={() => { setBasePage(1); setBases([]); setOpen(current => !current) }} title="选择知识库"><BookOpen size={15} aria-hidden /><span>{summary}</span><ChevronUp size={13} aria-hidden className={open ? '' : 'down'} /></button>
     {open ? createPortal(<div ref={popover} className="ent-knowledge-popover" role="dialog" aria-label="选择知识库" style={position}>
       <div className="ent-knowledge-head"><strong>知识库</strong><button type="button" className="ent-icon-btn" onClick={() => setOpen(false)} aria-label="关闭"><X size={14} /></button></div>
       <label className="ent-knowledge-search"><Search size={14} /><input value={query} onChange={event => setBaseFilter(event.target.value)} placeholder="搜索知识库" aria-label="搜索知识库" /></label>

@@ -1,4 +1,6 @@
 import { app, dialog } from 'electron'
+import { z } from 'zod'
+import { CUSTOM_MCP_CONFIG_INVALID, customMcpActionSchema, customMcpEditSnapshotSchema, customMcpSummarySchema } from '../../../src/shared/custom-mcp'
 import { connectorIdSchema, connectorStateSchema, databaseCredentialsSchema, gitHubCredentialsSchema, qqMailCredentialsSchema, WANGDIANTONG_CREDENTIALS_INVALID, wangdiantongCredentialsSchema, yutongCredentialsSchema } from '../../../src/shared/connectors'
 import { douyinShareResultSchema, douyinShortLinkSchema } from '../../../src/shared/douyin-links'
 import { MAIL_ASSISTANT_INVALID, mailAssistantCredentialsSchema } from '../../../src/shared/mail-assistant'
@@ -10,6 +12,12 @@ import { NO_INPUT, route } from '../router'
 import { wecomChannelActionSchema } from '../../../src/shared/wecom-channel'
 
 export const connectorRoutes = [
+  route(INVOKE_CHANNELS.CUSTOM_MCP, customMcpActionSchema, async (ctx, input) => {
+    if (input.action === 'read-config') {
+      return { success: true, configuration: customMcpEditSnapshotSchema.parse(await ctx.customMcp.readConfig(input.id)) }
+    }
+    return { success: true, data: z.array(customMcpSummarySchema).parse(await ctx.customMcp.manage(input)) }
+  }, { trustedMainFrame: true, invalidMessage: CUSTOM_MCP_CONFIG_INVALID }),
   route(INVOKE_CHANNELS.WECOM_CHANNEL_CONFIGURE, wecomChannelActionSchema, async (ctx, input) => {
     await ctx.connectors.configureWecom(input)
     return { success: true, data: connectorStateSchema.parse(await ctx.connectors.state('wecom')) }

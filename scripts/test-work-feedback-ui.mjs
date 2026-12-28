@@ -49,7 +49,7 @@ function Harness(){const workspace=useEnterpriseWorkspace({userId:'member',userN
 window.workspace=workspace;window.feedback=useFeedback();const [mode,setMode]=React.useState('actions');const [approval,setApproval]=React.useState(null);window.setMode=setMode;window.setApproval=setApproval;
 const approve=React.useCallback(()=>{window.calls.approve++;setApproval(null)},[]);const deny=React.useCallback(()=>{window.calls.deny++;setApproval(null)},[]);
 const revise=React.useCallback(()=>{window.calls.revise++;setApproval(null)},[]);
-const inline=approval&&isInlineFileApproval(approval.toolName);
+const inline=approval&&isInlineFileApproval(approval);
 return React.createElement('main',null,
 mode==='billing'?['image','video'].map(kind=>React.createElement('button',{key:kind,onClick:()=>{const now=Date.now();setApproval({toolName:MEDIA_BILLING_APPROVAL,registeredTool:true,requestId:'billing-'+kind,timestamp:now,expiresAt:now+60000,input:{kind,amount:'1.250000',currency:'CNY',quoteExpiresAt:now+60000,...(kind==='image'?{operation:'generate',count:2}:{operation:'video-to-video',durationSeconds:5})}})}},kind==='image'?'打开图片计费确认':'打开视频计费确认')):null,
 mode==='schedule'?React.createElement('button',{onClick:()=>setApproval({toolName:CREATE_SCHEDULED_TASK_TOOL,requestId:'schedule-review',expiresAt:Date.now()+60_000,input:{title:'每日销售统计',goal:'读取钉钉 AI 表格「销售1」，汇总销售数据。通过钉钉发送文档给示例收件人。'+(window.longSchedule?'\n\n'+('核实数据与发送权限。'.repeat(10)+'\n\n').repeat(55):'\n\n核实数据范围、异常记录与收件人权限；不重复发送结果不确定的内容。')+'\n\nDeliverables:\n- 销售统计文档',timezone:'Asia/Shanghai',firstRunAt:Date.UTC(2026,10,27,10,5),recurrence:'5 18 * * *',executor:'通用助手'}})},'打开定时任务确认'):null,

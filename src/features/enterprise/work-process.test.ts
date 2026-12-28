@@ -9,7 +9,7 @@ const activity = (toolName: string, state: WorkActivity['state'] = 'running'): W
 
 describe('user-facing work process', () => {
   it('names built-in and browser operations in Chinese, without exposing protocol names', () => {
-    for (const [tool, label] of Object.entries({ ls: '查看目录', find: '查找文件', grep: '搜索文件内容', read: '读取文件', bash: '执行命令', write: '写入文件', edit: '编辑文件', mcp__playwright__browser_navigate: '打开网页', mcp__playwright__browser_snapshot: '读取网页内容', mcp__playwright__browser_click: '点击网页元素', mcp__other__unknown: '执行扩展操作' })) {
+    for (const [tool, label] of Object.entries({ ls: '查看目录', find: '查找文件', grep: '搜索文件内容', read: '读取文件', bash: '执行命令', write: '写入文件', edit: '编辑文件', virtual_desktop_screenshot: '查看虚拟桌面画面', virtual_desktop_action: '操作虚拟桌面', virtual_desktop_action_sequence: '批量操作虚拟桌面', virtual_desktop_handoff: '等待你接管虚拟桌面', mcp__playwright__browser_navigate: '打开网页', mcp__playwright__browser_snapshot: '读取网页内容', mcp__playwright__browser_click: '点击网页元素', mcp__other__unknown: '执行扩展操作' })) {
       assert.equal(processActivityLabel(activity(tool)), label)
     }
   })

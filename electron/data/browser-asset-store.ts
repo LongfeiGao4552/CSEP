@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { link, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { validOutputName } from '../common/conversation-output-name'
 import { assertSafeId } from './scope-path'
 import { resolveUnlinkedChild } from './workspace-result-path'
 
@@ -28,7 +29,7 @@ export class BrowserAssetStore {
     const hash = createHash('sha256').update(bytes).digest('hex')
     const name = `${hash}.${extension}`
     const path = ['成果', this.taskId, folder, name].join('/')
-    const temp = join(directory, `${randomUUID()}.tmp`)
+    const temp = join(directory, `.${randomUUID()}.tmp`)
     try {
       await writeFile(temp, bytes, { flag: 'wx', mode: 0o600, signal })
       signal.throwIfAborted()
@@ -42,5 +43,36 @@ export class BrowserAssetStore {
       }
     } finally { await rm(temp, { force: true }) }
     return { path, status: 'saved' }
+  }
+
+  async saveNamed(filename: string, bytes: Uint8Array, signal: AbortSignal): Promise<{ path: string; status: 'saved' | 'already_saved' }> {
+    if (!validOutputName(filename, 'browser') || !/\.png$/i.test(filename)) throw new Error('Invalid browser screenshot filename.')
+    signal.throwIfAborted()
+    const task = await this.taskDirectory()
+    const hash = createHash('sha256').update(bytes).digest('hex')
+    const dot = filename.lastIndexOf('.')
+    const stem = filename.slice(0, dot)
+    const ext = filename.slice(dot)
+    const temp = join(task.path, `.${randomUUID()}.tmp`)
+    try {
+      await writeFile(temp, bytes, { flag: 'wx', mode: 0o600, signal })
+      signal.throwIfAborted()
+      for (let suffix = 1; suffix <= 99; suffix++) {
+        const candidate = suffix === 1 ? filename : `${stem.slice(0, 114)}-${suffix}${ext}`
+        const path = ['成果', this.taskId, candidate].join('/')
+        try {
+          await link(temp, join(task.path, candidate))
+          return { path, status: 'saved' }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+          const existing = await resolveUnlinkedChild(task.path, candidate, 'file')
+          if (existing.stat.size === bytes.byteLength &&
+              createHash('sha256').update(await readFile(existing.path, { signal })).digest('hex') === hash) {
+            return { path, status: 'already_saved' }
+          }
+        }
+      }
+      throw new Error('Unable to allocate unique screenshot filename.')
+    } finally { await rm(temp, { force: true }) }
   }
 }

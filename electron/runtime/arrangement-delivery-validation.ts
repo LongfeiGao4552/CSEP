@@ -179,7 +179,8 @@ export class ArrangementDeliveryValidation {
         const actualNode = this.options.scheduled ? { ...node, deliverables: node.deliverables?.map(file =>
           usesActualDeliveryFilename(file, true) ? { ...file, path: paths.get(file.id)! } : file) } : node
         return await validateDeliveryFiles(this.options.workspaceDir, actualNode, parsed.submission, this.options.nodeRunId,
-          this.options.signal, { ...this.options.fileOptions, mediaFiles })
+          this.options.signal, { ...this.options.fileOptions, mediaFiles,
+            updatedSince: this.options.scheduled ? this.progress.scheduledFilesStartedAt : undefined })
       } catch (error) {
         if (!(error instanceof ArrangementMediaSubmissionError)) {
           this.checkControl()

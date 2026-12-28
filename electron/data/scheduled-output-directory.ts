@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
-import { link, lstat, open, rename, unlink } from 'node:fs/promises'
-import { basename, extname, isAbsolute, join, relative, sep } from 'node:path'
+import { lstat, open, unlink } from 'node:fs/promises'
+import { basename, isAbsolute, join, relative, sep } from 'node:path'
 import { readDeliveryPreviewFile } from './arrangement-delivery-files'
 import { resolveArrangementMediaFile } from './arrangement-media-files'
 import { resolveUnlinkedChild, resolveUnlinkedDirectory, resolveWorkspaceResult } from './workspace-result-path'
 import { WriteChain } from './write-chain'
+import { replaceScheduledFile } from './scheduled-file-backup'
 import { ResultFilePathError } from '../errors/result-file-path-error'
-import { scheduledFileConflict, ScheduledPathDeniedError } from '../domain/scheduled-task'
+import { ScheduledPathDeniedError } from '../domain/scheduled-task'
 import { isSafeDeliveryPath } from '../domain/arrangement-plan'
 import type { FinalDeliveryFile } from '../domain/arrangement-delivery'
 import type { ScheduleInput } from '../../src/shared/scheduled-tasks'
@@ -41,13 +42,12 @@ export async function inspectGoalOutputDirectory(input: string, applicationDataR
   return target
 }
 
-export async function assertScheduledPathAvailable(directory: string, path: string) {
+export async function assertScheduledPathSafe(directory: string, path: string) {
   try { await resolveWorkspaceResult(directory, path) }
   catch (error) {
     if (error instanceof ResultFilePathError && error.reason === 'missing') return
     throw error
   }
-  throw new ScheduledPathDeniedError(scheduledFileConflict)
 }
 
 function publishedNames(paths: string[]) {
@@ -81,23 +81,20 @@ async function existingFile(root: string, name: string) {
 }
 
 export async function checkScheduledOutputPaths(workspace: string, paths: string[], destination: OutputDirectory | undefined,
-  guard: () => void, createOnly = false) {
+  guard: () => void) {
   for (const path of paths) {
     guard()
-    await assertScheduledPathAvailable(workspace, path)
+    await assertScheduledPathSafe(workspace, path)
   }
   if (!destination) return
   guard()
   const target = await inspectScheduledOutputDirectory(destination.path)
   if (target.identity !== destination.identity) throw new ScheduledPathDeniedError()
-  for (const name of publishedNames(paths)) {
-    guard()
-    if (await existingFile(target.path, name) && createOnly) throw new ScheduledPathDeniedError(scheduledFileConflict)
-  }
+  publishedNames(paths)
 }
 
 async function publishOne(root: string, name: string, file: FinalDeliveryFile, intent: string, check: () => Promise<string>, stage: () => Promise<string>,
-  reconcileOnly: boolean, tracked: boolean, createOnly: boolean) {
+  reconcileOnly: boolean, tracked: boolean, taskDirectory: string) {
   const destination = join(root, name)
   const recordIntent = async () => {
     const handle = await open(intent, 'wx', 0o600)
@@ -112,15 +109,14 @@ async function publishOne(root: string, name: string, file: FinalDeliveryFile, i
   const current = await existingFile(await check(), name)
   if (!current && !attempted && !reconcileOnly) {
     const temporary = await stage()
-    await recordIntent()
     await check()
-    await link(temporary, destination)
+    await replaceScheduledFile({ backupDirectory: join(taskDirectory, 'backups'), target: destination, staged: temporary,
+      expected: null, assertCurrent: check, beforeCommit: recordIntent })
     return
   }
   // A previous publication may have completed just before the client stopped.
   // Reconcile matching bytes only; never replay an older result over a newer one.
   if (!current) throw cannotReconcile()
-  if (createOnly && !attempted && !reconcileOnly) throw new ScheduledPathDeniedError(scheduledFileConflict)
   const original = await open(current.path, 'r')
   const assertUnchanged = async () => {
     if (!sameVersion(current.stat, await original.stat({ bigint: true })) ||
@@ -139,47 +135,20 @@ async function publishOne(root: string, name: string, file: FinalDeliveryFile, i
         return
       }
     }
-    if (attempted || reconcileOnly || createOnly) throw cannotReconcile()
+    if (attempted || reconcileOnly) throw cannotReconcile()
 
     const temporary = await stage()
-    // Publish an independent, flushed copy before atomically replacing the original path.
-    const id = randomUUID()
-    const backupTemporary = join(root, `.csep-output-${id}.tmp`)
-    const suffix = extname(name)
-    const extension = [...suffix].length <= 16 ? suffix : ''
-    const stem = [...(extension ? basename(name, extension) : name)].slice(0, 40).join('')
-    const backup = join(root, `${backupPrefix}${stem}-${id}${extension}`)
     await check()
-    const handle = await open(backupTemporary, 'wx', 0o600)
-    try {
-      let size = 0n
-      for await (const chunk of original.createReadStream({ autoClose: false, start: 0 })) {
-        size += BigInt(chunk.length)
-        if (size > current.stat.size) throw new ResultFilePathError('changed')
-        await handle.writeFile(chunk)
-      }
-      if (size !== current.stat.size) throw new ResultFilePathError('changed')
-      await handle.sync()
-      await handle.close()
-      await check()
-      await assertUnchanged()
-      await link(backupTemporary, backup)
-      await recordIntent()
-      await check()
-      await assertUnchanged()
-      await original.close()
-      if (!sameVersion(current.stat, await lstat(current.path, { bigint: true }))) throw new ResultFilePathError('changed')
-      await rename(temporary, current.path)
-    } finally {
-      await handle.close().catch(() => undefined)
-      await unlink(backupTemporary).catch(() => undefined)
-    }
+    await assertUnchanged()
+    await original.close()
+    await replaceScheduledFile({ backupDirectory: join(taskDirectory, 'backups'), target: destination, staged: temporary, expected: current.stat,
+      assertCurrent: check, beforeCommit: recordIntent })
   } finally { await original.close().catch(() => undefined) }
 }
 
 export async function publishScheduledOutputs(input: {
   destination: OutputDirectory; workspace: string; taskDirectory: string;
-  occurrenceId: string; files: FinalDeliveryFile[]; createOnly?: boolean; assertCurrent(): void | Promise<void>;
+  occurrenceId: string; files: FinalDeliveryFile[]; assertCurrent(): void | Promise<void>;
   track?(name: string, publish: (reconcileOnly?: boolean) => Promise<void>): Promise<void>;
 }) {
   const check = async () => {
@@ -230,7 +199,7 @@ export async function publishScheduledOutputs(input: {
           return temporary
         }
         try {
-          await publishOne(root, name, file, intent, check, stage, reconcileOnly, !!input.track, !!input.createOnly)
+          await publishOne(root, name, file, intent, check, stage, reconcileOnly, !!input.track, input.taskDirectory)
         } finally {
           if (staged) await unlink(temporary).catch(() => undefined)
         }

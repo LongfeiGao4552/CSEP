@@ -26,6 +26,7 @@ export interface DeliveryFileOptions {
   repairSnapshots?: boolean
   /** Main-process media coordinator receipts, never model/renderer-provided records. */
   mediaFiles?: readonly FinalDeliveryFile[]
+  updatedSince?: number
   inspectContent?(file: FinalDeliveryFile, bytes: Buffer): Promise<DeliveryIssue[]>
 }
 
@@ -71,7 +72,8 @@ async function saveSnapshot(taskDirectory: string, file: FinalDeliveryFile, byte
   } finally { await checkDirectory().then(() => rm(temporary, { force: true }), () => undefined) }
 }
 
-export async function readWorkspaceFile(workspace: string, path: string, signal?: AbortSignal, allowEmpty = false, maxBytes = MAX_BYTES): Promise<Buffer> {
+export async function readWorkspaceFile(workspace: string, path: string, signal?: AbortSignal, allowEmpty = false, maxBytes = MAX_BYTES,
+  updatedSince?: number): Promise<Buffer> {
   signal?.throwIfAborted()
   if (!isSafeDeliveryPath(path)) throw new ResultFilePathError('invalidPath')
   const name = path.split(/[\\/]/).join(sep)
@@ -81,6 +83,7 @@ export async function readWorkspaceFile(workspace: string, path: string, signal?
     const before = await file.stat()
     if (!before.isFile()) throw new Error('NOT_A_FILE')
     if (before.dev !== source.stat.dev || before.ino !== source.stat.ino) throw new Error('FILE_CHANGED')
+    if (updatedSince !== undefined && before.ctimeMs < updatedSince && before.mtimeMs < updatedSince) throw new Error('STALE_SCHEDULED_FILE')
     if (!before.size && !allowEmpty) throw new Error('EMPTY_FILE')
     if (before.size > Math.min(MAX_BYTES, maxBytes)) throw new Error('FILE_TOO_LARGE')
     signal?.throwIfAborted()
@@ -95,7 +98,8 @@ export async function readWorkspaceFile(workspace: string, path: string, signal?
     }
     const data = buffer.subarray(0, length)
     const after = await file.stat()
-    if (data.length > MAX_BYTES || before.size !== after.size || before.mtimeMs !== after.mtimeMs || data.length !== after.size) throw new Error('FILE_CHANGED')
+    if (data.length > MAX_BYTES || before.size !== after.size || before.mtimeMs !== after.mtimeMs ||
+        before.ctimeMs !== after.ctimeMs || data.length !== after.size) throw new Error('FILE_CHANGED')
     const current = await resolveWorkspaceResult(workspace, name)
     if (current.path !== source.path || current.stat.dev !== after.dev || current.stat.ino !== after.ino) throw new Error('FILE_CHANGED')
     return data
@@ -175,6 +179,7 @@ export function deliveryFileIssue(error: unknown, id: string, path: string): Del
     FILE_MUST_BE_EMPTY: '此交付物必须恰好为 0 字节，不得包含换行、空格或字节顺序标记。',
     FILE_TOO_LARGE: '文件或解压内容超过 64 MiB（单个 XML 超过 8 MiB），请精简成果。', FILE_CHANGED: '校验时文件仍在变化，请完成保存后再提交。',
     INVALID_FORMAT: '文件内容不能按规定文档格式解析，请重新生成有效文档。',
+    STALE_SCHEDULED_FILE: '该文件早于本次节点执行。请实际保存本次生成的成果后再提交。',
     SNAPSHOT_CHANGED: '交付快照已损坏，不能使用变化后的文件代替已确认快照。',
     SNAPSHOT_UNAVAILABLE: '交付快照缺失或无法读取，请恢复快照后继续。',
     MEDIA_INTEGRITY_MISMATCH: '媒体文件与原始资产的大小或哈希不一致，请恢复原文件。',
@@ -214,7 +219,7 @@ export async function validateDeliveryFiles(workspace: string, node: Arrangement
         files.push(media)
         continue
       }
-      const bytes = await readWorkspaceFile(workspace, expected.path, signal, expected.contentPolicy === 'empty')
+      const bytes = await readWorkspaceFile(workspace, expected.path, signal, expected.contentPolicy === 'empty', MAX_BYTES, options.updatedSince)
       await validateFormat(bytes, expected.format, expected.contentPolicy)
       signal?.throwIfAborted()
       const file = { id: expected.id, path: expected.path, format: expected.format, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), nodeRunId, validatedAt: Date.now(),

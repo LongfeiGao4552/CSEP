@@ -1,3 +1,4 @@
+import { TaskConnectorRequests } from './pages/enterprise/ConnectorsPage';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LoginPage } from './pages/LoginPage';
 import { ClientAppPage } from './pages/ClientAppPage';
@@ -7,7 +8,7 @@ import type { RememberedAccount, ToolAuthorizationRequest } from './shared/types
 import { useWorkspaceEmployees } from './features/enterprise/use-workspace-employees';
 import { FeedbackProvider, useFeedback } from './components/feedback/FeedbackProvider';
 import { LOGIN_FEEDBACK } from './shared/login-feedback';
-import { isEmbeddedBrowserHandoff, removeResolvedBrowserHandoff, removeResolvedFileApproval, removeResolvedNativeFixtureApproval } from './shared/tool-approval';
+import { CONNECT_TASK_CONNECTOR, isTaskConnectorRequest, removeResolvedTaskConnector, isEmbeddedBrowserHandoff, removeResolvedBrowserHandoff, removeResolvedFileApproval, removeResolvedNativeFixtureApproval } from './shared/tool-approval';
 import { BrowserHandoffs, ScheduledLoginHost } from './components/enterprise/BrowserWorkspace';
 import { removeResolvedMediaQuote } from './shared/media-quote-confirmation';
 import { useUpdate } from './features/update/use-update';
@@ -75,8 +76,8 @@ function AppContent() {
   }), []);
   useEffect(() => window.electronAPI.onPiEvent(event => {
     if (event.type !== 'approval_resolved' || !currentAuth.current || event.occurredAt < sessionStartedAt.current) return;
-    setToolApprovalRequests(current => removeResolvedMediaQuote(removeResolvedFileApproval(
-      removeResolvedNativeFixtureApproval(removeResolvedBrowserHandoff(current, event), event), event), event));
+    setToolApprovalRequests(current => removeResolvedTaskConnector(removeResolvedMediaQuote(removeResolvedFileApproval(
+      removeResolvedNativeFixtureApproval(removeResolvedBrowserHandoff(current, event), event), event), event), event));
   }), []);
   const resolveApproval = useCallback((requestId: string, approved: boolean, reason?: string) => {
     window.electronAPI.sendToolApprovalResponse({ requestId, approved, ...(approved ? {} : { reason: reason ?? 'User denied or request expired' }) });
@@ -129,19 +130,21 @@ function AppContent() {
 
   return <>
     <div className="electron-window-chrome electron-drag-region" aria-hidden="true" />
-    <InlineFileApprovals.Provider value={{ requests: toolApprovalRequests.filter(request => isInlineFileApproval(request.toolName)), resolve: resolveApproval }}>
+    <InlineFileApprovals.Provider value={{ requests: toolApprovalRequests.filter(isInlineFileApproval), resolve: resolveApproval }}>
+      <TaskConnectorRequests.Provider value={{ requests: toolApprovalRequests.filter(isTaskConnectorRequest), resolve: resolveApproval }}>
       <BrowserHandoffs.Provider value={{ requests: toolApprovalRequests.filter(isEmbeddedBrowserHandoff), resolve: resolveApproval }}>
         <ScheduledLoginHost hidden={!authState || skillImport.state.visible || toolApprovalRequests.length > 0}>
           <div hidden={skillImport.state.visible}>{renderRoute()}</div>
         </ScheduledLoginHost>
       </BrowserHandoffs.Provider>
+      </TaskConnectorRequests.Provider>
     </InlineFileApprovals.Provider>
     {skillImport.state.visible && <SkillImportPage state={skillImport.state} busy={skillImport.loading} error={skillImport.error}
       onClose={() => { void skillImport.setSkillImportVisible(false); }}
       onConfirm={input => { void skillImport.confirmConsent(input); }} onSelectRoot={() => { void skillImport.selectRoot(); }}
       onRemoveRoot={id => { void skillImport.removeRoot(id); }} onCancel={() => { void skillImport.cancel(); }}
       onRevoke={(id, instanceId) => { void skillImport.revoke(id, instanceId); }} onCheckForUpdate={() => { void update.check(); }} />}
-    {toolApprovalRequests.filter(request => !isInlineFileApproval(request.toolName) && !isEmbeddedBrowserHandoff(request)).map(request => <Approval key={request.requestId} request={request} onResolve={resolveApproval} />)}
+    {toolApprovalRequests.filter(request => request.toolName !== CONNECT_TASK_CONNECTOR && !isInlineFileApproval(request) && !isEmbeddedBrowserHandoff(request)).map(request => <Approval key={request.requestId} request={request} onResolve={resolveApproval} />)}
   </>;
 }
 
