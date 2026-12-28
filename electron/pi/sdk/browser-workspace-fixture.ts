@@ -24,6 +24,8 @@ export function browserWorkspaceFixture(visualSnapshot: () => Promise<Buffer> = 
       if (input.action === 'authentication') return false
       if (input.action === 'waitFor') return true
       if (input.action === 'verify') return 'button'
+      if (input.action === 'scroll') return { found: true, top: 0, atEnd: true }
+      if (input.action === 'extract') return extract()
       return { text: 'Example data', limited: false, controls: [{ ref: 'e1', path: 'button', role: 'button', label: 'Next' }] }
     },
   }
@@ -50,7 +52,6 @@ export function browserWorkspaceFixture(visualSnapshot: () => Promise<Buffer> = 
       return []
     },
     visualSnapshot,
-    extension: extract,
     async close() {},
   }), scheduled)
   const prepare = (action: string, id: string, input: Record<string, unknown> = {}) => runtime.prepareBrowserCall!(name(action), id, input, { vision })

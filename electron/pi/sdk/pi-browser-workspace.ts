@@ -577,10 +577,11 @@ export function createEmbeddedBrowserRuntime(
     }
     const summary = { source: 'untrusted-web-page', completedSteps: progress.completedSteps, details: progress.details }
     if (resultContainer) {
-      const mcp = await session(check(), signal)
       check()
-      const region = extraction.parse(await mcp.extension({ action: 'extract', container: resultContainer,
-        fields: [{ key: 'text', kind: 'text' }], limit: 1 }))
+      const region = extraction.parse(await waitWithSignal(check().inspect({
+        action: 'extract', container: resultContainer,
+        fields: [{ key: 'text', kind: 'text' }], limit: 1,
+      }), signal))
       await checkAuth()
       return { ...summary, region }
     }
@@ -1059,7 +1060,11 @@ export function createEmbeddedBrowserRuntime(
   })
   tool('scroll', '滚动指定网页容器。', z.object({
     container: selector, direction: z.enum(['up', 'down']).optional(),
-  }).strict(), async (input, signal) => { const page = current(); assertSite(page.url, page.status); return (await session(page, signal)).extension({ action: 'scroll', ...input }) })
+  }).strict(), async (input, signal) => {
+    const page = current()
+    assertSite(page.url, page.status)
+    return waitWithSignal(page.inspect({ action: 'scroll', ...input }), signal)
+  })
   {
     tool('click_sequence', '同页操作 1–6 步，用起始快照 ref 或已知 label，可加 group、role 区分。value 填写，否则点击。occurrence 从 1 区分同名输入。可等 waitForText 或提取 resultContainer。可确认筛选、提交或申请导出。直接返回文件的控件使用 browser_download 保存到成果目录，勿重复点击。支付、删除禁止执行。', sequenceInput,
       (input, signal, context, progress) => clickSequence(input, signal, progress, context.canDownload))
@@ -1109,12 +1114,11 @@ export function createEmbeddedBrowserRuntime(
     }).strict(), async ({ queries }, signal) => {
       const { id, revision, url } = current()
       const check = () => checkBatchPage(id, revision, url, signal)
-      const mcp = await session(check(), signal)
       check()
       const results = await waitWithSignal(Promise.all(queries.map(async query => {
         try {
           const data = extraction.extend({ total: z.number().int().nonnegative().optional() })
-            .parse(await mcp.extension({ action: 'extract', ...query }))
+            .parse(await check().inspect({ action: 'extract', ...query }))
           const rows = []
           let remaining = 14000
           for (const row of data.rows ?? []) {
@@ -1134,9 +1138,8 @@ export function createEmbeddedBrowserRuntime(
   tool('extract', '从活动标签页的指定容器提取可见文本、链接和媒体地址。', extractInput, async (input, signal, context) => {
     const page = current()
     assertSite(page.url, page.status)
-    const mcp = await session(page, signal)
     try {
-      return await mcp.extension({ action: 'extract', ...input })
+      return await waitWithSignal(page.inspect({ action: 'extract', ...input }), signal)
     } catch (error) {
       if (!context.vision || signal.aborted || error instanceof BrowserWorkspaceActionDenied || error instanceof SiteLimited) throw error
       return { found: false, message: 'DOM 提取失败，请核对当前网页和选择器。' }

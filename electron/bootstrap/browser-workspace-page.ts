@@ -298,6 +298,42 @@ export function browserPageScript(input: BrowserPageAction, visibleTab = false):
       };
       return waitUntil(matches, Math.max(0, Math.min(10000, Number(input.timeoutMs) || 4000)));
     }
+    if (input.action === 'scroll') {
+      const element = input.container === 'body' || input.container === 'html'
+        ? (document.scrollingElement || document.documentElement || document.body)
+        : document.querySelector(input.container);
+      if (!element) return { found: false };
+      element.scrollBy({ top: element.clientHeight * (input.direction === 'up' ? -0.82 : 0.82), behavior: 'instant' });
+      return { found: true, top: element.scrollTop, atEnd: element.scrollTop + element.clientHeight >= element.scrollHeight - 2 };
+    }
+    if (input.action === 'extract') {
+      const container = document.querySelector(input.container);
+      if (!container) return { found: false };
+      const elements = input.item ? container.querySelectorAll(input.item) : [container];
+      const rows = [];
+      const offset = input.offset || 0;
+      for (let index = offset; index < elements.length && index < offset + (input.limit || 20); index++) {
+        const element = elements[index];
+        if (!visible(element)) continue;
+        const row = {};
+        for (const field of input.fields) {
+          const value = field.selector ? element.querySelector(field.selector) : element;
+          let entry = null;
+          if (value && visible(value) && !value.closest('input,textarea,select,[contenteditable]:not([contenteditable=false])')) {
+            if (field.kind === 'text') {
+              entry = tidy(value.innerText).slice(0, 1000);
+            } else {
+              const address = webUrl(field.kind === 'link' ? value.href : value.currentSrc);
+              const url = address ? new URL(address) : null;
+              entry = url ? url.origin + url.pathname : null;
+            }
+          }
+          Object.defineProperty(row, field.key, { value: entry, enumerable: true, configurable: true, writable: true });
+        }
+        rows.push(row);
+      }
+      return { found: true, total: elements.length, rows };
+    }
     ${paginationScript}
     const path = element => {
       const parts = [];

@@ -6,8 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { Browser } from 'playwright-core'
 import { z } from 'zod'
-import { workspaceExtension } from './pi-workspace-extension'
-import type { BrowserPageAction, BrowserWorkspacePage } from '../../domain/browser-workspace'
+import type { BrowserWorkspacePage } from '../../domain/browser-workspace'
 
 const localRequire = createRequire(import.meta.url)
 const marksSchema = z.array(z.object({ index: z.number().int().min(0).max(179), x: z.number().int(), y: z.number().int(),
@@ -55,7 +54,6 @@ export interface WorkspaceMcp {
   suspend?(): boolean
   resume?(signal: AbortSignal): boolean
   visualSnapshot(): Promise<Buffer>
-  extension(input: Extract<BrowserPageAction, { action: 'scroll' | 'extract' }>): Promise<unknown>
   call(action: Action, input?: Record<string, unknown>): Promise<z.output<typeof response>['content']>
   close(): Promise<void>
 }
@@ -110,16 +108,6 @@ export async function openWorkspaceMcp(host: BrowserWorkspacePage, signal: Abort
           mask: [page.locator('input, textarea, select, [contenteditable], [role=textbox], iframe, frame, object, embed')],
           maskColor: '#303030',
         })
-      },
-      async extension(input) {
-        signal.throwIfAborted()
-        const result = response.parse(await client.callTool({ name: 'browser_evaluate',
-          arguments: { function: workspaceExtension(input) } }, undefined, { signal }))
-        const block = result.content.find(item => item.type === 'text')
-        if (result.isError || !block) throw new Error('Page operation failed')
-        const payload = block.text.split('### Result\n')[1]?.split('\n### ')[0]
-        if (!payload) throw new Error('Missing result')
-        return JSON.parse(payload) as unknown
       },
       async call(action, input = {}) {
         signal.throwIfAborted()

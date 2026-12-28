@@ -764,3 +764,36 @@ test('take_screenshot rejects unnamed intermediate calls and saves explicit user
   assert.deepEqual(JSON.parse(second.content[0]!.text), { path: '成果/task-shot/BOSS直聘_职位页-2.png', status: 'saved' })
   assert.deepEqual((await readdir(join(root, '成果', 'task-shot'))).sort(), ['BOSS直聘_职位页-2.png', 'BOSS直聘_职位页.png'])
 })
+
+test('scroll, extract, and extract_batch run natively in isolated world without attaching CDP', async t => {
+  const f = browserWorkspaceFixture(undefined, browserWorkspaceAllowsPage, false, async () => ({
+    found: true, total: 1, rows: [{ title: 'Java' }],
+  }))
+  t.after(() => f.runtime.dispose())
+  let cdpCalls = 0
+  f.workspace.current()!.connect = () => { cdpCalls++; throw new Error('CDP must not attach') }
+
+  assert.equal(f.prepare('scroll', 'scroll-1', { container: 'body', direction: 'down' })?.kind, 'allow')
+  const scrolled = await f.execute('scroll', 'scroll-1', { container: 'body', direction: 'down' })
+  assert.equal(scrolled.details.isError, false)
+  assert.equal(scrolled.details.browserTiming?.connections, 0)
+  assert.equal(scrolled.details.browserTiming?.reuses, 0)
+  assert.equal(JSON.parse(scrolled.content[0]!.text).found, true)
+
+  const extractInput = { container: 'main', fields: [{ key: 'title', kind: 'text' }] }
+  assert.equal(f.prepare('extract', 'extract-1', extractInput)?.kind, 'allow')
+  const extracted = await f.execute('extract', 'extract-1', extractInput)
+  assert.equal(extracted.details.isError, false)
+  assert.equal(extracted.details.browserTiming?.connections, 0)
+  assert.equal(extracted.details.browserTiming?.reuses, 0)
+  assert.deepEqual(JSON.parse(extracted.content[0]!.text).rows, [{ title: 'Java' }])
+
+  const batchInput = { queries: [extractInput, { container: 'aside', fields: [{ key: 'title', kind: 'text' }] }] }
+  assert.equal(f.prepare('extract_batch', 'batch-1', batchInput)?.kind, 'allow')
+  const batched = await f.execute('extract_batch', 'batch-1', batchInput)
+  assert.equal(batched.details.isError, false)
+  assert.equal(batched.details.browserTiming?.connections, 0)
+  assert.equal(batched.details.browserTiming?.reuses, 0)
+  assert.equal(JSON.parse(batched.content[0]!.text).results.length, 2)
+  assert.equal(cdpCalls, 0)
+})
