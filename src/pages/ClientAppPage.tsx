@@ -1,3 +1,4 @@
+import { taskConnectorInput } from '../shared/tool-approval';
 /**
  * 客户端应用外壳：左侧导航 + 顶部 Header + 当前页面。
  *
@@ -44,7 +45,8 @@ import { EmployeesPage } from './enterprise/EmployeesPage';
 import { HomePageRedesign as HomePage } from './enterprise/HomePageRedesign';
 import { SkillsPage } from './enterprise/SkillsPage';
 import { ComputeCenterPage } from './enterprise/ComputeCenterPage';
-import { ConnectorsPage } from './enterprise/ConnectorsPage';
+import { useConnectorPrompt } from '../features/enterprise/use-connector-prompt';
+import { ConnectorPrompt, ConnectorsPage, TaskConnectorRequests } from './enterprise/ConnectorsPage';
 import { GENERAL_ASSISTANT_ID } from '../features/enterprise/general-assistant';
 import { withComposerConnector } from '../features/enterprise/composer-connectors';
 import { OrganizationPage } from './enterprise/OrganizationPage';
@@ -91,7 +93,8 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
   useRuntimeFeedback(userId, enterpriseId);
   const { defaultModelId } = useModelPreference();
   const { preset: defaultConversationPermission } = useConversationPermissionPreference();
-  const workspace = useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpriseName, instances, employeeStatuses, defaultModelId, defaultConversationPermission });
+  const { request, ensureConnected } = useConnectorPrompt();
+  const workspace = useEnterpriseWorkspace({ ensureConnected, userId, userName, enterpriseId, enterpriseName, instances, employeeStatuses, defaultModelId, defaultConversationPermission });
   const homeDraft = useHomeDraftOwner();
   const [conversationSessions] = useState(() => createConversationSessions(sessionId => {
     void window.electronAPI.cancelAttachmentImport({ sessionId }).catch(() => undefined);
@@ -105,11 +108,22 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
   }, [workspace.works, conversationSessions]);
   const profileWorkspace = useClientProfile();
   const { route, overview } = workspace;
+  const connectorRequests = useContext(TaskConnectorRequests);
   const pendingFileApproval = useContext(InlineFileApprovals)?.requests[0];
   const pendingBrowserHandoff = useContext(BrowserHandoffs)?.requests[0];
   const contentRoute = workspace.employeeBackgroundRoute;
   const contentWorkspace = route.name === 'employee' ? { ...workspace, route: contentRoute } : workspace;
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const activeConnectorRequest = !settingsOpen && route.name === 'work'
+    ? connectorRequests?.requests.find(item => item.taskId === route.workId)
+    : undefined;
+  const taskConnector = useMemo(() => {
+    const parsed = taskConnectorInput.safeParse(activeConnectorRequest?.input);
+    if (!activeConnectorRequest || !parsed.success || !connectorRequests) return undefined;
+    return { id: parsed.data.connectorId, running: true,
+      finish: (connected: boolean) => connectorRequests.resolve(activeConnectorRequest.requestId, connected) };
+  }, [activeConnectorRequest, connectorRequests]);
+  const connectorElsewhere = connectorRequests?.requests.find(item => item.taskId !== activeConnectorRequest?.taskId);
   const [dismissedHandoff, setDismissedHandoff] = useState<string>();
   const handoffElsewhere = pendingBrowserHandoff && pendingBrowserHandoff.requestId !== dismissedHandoff &&
     (settingsOpen || route.name !== 'work' || route.workId !== pendingBrowserHandoff.taskId);
@@ -255,7 +269,13 @@ function ClientAppContent({ update, userId, userName, enterpriseId, enterpriseNa
         onLogout={() => { void onLogout(); }}
       />
       <div className="ent-shell-main">
+        {connectorElsewhere && <div role="status" className="ent-browser-handoff-notice">
+          <button type="button" className="ent-btn sm" onClick={() => openWorkspacePage({ name: 'work', workId: connectorElsewhere.taskId })}>
+            有任务等待连接，返回工作
+          </button>
+        </div>}
         {topBar}
+        {taskConnector ? <ConnectorPrompt key={activeConnectorRequest?.requestId} request={taskConnector} page={scroll} /> : request && <ConnectorPrompt key={request.id} request={request} page={scroll} />}
         <EmployeeLoadNotice state={employeeLoad} loadingLabel="正在加载员工列表" retryLabel="重试加载员工列表" />
         <EmployeeLoadNotice state={employeeStatusLoad} loadingLabel="正在加载员工状态" retryLabel="重试加载员工状态" />
         <div

@@ -48,7 +48,7 @@ export class SharedPiSession {
         this.localMediaBinding?.pathImport === config.localMedia?.pathImport
       const sameVirtualDesktop = !!this.virtualDesktopBinding === !!config.virtualDesktop
       // Tools close over the current run's file grants and created-file identities.
-      if (this.session && !this.managedFileTools && !config.toolPolicy?.fileAccess && !config.nativeExecutionFixture && !config.executePython && !config.executePowerShell && !config.assertToolCurrent && !config.sendWechat && !config.sendWechatFile && !config.scheduledConnectorCatalog && !config.resolveConnectorBindingFor && this.modelId === config.modelId && this.vision === (config.vision ?? null) && this.connectorRevision === config.connectorBinding?.revision && sameLocalMedia && sameVirtualDesktop && !!this.scheduleBinding === !!config.conversationSchedule && !!this.scheduleManagementBinding === !!config.conversationScheduleManagement && this.browserArtifactTaskId === config.browserArtifactTaskId && this.browserProfileScopeDir === config.browserProfileScopeDir) {
+      if (this.session && !this.managedFileTools && !config.toolPolicy?.fileAccess && !config.nativeExecutionFixture && !config.executePython && !config.executePowerShell && !config.assertToolCurrent && !config.sendWechat && !config.sendWechatFile && !config.scheduledConnectorCatalog && !config.resolveConnectorBindingFor && !config.resolveInteractiveConnector && this.modelId === config.modelId && this.vision === (config.vision ?? null) && this.connectorRevision === config.connectorBinding?.revision && sameLocalMedia && sameVirtualDesktop && !!this.scheduleBinding === !!config.conversationSchedule && !!this.scheduleManagementBinding === !!config.conversationScheduleManagement && this.browserArtifactTaskId === config.browserArtifactTaskId && this.browserProfileScopeDir === config.browserProfileScopeDir) {
         if (this.localMediaBinding && config.localMedia) this.localMediaBinding.host = config.localMedia
         if (this.virtualDesktopBinding && config.virtualDesktop) this.virtualDesktopBinding.agent = config.virtualDesktop
         if (this.scheduleBinding && config.conversationSchedule) this.scheduleBinding.submit = config.conversationSchedule
@@ -126,7 +126,7 @@ export class SharedPiSession {
 
   private bindTurn(config: PiAgentSessionConfig): PiAgentSessionConfig {
     this.browserPolicyKey = this.browserPolicy(config)
-    this.managedFileTools = Boolean(config.toolPolicy?.fileAccess || config.nativeExecutionFixture || config.executePython || config.executePowerShell || config.assertToolCurrent || config.sendWechat || config.sendWechatFile || config.scheduledConnectorCatalog || config.resolveConnectorBindingFor)
+    this.managedFileTools = Boolean(config.toolPolicy?.fileAccess || config.nativeExecutionFixture || config.executePython || config.executePowerShell || config.assertToolCurrent || config.sendWechat || config.sendWechatFile || config.scheduledConnectorCatalog || config.resolveConnectorBindingFor || config.resolveInteractiveConnector)
     this.browserArtifactTaskId = config.browserArtifactTaskId
     this.browserProfileScopeDir = config.browserProfileScopeDir
     const binding = { authorize: config.authorizeTool }

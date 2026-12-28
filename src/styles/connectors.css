@@ -180,3 +180,80 @@
 .database-connect-dialog .database-file { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .database-connect-dialog .database-file button:focus-visible { outline: 2px solid currentColor !important; outline-offset: -2px; }
 :root[data-theme='dark'] .database-connect-dialog select, .dark .database-connect-dialog select, :root:has(.ent-shell.dark) .database-connect-dialog select { color-scheme: dark; }
+
+/* Keep the draft and attachment session mounted while the connection replaces the editor. */
+.ent-shell :is(.ent-ask, .ent-chat-ask, .sep-home-composer, .ent-goal, .ent-mn-composer):has(> .connector-prompt) {
+  padding: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+:is(.ent-attachment-drop-zone, .ent-mn-composer):has(> .connector-prompt) > :not(.connector-prompt),
+:is(.ent-arr-chat, .ent-goal-stack):has(> * > .connector-prompt) > .ent-rs-env { display: none !important; }
+
+.ent-shell-main > .connector-prompt {
+  position: absolute;
+  z-index: 10;
+  bottom: 28px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(820px, calc(100% - 32px));
+}
+.connector-prompt {
+  box-sizing: border-box;
+  width: 100%;
+  container-type: inline-size;
+  max-height: 40dvh;
+  overflow: auto;
+  padding: 18px 24px 22px;
+  border: 1px solid var(--ent-line-soft);
+  border-radius: 22px;
+  background: var(--ent-panel);
+  color: var(--ent-ink);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 9%), 0 2px 4px rgb(0 0 0 / 4%);
+}
+:is(.ent-attachment-drop-zone, .ent-mn-composer) > .connector-prompt { border: 0; border-radius: inherit; box-shadow: none; }
+.connector-prompt header { display: flex; align-items: center; justify-content: space-between; font-size: 15px; }
+.connector-prompt header button { width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; color: inherit; background: transparent; cursor: pointer; font-size: 18px; }
+.connector-prompt header button:hover { background: var(--ent-panel-subtle); }
+.connector-prompt .connector-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0 20px;
+  padding: 0;
+  border: 0;
+}
+.connector-prompt .connector-card-heading { min-width: 0; }
+.connector-prompt .connector-card-heading > div > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+.connector-prompt .connector-card .connector-capabilities,
+.connector-prompt .connector-card footer > span { display: none; }
+.connector-prompt .connector-card footer { grid-area: 1 / 2; border: 0; padding: 0; }
+.connector-prompt .connector-card footer .ent-btn { border-radius: var(--ent-radius-pill); padding: 0 14px; }
+.connector-prompt .connector-actions .ent-btn:not(.ghost) { background: var(--ent-ink); color: var(--ent-panel); border: 0; }
+.connector-prompt .connector-card > :is(.connector-notice, .connector-error, .douyin-authorization, .connector-progress) {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 13px;
+}
+.connector-prompt small { color: var(--ent-ink-3); font-size: 13px; }
+.connector-prompt button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+@media (max-width: 560px) {
+  .ent-shell-main > .connector-prompt { bottom: 12px; }
+  .connector-prompt { padding: 12px 14px 16px; border-radius: 16px; }
+  .connector-prompt .connector-card-heading > div > span { white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
+  .connector-prompt .connector-logo { width: 32px; height: 32px; flex-basis: 32px; }
+  .connector-prompt .connector-logo img { max-width: 100%; max-height: 100%; }
+}
+@container (max-width: 280px) {
+  .connector-prompt .connector-card { grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 8px 0; }
+  .connector-prompt .connector-card footer { grid-area: auto; }
+  .connector-prompt .connector-card-heading > div > span { white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
+  .connector-prompt .connector-actions { margin-left: 0; }
+}

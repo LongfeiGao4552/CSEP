@@ -769,6 +769,49 @@ it('only overlaps host-granted read-only connector tools and keeps confirmation 
   assert.match(traces[1], /"serialTool":\s*"dingtalk_execute"/)
 })
 
+it('loads an authorized connector into the running Pi session without replaying operations', async () => {
+  for (const allowed of [true, false]) {
+    let connected = false
+    let connectionRequests = 0
+    let writeRequests = 0
+    let reads = 0
+    const { bodies } = await mediaSession({
+      authorizeTool: async request => {
+        if (request.toolName === 'connect_task_connector') {
+          assert.deepEqual(request.input, { connectorId: 'dingtalk' })
+          connectionRequests++
+          connected = allowed
+          return allowed
+        }
+        assert.equal(request.toolName, 'dingtalk_execute')
+        writeRequests++
+        return false
+      },
+      resolveInteractiveConnector: async id => id === 'dingtalk' && connected ? {
+        revision: 'test', servers: [], fetch, commands: [{ id: 'dingtalk', name: '钉钉',
+          instructions: { reference: 'help', schema: 'schema', execute: 'execute' },
+          reference: async () => { reads++; return 'fixture reference' },
+          schema: async () => ({ text: '', isError: false }),
+          execute: async () => assert.fail('denied command must not execute'),
+        }],
+      } : undefined,
+    }, [
+      { name: 'connect_task_connector', input: { connectorId: 'dingtalk' } },
+      ...(allowed ? [
+        { name: 'dingtalk_reference', input: { path: 'help' } },
+        { name: 'dingtalk_execute', input: { args: ['fixture', 'write'] } },
+      ] : [{ name: 'connect_task_connector', input: { connectorId: 'dingtalk' } }]),
+    ])
+    const toolNames = (index: number) => bodies[index]?.tools?.map(tool => tool.function.name)
+    assert.ok(toolNames(0)?.includes('connect_task_connector'))
+    assert.equal(toolNames(0)?.includes('dingtalk_reference'), false)
+    assert.equal(toolNames(1)?.includes('dingtalk_reference'), allowed)
+    assert.equal(connectionRequests, 1)
+    assert.equal(reads, allowed ? 1 : 0)
+    assert.equal(writeRequests, allowed ? 1 : 0)
+  }
+})
+
 it('batches independent reads, preserves each Responses ID and isolates a missing file', async () => {
   const traces: string[] = []
   const read = (path: string) => ({ name: 'read', input: { path } })

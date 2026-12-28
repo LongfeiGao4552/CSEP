@@ -167,6 +167,7 @@ interface Options {
   instances: Subscription[];
   employeeStatuses: EmployeeStatus[];
   defaultModelId: string;
+  ensureConnected: (text: string) => true | Promise<boolean>;
   defaultConversationPermission?: ArrangementPermissionPreset;
 }
 
@@ -198,6 +199,7 @@ function readReviewed(enterpriseId: string): Record<string, number> {
 
 export interface EnterpriseWorkspace extends SkillLibraryWorkspace {
   planningController?: import('./auto-planning-controller').AutoPlanningController;
+  ensureConnected: Options['ensureConnected'];
   attachmentScopeKey: string;
   /** SEP model names and billing labels; allowedModels remains the authorization source. */
   modelCatalog?: readonly ModelCatalogEntry[];
@@ -274,7 +276,7 @@ export interface EnterpriseWorkspace extends SkillLibraryWorkspace {
 
 }
 
-export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpriseName, instances, employeeStatuses, defaultModelId, defaultConversationPermission }: Options): EnterpriseWorkspace {
+export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpriseName, instances, employeeStatuses, defaultModelId, defaultConversationPermission, ensureConnected }: Options): EnterpriseWorkspace {
   const [tasks, setTasks] = useState<ClientTask[]>([]);
   const scopeKey = JSON.stringify([userId, enterpriseId]);
   const planningController = usePlanningSession({ memberId: userId, enterpriseId });
@@ -786,6 +788,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
       if (fullFileAccess && defaultConversationPermission !== 'full-local'
         && !await feedback.confirm({ ...CONVERSATION_FULL_FILE_ACCESS_CONFIRMATION, key: 'new-conversation-full-file-access' })) return false;
       if (!notice.isCurrent()) return false;
+      if (!await ensureConnected(prompt) || !notice.isCurrent()) return false;
       const document = { ...conversationDocument(title, prompt, employeeId, modelId, { ...options, permissions }), ...(options?.attachmentRefs?.length ? { attachmentCandidates: options.attachmentRefs.map(attachment => ({ attachment, mustUse: true })), attachmentSessionId: options.attachmentSessionId } : {}) };
       const created = await api.createArrangementDraft(document);
       if (!notice.isCurrent()) return false;
@@ -821,7 +824,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
       conversationStartPending.current = false;
       if (notice.isCurrent()) setBusy(false);
     }
-  }, [myEmployees, navigate, captureFeedback, deletedTaskIds, defaultModelId, defaultConversationPermission, feedback]);
+  }, [myEmployees, navigate, captureFeedback, deletedTaskIds, defaultModelId, defaultConversationPermission, feedback, ensureConnected]);
 
   const arrangeWork = useCallback(async (draft: ArrangeWorkDraft): Promise<boolean> => {
     const notice = captureFeedback();
@@ -865,6 +868,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
     const api = window.electronAPI;
     setBusy(true);
     try {
+      if (!await ensureConnected([draft.goal, ...nodes.map(node => node.instruction)].join('\n')) || !notice.isCurrent()) return false;
       const created = await api.createArrangementDraft(document);
       if (!notice.isCurrent()) return false;
       if (!created.success || !created.draft) throw responseError(created, 'create');
@@ -889,7 +893,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
     } finally {
       if (notice.isCurrent()) setBusy(false);
     }
-  }, [myEmployees, navigate, captureFeedback, defaultModelId]);
+  }, [myEmployees, navigate, captureFeedback, defaultModelId, ensureConnected]);
 
   const { plans: conversationPlans } = arrangement;
   const sendMessage = useCallback(async (workId: string, text: string, attachments: AttachmentView[] = [], attachmentSessionId?: string, knowledge?: KnowledgeSelection, messageId: string = crypto.randomUUID(),
@@ -910,6 +914,8 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
     };
     try {
       if (!scheduleDraftAction) {
+        const connection = ensureConnected(prompt);
+        if (connection !== true && (!await connection || !notice.isCurrent())) return false;
         let plan: (typeof conversationPlans)[string] | undefined = conversationPlans[workId];
         let wechatFullFileAccess = false;
         if (!plan || (plan.permissions.preset === 'full-local' && plan.conversationFullFileAccess !== true)) {
@@ -936,7 +942,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
       }
       return await send();
     } catch (error) { if (notice.isCurrent()) notice.fail(error, 'workSend'); return false; }
-  }, [conversationPlans, captureFeedback, feedback, scopeKey]);
+  }, [conversationPlans, captureFeedback, feedback, scopeKey, ensureConnected]);
 
   const acceptPlan = arrangement.acceptPlan;
   const queueConfigurationChange = useCallback(async (workId: string, kind: 'employee' | 'model', target: string,
@@ -1239,6 +1245,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
   return {
     ...skillLibrary,
     planningController,
+    ensureConnected,
     attachmentScopeKey: scopeKey,
     modelCatalog: modelCatalogState.scopeKey === scopeKey ? modelCatalogState.models : [],
     modelCatalogLoad: modelCatalogState.scopeKey === scopeKey

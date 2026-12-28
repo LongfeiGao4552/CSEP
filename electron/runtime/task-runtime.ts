@@ -249,6 +249,14 @@ export class TaskRuntime {
         title: context.taskTitle ?? '对话任务', phase: context.tracePhase ?? (context.arrangementNodeId ? `节点：${context.nodeTitle ?? context.arrangementNodeId}` : '对话执行') })
       const owner = this.taskManager.getCurrentUserScope()
       const tracedOptions = { ...workerOptions, context: { ...context, modelTrace,
+        resolveInteractiveConnector: !context.disableInteractiveConnector && !context.wecomOnly && !context.toolPolicy?.unattended && owner && options.connectorBindingFor
+          ? async (id: import('../../src/shared/connectors').ConnectorId, signal?: AbortSignal) => {
+            const current = this.taskManager.getCurrentUserScope()
+            if (signal?.aborted || current?.enterpriseId !== owner.enterpriseId || current.memberId !== owner.memberId) return undefined
+            const binding = await options.connectorBindingFor!(id, owner)
+            const latest = this.taskManager.getCurrentUserScope()
+            return !signal?.aborted && latest?.enterpriseId === owner.enterpriseId && latest.memberId === owner.memberId ? binding : undefined
+          } : undefined,
         resolveConnectorBinding: context.wecomOnly ? context.wecomOnly === 'single' && owner && options.connectorBindingFor
           ? () => options.connectorBindingFor!('wecom', owner) : undefined
           : context.toolPolicy?.unattended ? context.resolveConnectorBinding

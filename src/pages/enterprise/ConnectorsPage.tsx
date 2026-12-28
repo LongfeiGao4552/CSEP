@@ -1,7 +1,11 @@
+import type { ToolAuthorizationRequest } from '../../shared/types';
+import type { ConnectorRequest } from '../../features/enterprise/use-connector-prompt';
 import { Box, CheckCircle2, Database, Info, LoaderCircle, Mail, Plug, RefreshCw, Search, Unplug } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { createContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { CONNECTOR_CATALOG } from '../../features/enterprise/connector-catalog';
 import type { ConnectorDefinition } from '../../features/enterprise/connector-catalog';
+import { resolveConnectorPromptDefinition } from '../../features/enterprise/connector-prompt-definition';
 import { useConnectors } from '../../features/enterprise/use-connectors';
 import { connectorPreparationText } from '../../features/enterprise/connector-preparation';
 import { QQMailConnectDialog } from '../../components/enterprise/QQMailConnectDialog';
@@ -18,11 +22,11 @@ import '../../styles/connectors.css';
 function ConnectorLogo({ connector }: { connector: ConnectorDefinition }): React.JSX.Element {
   const [failed, setFailed] = useState(false);
   return <span className="connector-logo">
-    {connector.id === 'database' ? <Database size={25} aria-hidden /> : connector.id === 'mail-assistant' ? <Mail size={25} aria-hidden /> : connector.id === 'cad-toolbox' ? <Box size={25} aria-hidden /> : failed ? <Plug size={25} aria-hidden /> : <img className={connector.id === 'yutong' ? 'yutong-logo' : undefined} src={connector.logoUrl} alt="" onError={() => setFailed(true)} />}
+    {connector.id === 'database' ? <Database size={25} aria-hidden /> : connector.id === 'mail-assistant' ? <Mail size={25} aria-hidden /> : connector.id === 'cad-toolbox' ? <Box size={25} aria-hidden /> : !connector.logoUrl || failed ? <Plug size={25} aria-hidden /> : <img className={connector.id === 'yutong' ? 'yutong-logo' : undefined} src={connector.logoUrl} alt="" onError={() => setFailed(true)} />}
   </span>;
 }
 
-function ConnectorEntry({ connector: selected, query, onDouyinStart, onOpenConversation }: { connector: ConnectorDefinition; query: string; onDouyinStart?: (prompt: string) => Promise<boolean>; onOpenConversation?: (id: string) => void }): React.JSX.Element | null {
+function ConnectorEntry({ connector: selected, query, request, onDouyinStart, onOpenConversation }: { connector: ConnectorDefinition; query: string; request?: ConnectorRequest; onDouyinStart?: (prompt: string) => Promise<boolean>; onOpenConversation?: (id: string) => void }): React.JSX.Element | null {
   const connection = useConnectors(selected.id);
   const [mailOpen, setMailOpen] = useState(false);
   const [githubOpen, setGithubOpen] = useState(false);
@@ -46,23 +50,38 @@ function ConnectorEntry({ connector: selected, query, onDouyinStart, onOpenConve
   const preparationText = connectorPreparationText(state);
   const statusText = !available ? '仅限桌面客户端' : loading ? '加载中' : state.dependency?.phase === 'downloading' ? '组件下载中' : state.dependency?.phase === 'verifying' ? '组件校验中' : cadConnecting ? '准备中' : cadConnectionFailed ? '连接失败' : connection.error ? '状态不可用' : connected ? '已连接' : preparing ? '准备中' : authorizing ? '授权中' : state.status === 'error' ? '连接失败' : '未连接';
   const status = <span className={`connector-status${showConnected ? ' connected' : ''}`}>{showConnected && !state.dependency ? <CheckCircle2 size={13} aria-hidden /> : preparing || cadConnecting || authorizing || loading || Boolean(state.dependency) ? <LoaderCircle size={13} className="spin" aria-hidden /> : <Unplug size={13} aria-hidden />}{statusText}</span>;
-  if (!matchesConnector(selected, query)) return null;
+
   const formOpen = mailOpen || githubOpen || mailAssistantOpen || databaseOpen || yutongOpen || wangdiantongOpen;
+  const ready = connected && !state.unavailable && !busy && !loading && !formOpen && !connection.error;
+  useEffect(() => {
+    if (ready) request?.finish(true);
+  }, [ready, request]);
+  useEffect(() => {
+    if (!request || formOpen) return;
+    const cancel = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('[aria-modal="true"], [role="dialog"]')) {
+        request.finish(false);
+      }
+    };
+    window.addEventListener('keydown', cancel);
+    return () => window.removeEventListener('keydown', cancel);
+  }, [request, formOpen]);
+  if (!matchesConnector(selected, query) || (request && (loading || ready))) return null;
   const failure = connection.error && !formOpen ? <div className="connector-error" role="alert">{connection.error}{cadConnectionFailed ? null : <button type="button" className="ent-btn ghost" onClick={() => { void connection.refresh(); }}><RefreshCw size={14} aria-hidden />重试</button>}</div> : null;
   const providerNotice = selected.id === 'kdocs' ? state.notice || '支持 WPS 个人账号；企业账号请使用 WPS 365' : selected.id === 'wecom' && connected ? undefined : state.notice || (douyin && authorizing ? '请用抖音「扫一扫」完成授权。' : undefined);
   const notice = cadConnecting && !preparationText ? '正在检查本地 CAD 环境，缺少组件时会下载。首次准备可能需要几分钟。'
     : formOpen || cadConnectionFailed ? null : !available ? localCad ? '请在桌面客户端中连接' : '请在桌面客户端中连接账号' : preparationText || state.error || providerNotice || (selected.id === 'github' ? connected ? state.readOnly ? '只读访问' : '已启用 Issue、评论与 PR 创建' : '使用 GitHub.com 个人访问令牌连接' : authorizing ? (selected.id === 'qqmail' ? '正在验证邮箱收发服务' : state.phase === 'setup' ? `请在浏览器中完成${selected.name}应用配置，随后继续账号授权` : `请在浏览器中完成${selected.name}授权`) : documentsOnly ? '当前仅有文档授权，请升级授权以连接更多业务' : null);
-  return <article className="connector-card" aria-label={`${selected.name}连接器`}>
-        <div className="connector-card-heading"><ConnectorLogo connector={selected} /><div><h3>{selected.name}</h3><span>{selected.category}</span></div>{status}</div>
-        {failure}<p className="connector-card-description">{selected.description}</p>
+  const card = <article className="connector-card" aria-label={`${selected.name}连接器`}>
+        <div className="connector-card-heading"><ConnectorLogo connector={selected} /><div><h3>{selected.name}</h3><span>{request ? selected.description : selected.category}</span></div>{!request && status}</div>
+        {failure}{!request && <p className="connector-card-description">{selected.description}</p>}
         <div className="connector-capabilities">{selected.capabilities.slice(0, 4).map(capability => <span key={capability.name}>{capability.name}</span>)}</div>
         {notice ? <p className="connector-notice" role={state.error && !cadConnecting ? 'alert' : 'status'}><Info size={14} aria-hidden /><span>{notice}</span></p> : null}
-        {selected.id === 'wecom' && state.wecomChannel ? <WecomChannelControls state={state.wecomChannel} refresh={connection.refresh} onOpenConversation={onOpenConversation} /> : null}
+        {!request && selected.id === 'wecom' && state.wecomChannel ? <WecomChannelControls state={state.wecomChannel} refresh={connection.refresh} onOpenConversation={onOpenConversation} /> : null}
         {qr ? <div className="douyin-authorization">
           <img className="wechat-qr" src={`data:image/png;base64,${qr.png}`} alt="抖音登录二维码" />
           <a className="github-token-link" href="https://lf3-cdn-tos.draftstatic.com/obj/ies-hotsoon-draft/microapp/86028a46-aa98-44d8-96eb-7b6add11cbe9.html" target="_blank" rel="noreferrer">抖音 CLI 使用说明</a>
         </div> : null}
-        {douyin && available && !authorizing && !preparing ? <DouyinConnectorActions enabled={connected} onStart={onDouyinStart} /> : null}
+        {!request && douyin && available && !authorizing && !preparing ? <DouyinConnectorActions enabled={connected} onStart={onDouyinStart} /> : null}
         {preparing || state.dependency ? <progress className="connector-progress" aria-label={`${selected.name}组件准备进度`}
           value={state.dependency?.received} max={state.dependency?.total} /> : null}
         <footer>
@@ -79,7 +98,7 @@ function ConnectorEntry({ connector: selected, query, onDouyinStart, onOpenConve
             : selected.id === 'wecom' ? '企业微信扫码授权' : '个人账号授权'}</span>
           <div className="connector-actions" role="group" aria-label={`${selected.name}连接操作`}>
             {connected || authorizing || preparing || state.canDisconnect ? <button ref={disconnectButton} type="button" className="ent-btn ghost" disabled={!available || loading || busy} onClick={() => { void connection.disconnect(); }}><Unplug size={15} aria-hidden />{preparing ? '取消准备' : authorizing ? selected.id === 'database' ? '取消连接' : '取消授权' : '断开连接'}</button> : null}
-            {!preparing && (!authorizing || formOpen) && !state.unavailable ? <button ref={connectButton} type="button" className="ent-btn" disabled={!available || loading || busy || !selected.authorizationAvailable} onClick={() => {
+            {!preparing && (!authorizing || formOpen) && !state.unavailable ? <button ref={connectButton} aria-label={request ? `连接${selected.name}` : undefined} type="button" className="ent-btn" disabled={!available || loading || busy || !selected.authorizationAvailable} onClick={() => {
               if (selected.id === 'github') setGithubOpen(true);
               else if (selected.id === 'wangdiantong') setWangdiantongOpen(true);
               else if (selected.id === 'yutong') setYutongOpen(true);
@@ -87,7 +106,7 @@ function ConnectorEntry({ connector: selected, query, onDouyinStart, onOpenConve
               else if (selected.id === 'mail-assistant') setMailAssistantOpen(true);
               else if (selected.id === 'database') setDatabaseOpen(true);
               else void connection.connect();
-            }}>{busy ? <LoaderCircle size={15} className="spin" aria-hidden /> : <Plug size={15} aria-hidden />}{cadConnecting ? '正在连接' : cadConnectionFailed ? '重试连接' : documentsOnly ? '升级授权' : connected ? localCad || selected.id === 'database' ? '重新连接' : '重新授权' : state.status === 'error' ? '重试连接' : `连接${selected.name}`}</button> : null}
+            }}>{busy ? <LoaderCircle size={15} className="spin" aria-hidden /> : <Plug size={15} aria-hidden />}{cadConnecting ? '正在连接' : cadConnectionFailed ? '重试连接' : documentsOnly ? '升级授权' : connected ? localCad || selected.id === 'database' ? '重新连接' : '重新授权' : state.status === 'error' ? '重试连接' : request ? '连接' : `连接${selected.name}`}</button> : null}
           </div>
         </footer>
         {mailOpen ? <QQMailConnectDialog busy={busy} error={connection.error} account={state.accountLabel} onConnect={connection.connect} onClose={() => setMailOpen(false)} restoreFocus={() => connectButton.current?.focus()} /> : null}
@@ -100,8 +119,45 @@ function ConnectorEntry({ connector: selected, query, onDouyinStart, onOpenConve
           connection.clearDatabaseConnectError();
         }} restoreFocus={() => (connectButton.current ?? disconnectButton.current)?.focus()} /> : null}
       </article>;
+  if (!request) return card;
+  return <section className="connector-prompt" aria-label="请连接">
+    <header>
+      <strong role="status">请连接</strong>
+      <button type="button" aria-label={request.running ? '取消连接' : '取消本次提交'} onClick={() => request.finish(false)}>×</button>
+    </header>
+    {card}
+    <small>连接后自动继续任务</small>
+  </section>;
 }
 
+export const TaskConnectorRequests = createContext<{
+  requests: ToolAuthorizationRequest[];
+  resolve: (requestId: string, connected: boolean) => void;
+} | null>(null);
+
+const composerSelector = '.ent-ask, .ent-chat-ask, .sep-home-composer, .ent-goal, .ent-mn-composer';
+
+export function ConnectorPrompt({ request, page }: { request: ConnectorRequest; page: RefObject<HTMLElement | null> }): React.JSX.Element {
+  const [composer, setComposer] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const root = page.current;
+    if (!root) return;
+    const focused = document.activeElement?.closest<HTMLElement>(composerSelector);
+    const target = focused && root.contains(focused) ? focused
+      : Array.from(root.querySelectorAll<HTMLElement>(composerSelector)).find(element => element.checkVisibility());
+    if (!target) return;
+    setComposer(target);
+    // A request belongs to the conversation that submitted it.
+    const observer = new MutationObserver(() => {
+      if (!root.contains(target)) request.finish(false);
+    });
+    observer.observe(root, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [page, request]);
+  const connector = resolveConnectorPromptDefinition(request.id, CONNECTOR_CATALOG);
+  const card = <ConnectorEntry connector={connector} query="" request={request} />;
+  return composer ? createPortal(card, composer) : card;
+}
 function matchesConnector(connector: ConnectorDefinition, query: string): boolean {
   const alias = connector.id === 'mail-assistant' ? ' mail-assistant' : '';
   return `${connector.name} ${connector.category} ${connector.description}${alias}`.toLowerCase().includes(query.trim().toLowerCase());

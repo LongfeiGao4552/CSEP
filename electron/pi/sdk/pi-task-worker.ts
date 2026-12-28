@@ -20,6 +20,8 @@ export function createDefaultSharedPiSession(): SharedPiSession {
 export interface PiTaskWorkerContext {
   resolveConnectorBinding?: () => Promise<import('../../domain/connectors').ConnectorBinding | undefined>
   wecomOnly?: 'single' | 'group'
+  disableInteractiveConnector?: boolean
+  resolveInteractiveConnector?: PiAgentSessionConfig['resolveInteractiveConnector']
   resolveConnectorBindingFor?: PiAgentSessionConfig['resolveConnectorBindingFor']
   scheduledConnectorCatalog?: PiAgentSessionConfig['scheduledConnectorCatalog']
   modelTrace?: PiAgentSessionConfig['modelTrace']
@@ -150,7 +152,7 @@ export class PiTaskWorker {
   constructor(options: PiTaskWorkerOptions) {
     this.context = options.context
     if (this.context.isolatedTextOnly && (options.sessionAdapter || this.context.resolveConnectorBinding ||
-        this.context.resolveConnectorBindingFor || this.context.scheduledConnectorCatalog ||
+        this.context.resolveConnectorBindingFor || this.context.resolveInteractiveConnector || this.context.scheduledConnectorCatalog ||
         (this.context.inputImages?.length && (!this.context.isolatedImageInput || this.context.inputImages.length !== 1 || this.context.vision !== true)))) {
       throw new Error('Isolated text execution cannot use shared sessions, connectors or attachments.')
     }
@@ -209,6 +211,7 @@ export class PiTaskWorker {
         gatewayProtocols: this.context.gatewayProtocols,
         connectorBinding: await this.context.resolveConnectorBinding?.(),
         scheduledConnectorCatalog: this.context.scheduledConnectorCatalog,
+        resolveInteractiveConnector: this.context.resolveInteractiveConnector,
         resolveConnectorBindingFor: this.context.resolveConnectorBindingFor,
         scheduledTools: this.context.scheduledTools,
         vision: this.context.vision,

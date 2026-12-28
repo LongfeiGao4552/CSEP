@@ -40,7 +40,7 @@ import type { ConversationScriptBackend } from './conversation-script-runtime'
 import { scriptJobDeferred, type ScriptJobRequest, type ScriptJobSnapshot } from './script-job-manager'
 import type { ScopedScriptJobs, ScriptJobPublication } from './scoped-script-jobs'
 import type { NativeExecutionFixtureHost } from '../domain/native-execution-fixture'
-import { isBrowserHandoffRequest, NATIVE_FIXTURE_EXTERNAL_WRITE, nativeFixtureExternalWriteSchema } from '../../src/shared/tool-approval'
+import { CONNECT_TASK_CONNECTOR, isBrowserHandoffRequest, NATIVE_FIXTURE_EXTERNAL_WRITE, nativeFixtureExternalWriteSchema } from '../../src/shared/tool-approval'
 import type { ToolAuthorizationRequest } from '../../src/shared/types'
 import { ORIGINAL_DOCUMENT_REPLACE_TOOL } from '../../src/shared/python-tool'
 import { runSkillDisplay } from '../common/run-skill-display'
@@ -766,6 +766,7 @@ export class ConversationExecutor {
           convertSpreadsheet: interactiveConversation || task.scheduledOrigin ? this.options.convertSpreadsheet : undefined,
           conversationSchedule,
           conversationScheduleManagement,
+          disableInteractiveConnector: !!wechat,
           sendWechatFile: wechat ? sendWechatFile : undefined,
           sendWechat,
           localMedia,
@@ -820,6 +821,10 @@ export class ConversationExecutor {
         onAuthenticationRequired: this.options.onAuthenticationRequired,
         onApprovalRequest: async (request, detection) => {
           assertWechat()
+          if (request.toolName === CONNECT_TASK_CONNECTOR) {
+            return !wechat && !wecom && !task.scheduledOrigin && isActiveTurn() &&
+              await this.options.approvals.requestTaskTool(request, undefined, false, undefined, mediaSignal) && isActiveTurn()
+          }
           const replacesOriginal = request.toolName === ORIGINAL_DOCUMENT_REPLACE_TOOL
           const confirmsWrite = toolPolicy?.confirmFileWrites && (request.toolName === 'file_edit_once' || request.toolName === 'file_save_as')
           const desktopInteraction = isBrowserHandoffRequest(request) || request.toolName === 'file_select_original' || request.toolName === 'file_save_as'

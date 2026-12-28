@@ -1,7 +1,22 @@
 import { z } from 'zod'
+import { connectorIdSchema } from './connectors'
 import { MAIL_ASSISTANT_TOOL, MAIL_ATTACHMENT_MAX_BYTES, MAIL_ATTACHMENT_MAX_COUNT, mailAddressSchema, mailAttachmentNameSchema } from './mail-assistant'
 import type { TaskExecutionEvent, ToolAuthorizationRequest } from './types'
 import { ORIGINAL_DOCUMENT_REPLACE_TOOL } from './python-tool'
+
+export const CONNECT_TASK_CONNECTOR = 'connect_task_connector'
+export const taskConnectorInput = z.object({ connectorId: connectorIdSchema }).strict()
+
+export function isTaskConnectorRequest(request: Pick<ToolAuthorizationRequest, 'toolName' | 'input'>): boolean {
+  return request.toolName === CONNECT_TASK_CONNECTOR && taskConnectorInput.safeParse(request.input).success
+}
+
+export function removeResolvedTaskConnector(requests: ToolAuthorizationRequest[], event: TaskExecutionEvent): ToolAuthorizationRequest[] {
+  const data = event.data
+  if (event.type !== 'approval_resolved' || !data || typeof data !== 'object' || !('requestId' in data)) return requests
+  return requests.filter(request => request.toolName !== CONNECT_TASK_CONNECTOR || request.requestId !== data.requestId ||
+    request.taskId !== event.taskId || request.runId !== event.runId)
+}
 
 export const OFFICE_TOOL_NAME = 'mcp__officecli__officecli'
 export const CAD_BUILD_TOOL_NAME = 'cad_toolbox_execute'
@@ -180,5 +195,5 @@ export function isMediaResubmissionRequest(request: { toolName: string; input: u
 }
 
 export function toolApprovalTimeoutMs(request: { toolName: string; input: unknown }): number {
-  return isBrowserHandoffRequest(request) ? BROWSER_HANDOFF_TIMEOUT_MS : 60_000
+  return isTaskConnectorRequest(request) ? 300_000 : isBrowserHandoffRequest(request) ? BROWSER_HANDOFF_TIMEOUT_MS : 60_000
 }

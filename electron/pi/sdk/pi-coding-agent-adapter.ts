@@ -1,3 +1,4 @@
+import { connectorIdSchema, connectorNames } from '../../../src/shared/connectors'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -76,7 +77,7 @@ import {
   type GatewayProtocolRoute,
 } from '../../common/gateway-protocol-config'
 import { safeApiDiagnostic } from '../../common/platform/api-diagnostic'
-import type { McpRuntime, McpToolResult } from './pi-mcp-client'
+import { createMcpRuntime, type McpRuntime, type McpToolResult } from './pi-mcp-client'
 import { BROWSER_MODE_TOOL, createHostMcpRuntime } from './pi-browser-runtime'
 import { BROWSER_CLICK_SEQUENCE, BROWSER_COLLECT_TABLE, BROWSER_DOWNLOAD, BROWSER_EXTRACT_BATCH, BROWSER_TAKE_SCREENSHOT, BROWSER_VISUAL_SNAPSHOT, browserContinuationTools, compactBrowserHistory } from './pi-browser-workspace'
 import { allowsScheduledRegisteredTool } from './pi-scheduled-tool-policy'
@@ -112,7 +113,7 @@ import { managedReadTools as createManagedReadTools } from './pi-managed-read-to
 import { workspaceXlsxEnabled, workspaceXlsxTool, XLSX_FILE_TOOL } from './pi-xlsx-tools'
 import { bindScheduledSkills, isScheduledSkillAlias, isScheduledSkillCacheEntry } from './pi-scheduled-skill-read'
 import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../../src/shared/python-tool'
-import { CAD_BUILD_TOOL_NAME } from '../../../src/shared/tool-approval'
+import { CAD_BUILD_TOOL_NAME, CONNECT_TASK_CONNECTOR, taskConnectorInput } from '../../../src/shared/tool-approval'
 import { bundledPythonExecutable } from '../../runtime/python-runtime'
 import { powerShellTool as createPowerShellTool, powerShellToolAllowed, pythonFixtureTool, pythonTool as createPythonTool, pythonToolAllowed, scriptToolSummary } from './pi-python-tool'
 import { scriptJobToolNames, scriptJobTools } from './pi-script-job-tools'
@@ -1069,6 +1070,8 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
     mcp.builtinBrowser && (name === BROWSER_VISUAL_SNAPSHOT || name === BROWSER_EXTRACT || name === BROWSER_EXTRACT_BATCH ||
       ['mcp__playwright__browser_snapshot', 'mcp__playwright__browser_tabs'].includes(name) && isRoutineBrowserCall(name, input))
   const mcpWriteKey = (name: string, input: Record<string, unknown>) => toolOperationKey(name, mcp.connectorWriteIdentity?.(name, input) ?? input)
+  const resolveConnector = !config.disableTools && !config.scheduledTools && !config.toolPolicy?.unattended &&
+    !config.requireConnectorApproval && !config.isolatedTextOnly && (!config.toolPolicy || config.toolPolicy.allowedTools.length > 0 || isUnrestrictedToolPolicy(config.toolPolicy)) ? config.resolveInteractiveConnector : undefined
   const mcpExtension: ExtensionFactory = pi => {
     // Pi persists tool results. Attach the frame only to the next cloned inference context.
     const pendingFrames = new Map<string, { toolName: string; image: NonNullable<McpToolResult['browserImage']> }>()
@@ -1092,7 +1095,7 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
         return { messages }
       })
     }
-    for (const tool of mcp.tools) {
+    const registerMcpTool = (tool: McpRuntime['tools'][number]) => {
       const promptSnippet = PLAYWRIGHT_TOOL_SNIPPETS[tool.name]
       pi.registerTool({ ...tool, ...(promptSnippet ? { promptSnippet } : {}),
         async execute(id, input, signal) {
@@ -1124,6 +1127,80 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
               return result.details.executionUncertain ? { ...result, content: [...result.content, { type: 'text', text: TOOL_RESULT_UNCERTAIN }] } : result
             },
           result => result.details?.executionUncertain === true)
+        },
+      })
+    }
+    for (const tool of mcp.tools) registerMcpTool(tool)
+    if (resolveConnector) {
+      const loads = new Map<string, string[]>()
+      const requested = new Set<string>()
+      let loading = false
+      let disposed = false
+      const runtimes: McpRuntime[] = []
+      const disposeBase = mcp.dispose.bind(mcp)
+      mcp.dispose = async () => {
+        disposed = true
+        await Promise.allSettled([disposeBase(), ...runtimes.map(runtime => runtime.dispose())])
+      }
+      pi.registerTool({
+        name: CONNECT_TASK_CONNECTOR,
+        label: '连接任务所需服务',
+        description: '仅当用户当前任务必须使用某个服务、且当前工具列表未提供对应功能时调用。授权后会加载工具，请继续原任务。可选连接器：' +
+          connectorIdSchema.options.map(id => id + '（' + connectorNames[id] + '）').join('、'),
+        parameters: Type.Object({ connectorId: Type.Union(connectorIdSchema.options.map(id => Type.Literal(id))) }),
+        async execute(toolCallId, input, signal) {
+          const result = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} })
+          const parsed = taskConnectorInput.safeParse(input)
+          if (!parsed.success) return result('连接器参数无效。')
+          const { connectorId } = parsed.data
+          const loaded = loads.get(connectorId)
+          if (loaded) return result('可用工具：' + loaded.join('、'))
+          if (loading || disposed) return result('当前无法请求新的连接。')
+          loading = true
+          try {
+            signal?.throwIfAborted()
+            config.assertToolCurrent?.()
+            let binding = await resolveConnector(connectorId, signal)
+            if (!binding) {
+              if (requested.has(connectorId)) return result('本轮连接申请已结束，请告知用户该连接器仍不可用。')
+              requested.add(connectorId)
+              if (!await config.authorizeTool({ toolName: CONNECT_TASK_CONNECTOR, input: parsed.data, toolCallId })) {
+                return result('连接未完成，未调用该服务。请告诉用户任务受阻的部分。')
+              }
+              signal?.throwIfAborted()
+              config.assertToolCurrent?.()
+              binding = await resolveConnector(connectorId, signal)
+            }
+            if (!binding || disposed) return result('账号连接尚未生效，未调用该服务。')
+            const remote = await createMcpRuntime(binding.servers, config.workspaceDir,
+              new Map(binding.servers.map(server => [server.name, binding])))
+            try {
+              signal?.throwIfAborted()
+              config.assertToolCurrent?.()
+              if (disposed) return result('任务已结束。')
+              const next = attachConnectorTools({
+                ...mcp, tools: remote.tools, permissions: new Map([...mcp.permissions, ...remote.permissions]),
+              }, binding, config.workspaceDir, undefined, config.registerCloudDocument, undefined, undefined,
+              connectorWorkspaceOutput(config), mailAssistantFileReader(config.workspaceDir, config.toolPolicy, () => config.assertToolCurrent?.()))
+              const tools = next.tools.filter(tool => !mcp.permissions.has(tool.name))
+              if (!tools.length) return result('该连接器没有新的可用工具。请检查授权范围。')
+              const permissions = new Map(mcp.permissions)
+              for (const tool of tools) permissions.set(tool.name, next.permissions.get(tool.name)!)
+              toolPolicy?.allowedTools.push(...tools.map(tool => tool.name))
+              Object.assign(mcp, { permissions, evaluateConnectorCommand: next.evaluateConnectorCommand,
+                connectorWriteIdentity: next.connectorWriteIdentity, isConnectorTool: next.isConnectorTool,
+                readOnlyConnectorTool: next.readOnlyConnectorTool })
+              for (const tool of tools) registerMcpTool(tool)
+              runtimes.push(remote)
+              const names = tools.map(tool => tool.name)
+              loads.set(connectorId, names)
+              return result('连接器已就绪。请使用以下工具继续当前任务：' + names.join('、'))
+            } finally {
+              if (!runtimes.includes(remote)) await remote.dispose()
+            }
+          } catch {
+            return result('无法加载连接器，未调用该服务。')
+          } finally { loading = false }
         },
       })
     }
@@ -1248,6 +1325,7 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
         await config.reportPolicyEvent?.('unknown_tool_blocked', { toolName, reason: 'Media tool is not enabled for this run.' })
         return { block: true, reason: `Unknown tool: ${toolName} - default deny` }
       }
+      if (toolName === CONNECT_TASK_CONNECTOR && resolveConnector && pi.getActiveTools().includes(toolName)) return { block: false }
       const registeredMcp = mcp.permissions.has(toolName)
       const mailAssistantCommand = registeredMcp && toolName === 'mail_assistant_execute'
       const discussionConnector = config.requireConnectorApproval && registeredMcp && mcp.isConnectorTool?.(toolName)
@@ -1409,7 +1487,7 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
     })
   }
 
-  return [...(config.transformSystemPrompt ? [systemPromptTransform] : []), gatewayPayload, encodingTools, ...(mcp.tools.length ? [mcpExtension] : []), ...(mediaNames.length ? [mediaExtension] : []), ...(videoNames.length ? [videoExtension] : []), toolGuard]
+  return [...(config.transformSystemPrompt ? [systemPromptTransform] : []), gatewayPayload, encodingTools, ...(mcp.tools.length || resolveConnector ? [mcpExtension] : []), ...(mediaNames.length ? [mediaExtension] : []), ...(videoNames.length ? [videoExtension] : []), toolGuard]
 }
 
 class PiCodingAgentSession implements PiAgentSession {
@@ -2522,6 +2600,13 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
       const sessionManager = config.resumeSessionFile
         ? SessionManager.open(config.resumeSessionFile, config.sessionDir, config.workspaceDir)
         : SessionManager.create(config.workspaceDir, config.sessionDir, { id: config.runId })
+      const selectedTools = sessionToolOptions(config.toolPolicy, config.disableTools, [...mcp.permissions.keys(), ...(canUseMcp && config.resolveInteractiveConnector && !config.scheduledTools && !config.toolPolicy?.unattended && !config.requireConnectorApproval ? [CONNECT_TASK_CONNECTOR] : [])], registeredMediaNames(config), registeredVideoNames(config), conversationAttachmentsEnabled(config), !!config.localMedia, !!config.conversationSchedule, !!(config.nativeExecutionFixture || config.executePython || pythonExecutable), !!config.conversationScheduleManagement, !!config.sendWechatFile, !!config.sendWechat, scheduledTextDeliveryEnabled(config), powerShellToolAllowed(config), !!config.scriptJobs, workspaceXlsxEnabled(config), spreadsheetConvertEnabled(config), !!config.virtualDesktop)
+      const enabled = new Set(selectedTools.tools)
+      const toolOptions = enabled.has(CONNECT_TASK_CONNECTOR) ? {
+        noTools: 'builtin' as const,
+        excludeTools: [...new Set([...BUILTIN_TOOL_NAMES, ...extensionState.extensions.flatMap(extension => [...extension.tools.keys()])])]
+          .filter(name => !enabled.has(name)),
+      } : selectedTools
       const { session } = await createAgentSession({
         cwd: config.workspaceDir,
         agentDir: config.agentDir,
@@ -2530,10 +2615,11 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
         resourceLoader,
         sessionManager,
         // Advertise only the task policy's tools so the model cannot select denied tools.
-        ...sessionToolOptions(config.toolPolicy, config.disableTools, [...mcp.permissions.keys()], registeredMediaNames(config), registeredVideoNames(config), conversationAttachmentsEnabled(config), !!config.localMedia, !!config.conversationSchedule, !!(config.nativeExecutionFixture || config.executePython || pythonExecutable), !!config.conversationScheduleManagement, !!config.sendWechatFile, !!config.sendWechat, scheduledTextDeliveryEnabled(config), powerShellToolAllowed(config), !!config.scriptJobs, workspaceXlsxEnabled(config), spreadsheetConvertEnabled(config), !!config.virtualDesktop),
+        ...toolOptions,
         // Apply retries at the session layer only; never inherit workstation CLI retry overrides.
         settingsManager,
       })
+      if (enabled.has(CONNECT_TASK_CONNECTOR)) session.setActiveToolsByName([...enabled])
       log.trace('createAgentSession completed', { sessionId: session.sessionId })
       return new PiCodingAgentSession(session, mcp, retryWait, settingsManager, requestTracker, async () => { await Promise.all([...pendingTraces]) }, {
         current: () => config,
