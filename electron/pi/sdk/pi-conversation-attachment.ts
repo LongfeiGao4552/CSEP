@@ -68,7 +68,8 @@ export function conversationAttachmentTool(reader: ConversationAttachmentReader)
         if (!ref.success) throw new Error('Invalid attachment request. Use a listed attachmentId.')
         const result = await reader.xlsx(ref.data, parseXlsxToolQuery(args), signal)
         signal?.throwIfAborted()
-        return { content: [{ type: 'text', text: JSON.stringify({ attachmentId: ref.data, ...result }) }], details: {} }
+        const { privacyFields, ...output } = result
+        return { content: [{ type: 'text', text: JSON.stringify({ attachmentId: ref.data, ...output }) }], details: { privacyFields } }
       }
       if (data.operation === 'list') {
         const page = reader.list(data.offset, signal)

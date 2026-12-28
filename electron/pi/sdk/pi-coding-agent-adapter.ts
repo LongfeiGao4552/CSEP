@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createClientPrivacySession, type ClientRestore } from './client-privacy'
 import type { PrivacyAliasLookup } from './gateway-egress-privacy'
 import { tokenPattern } from './gateway-egress-privacy'
+import { privacyFieldLocationsSchema, type PrivacyFieldLocations } from '../../domain/privacy-fields'
 import { isContextOverflow, lazyStream, type Api, type AssistantMessage, type AssistantMessageEvent, type Context, type Message, type Model, type SimpleStreamOptions, type StreamFunction } from '@earendil-works/pi-ai'
 import {
   buildContextEntries, buildSessionContext, estimateTokens, migrateSessionEntries, parseSessionEntries,
@@ -2138,7 +2139,20 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                   clientRestore?.dispose()
                   clientRestore = undefined
                   try {
-                    const checked = await preparePrivacy(wire, options?.signal, protocol, staticPrivacyPromptSections, config.conversationAttachmentAliasLookup)
+                    const resultFields = new Map<string, { text: string; fields: PrivacyFieldLocations } | null>()
+                    for (const message of requestContext.messages) {
+                      if (message.role !== 'toolResult' || message.isError || !['xlsx_file', 'conversation_attachment'].includes(message.toolName)) continue
+                      const parsed = privacyFieldLocationsSchema.safeParse((message.details as { privacyFields?: unknown } | undefined)?.privacyFields)
+                      const part = message.content.length === 1 ? message.content[0] : undefined
+                      if (!parsed.success || part?.type !== 'text') continue
+                      const id = message.toolCallId.split('|')[0]
+                      resultFields.set(id, resultFields.has(id) ? null : { text: part.text, fields: parsed.data })
+                    }
+                    const checked = await preparePrivacy(wire, options?.signal, protocol, staticPrivacyPromptSections, config.conversationAttachmentAliasLookup, (text, id) => {
+                      const entry = resultFields.get(id.split('|')[0])
+                      return entry?.text === text ? entry.fields : undefined
+                    })
+                    if (checked.coverageIncomplete) void requestRecord({ phase: '', kind: 'status', text: '本机隐私保护：部分内容结构未能完整识别，已保留可用的脱敏结果。' })
                     if (checked.nerIncomplete) void requestRecord({ phase: '', kind: 'status', text: '本机隐私保护：本次智能识别未完整覆盖，已保留规则脱敏和已有识别结果。' })
                     clientRestore = checked.restore
                     hidePrivacyTrace = checked.omitTrace

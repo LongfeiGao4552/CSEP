@@ -1,4 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto'
+import type { PrivacyFieldLookup } from '../../domain/privacy-fields'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias, type ClientPrivacyCategory, type ClientPrivacyNotice, type ClientPrivacyPreferences, type ClientPrivacyResult } from '../../../src/shared/ipc'
@@ -46,7 +47,7 @@ const processAliasKey = randomBytes(32)
 let config: { file: string; notify: (notice: ClientPrivacyNotice) => void; currentOwner?: () => PrivacyOwner | undefined; store?: ClientPrivacyMappingStore } | undefined
 let preferenceVersion = 0
 
-type Prepared = { payload: unknown; omitTrace: boolean; restore?: ClientRestore; nerIncomplete?: boolean; onDispatch?: () => void | Promise<void> }
+type Prepared = { payload: unknown; omitTrace: boolean; restore?: ClientRestore; nerIncomplete?: boolean; coverageIncomplete?: boolean; onDispatch?: () => void | Promise<void> }
 
 
 export function installClientPrivacy(dir: string, notify: NonNullable<typeof config>['notify'], currentOwner?: () => PrivacyOwner | undefined, cipher?: PrivacyVaultCipher) {
@@ -118,7 +119,8 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
   const fingerprint = (text: string) => createHmac('sha256', key).update(text, 'utf16le').digest('hex')
   const scope = { enterpriseId: 'local', userId: 'local', memberId: 'local', loginId: 'local', employeeId: 'local', subscriptionId: 'local', taskRef }
   return async (payload: unknown, signal?: AbortSignal, protocol: 'responses' | 'messages' | 'chat/completions' = 'responses',
-    staticPromptSections?: readonly string[], attachmentAlias?: import('./gateway-egress-privacy').PrivacyAliasLookup): Promise<Prepared> => {
+    staticPromptSections?: readonly string[], attachmentAlias?: import('./gateway-egress-privacy').PrivacyAliasLookup,
+    fieldLookup?: PrivacyFieldLookup): Promise<Prepared> => {
     signal?.throwIfAborted()
     const active = config
     if (!active) return { payload, omitTrace: false }
@@ -229,11 +231,11 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
         while (spansByText.size > 2048) spansByText.delete(spansByText.keys().next().value!)
       }
       const smart = relevant.size ? (text: string) => relevant.get(text) : undefined
-      plan = prepareGatewayPrivacyBody(original, scope, options, smart, aliasFor, attachmentAlias)
+      plan = prepareGatewayPrivacyBody(original, scope, options, smart, aliasFor, attachmentAlias, fieldLookup)
       if (plan.fallback && smart) {
         plan.dispose()
         nerIncomplete = true
-        plan = prepareGatewayPrivacyBody(original, scope, options, undefined, aliasFor, attachmentAlias)
+        plan = prepareGatewayPrivacyBody(original, scope, options, undefined, aliasFor, attachmentAlias, fieldLookup)
       }
       if (plan.fallback) throw Error('本机脱敏未完成，本次未发送。')
       const finalPlan = plan
@@ -258,7 +260,7 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
         }
       }
       if (!plan.tokenPrefix) plan.dispose()
-      return { payload: projected ?? payload, restore: plan.tokenPrefix ? plan : undefined, omitTrace: true, nerIncomplete, async onDispatch() {
+      return { payload: projected ?? payload, restore: plan.tokenPrefix ? plan : undefined, omitTrace: true, nerIncomplete, coverageIncomplete: plan.partial, async onDispatch() {
         if (!canDispatch()) return
         if (version !== preferenceVersion || (owner && !sameOwner(owner, active.currentOwner?.()))) return
         if (owner && durableAliases && active.store && aliases.size) {

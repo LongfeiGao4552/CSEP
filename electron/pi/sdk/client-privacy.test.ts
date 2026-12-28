@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { clientPrivacySettings, createClientPrivacySession, deleteClientPrivacyMapping, installClientPrivacy, listClientPrivacyMappings, revealClientPrivacyMapping, setClientPrivacySettings } from './client-privacy'
+import { queryXlsx } from '../../runtime/xlsx-analyzer'
 import { PiCodingAgentAdapter } from './pi-coding-agent-adapter'
 import { guardGatewayResponse } from './gateway-response'
 import { restoreGatewayCompletion } from './gateway-privacy-restore'
@@ -19,6 +20,73 @@ const nameEnabledTypes = [...CLIENT_PRIVACY_TYPES.filter(type => type !== 'priva
 const fixturePhone = '13900001234'
 const pattern = /\[\[SEP_PHONE_[a-f0-9]{16}_[a-f0-9]{12}\]\]/
 const payload = { instructions: '固定配置，不显示在对照中', input: [{ role: 'user', content: [{ type: 'input_text', text: `手机号：${fixturePhone}；订单号：A-001` }] }] }
+
+test('carries equal field semantics across labeled text, CSV, TSV and arbitrary tool JSON', () => {
+  const id = '110105199001010010', bank = '6225880000000012', order = '13900009999'
+  const labels = ['手机号', '身份证号', '银行卡号', '订单号', '金额']
+  const row = [fixturePhone, id, bank, order, '45.20']
+  const cases = [labels.map((label, i) => `${label}：${row[i]}`).join('\n'),
+    `"${labels.join('\",\"')}"\r\n"${row.join('\",\"')}"`, `${labels.join('\t')}\n${row.join('\t')}`,
+    JSON.stringify([Object.fromEntries(labels.map((label, i) => [label, row[i]]))]),
+    JSON.stringify({ columns: labels, rows: [row] }),
+  ]
+  for (const output of cases) {
+    const body = JSON.stringify({ input: [{ type: 'function_call', call_id: 'fixture', name: 'new_data_tool', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'fixture', output }] })
+    const result = prepareGatewayPrivacyBody(body)
+    try {
+      const text = (JSON.parse(result.body) as { input: [{}, { output: string }] }).input[1].output
+      assert.ok(![fixturePhone, id, bank].some(value => text.includes(value)))
+      assert.ok(text.includes(order) && text.includes('45.20'))
+      assert.deepEqual([...text.matchAll(tokenPattern)].map(match => match[1]), ['PHONE', 'IDENTITY', 'BANK'])
+      assert.deepEqual([...text.matchAll(tokenPattern)].map(match => result.restoreText(match[0])), row.slice(0, 3))
+    } finally { result.dispose() }
+  }
+})
+
+test('keeps table field meanings separate across sheets, reordered columns and later headers', () => {
+  const id = '110105199001010010', bank = '6225880000000012', order = '13900009999'
+  const first = `[联系人]\nA1: 联系人资料\nA3: 金额\tB3: 手机号\tC3: 订单号\nA4: 45.20\tB4: ${fixturePhone}\tC4: ${order}`
+  const second = `[结算]\nA8: 银行卡号\tB8: 身份证号\nA9: ${bank}\tB9: ${id}\nA20: 订单号\tB20: 金额\nA21: ${order}\tB21: 31.25`
+  const original = `${first}\n\n${second}`
+  const result = prepareGatewayPrivacyBody(JSON.stringify({ input: original }))
+  try {
+    const text = JSON.parse(result.body).input as string
+    assert.ok(![fixturePhone, id, bank].some(value => text.includes(value)))
+    assert.deepEqual([...text.matchAll(tokenPattern)].map(match => match[1]), ['PHONE', 'BANK', 'IDENTITY'])
+    assert.ok(text.includes(`C4: ${order}`) && text.includes(`A21: ${order}\tB21: 31.25`))
+  } finally { result.dispose() }
+})
+
+test('scans bracket-headed tool prose without treating broken JSON as prose', () => {
+  const heading = '[工作表]\n请问林小禾。'
+  const input = { input: [{ type: 'function_call_output', output: JSON.stringify({ text: heading }) },
+    { type: 'function_call_output', output: '{"text":"unfinished' }] }
+  const seen: string[] = []
+  visitClientPrivacyText(input, text => { seen.push(text); return text })
+  assert.deepEqual(seen, [heading])
+})
+
+test('xlsx source fields survive data-only ranges and grouped results without changing model JSON schema', async () => {
+  const data = Buffer.from(`联系记录\n请核对\n手机号,身份证号,银行卡号,金额\n${fixturePhone},110105199001010010,6225880000000012,45.20\n`)
+  const sheet = 'Sheet1'
+  for (const query of [{ operation: 'xlsx_read_range', sheet, range: 'A4:D4' },
+    { operation: 'xlsx_analyze', sheet, range: 'A4:D4', kind: 'group_sum', columns: ['A', 'B', 'C'], valueColumn: 'D' }] as const) {
+    const { privacyFields, ...result } = await queryXlsx(data, { ...query, ...(query.columns ? { columns: [...query.columns] } : {}) } as Parameters<typeof queryXlsx>[1], 'csv')
+    assert.equal(privacyFields?.length, 3)
+    const output = JSON.stringify(result)
+    const body = JSON.stringify({ input: [{ type: 'function_call', call_id: 'fixture', name: 'xlsx_file', arguments: JSON.stringify({ path: 'contacts.csv', ...query }) },
+      { type: 'function_call_output', call_id: 'fixture', output }] })
+    const projected = prepareGatewayPrivacyBody(body, undefined, undefined, undefined, undefined, undefined,
+      (value, id) => value === output && id === 'fixture' ? privacyFields : undefined)
+    try {
+      const wire = JSON.parse(projected.body).input[1].output as string
+      assert.ok(![fixturePhone, '110105199001010010', '6225880000000012'].some(value => wire.includes(value)))
+      assert.ok(wire.includes('45.2') && !wire.includes('privacyFields'))
+      assert.deepEqual([...wire.matchAll(tokenPattern)].map(match => match[1]), ['PHONE', 'IDENTITY', 'BANK'])
+    } finally { projected.dispose() }
+  }
+})
 
 test('uses the original text for NER and merges rule-only, NER-only and duplicate matches across entrances', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'csep-privacy-original-'))
@@ -948,6 +1016,28 @@ test('restores every tool argument field and nested string arrays for local exec
       Cookie: fixturePhone, Authorization: fixturePhone, apiKey: fixturePhone, path: fixturePhone,
       args: [fixturePhone, 'literal'], nested: [{ target: fixturePhone }],
     })
+  } finally { plan.dispose() }
+});
+
+test('restores placeholders inside long tool argument values instead of passing them through', () => {
+  const plan = prepareGatewayPrivacyBody(JSON.stringify({ messages: [{ role: 'user', content: `手机号：${fixturePhone}` }] }))
+  try {
+    const alias = JSON.stringify(JSON.parse(plan.body)).match(pattern)?.[0]
+    assert.ok(alias)
+    const content = `${'长'.repeat(12000)}${alias}${'尾'.repeat(4000)}`
+    const make = () => ({ choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'c', type: 'function', function: { name: 'write', arguments: JSON.stringify({ content }) } }] } }] })
+    const response = make()
+    restoreGatewayCompletion(plan, response)
+    const argumentsText = response.choices[0].message.tool_calls[0].function.arguments
+    assert.ok(!argumentsText.includes('SEP_PHONE'))
+    assert.equal(JSON.parse(argumentsText).content, `${'长'.repeat(12000)}${fixturePhone}${'尾'.repeat(4000)}`)
+    assert.equal(plan.restoration.limited, 0)
+    // Values above the safety ceiling still pass through untouched.
+    const huge = JSON.stringify({ content: `${'x'.repeat(1 << 20)}${alias}` })
+    const guarded = { choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'c', type: 'function', function: { name: 'write', arguments: huge } }] } }] }
+    restoreGatewayCompletion(plan, guarded)
+    assert.equal(guarded.choices[0].message.tool_calls[0].function.arguments, huge)
+    assert.equal(plan.restoration.limited, 1)
   } finally { plan.dispose() }
 });
 

@@ -12,6 +12,14 @@ const textField = (o: Obj | undefined, k: string, fn: (text: string) => string) 
   if (o && typeof o[k] === 'string') o[k] = fn(o[k] as string);
 };
 
+// Maximum characters buffered for a single JSON string value before it is passed through
+// unmodified. Placeholders are short ASCII tokens (~50 chars), so a bounded buffer only needs
+// to stop abnormal values (a looping model, a huge base64 blob) from growing without limit;
+// ordinary tool payloads legitimately reach thousands of characters (documents, SQL, scripts,
+// e-mail bodies). 1 MiB is roughly 10x the longest realistic model output, comfortably above
+// every normal argument and far below the 4 MiB restore allowance / 8 MiB SSE frame limit.
+const MAX_VALUE_BUFFER = 1 << 20;
+
 // Process only actual JSON string values, never keys, tool names, IDs or opaque argument strings.
 // JSON lexical scanning also avoids reserializing unrelated integer identifiers.
 function argumentDecoder(scope: PrivacyRestore) {
@@ -51,7 +59,7 @@ function argumentDecoder(scope: PrivacyRestore) {
         }
         if (!value || passthrough) out += c;
         if (!passthrough) buffer += c;
-        if (buffer.length > 8192) {
+        if (buffer.length > MAX_VALUE_BUFFER) {
           if (value) {
             out += buffer;
             scope.restoration.limited++;

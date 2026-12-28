@@ -83,7 +83,8 @@ export function workspaceXlsxTool(config: PiAgentSessionConfig): PiToolDefinitio
       const result = await config.workspaceXlsx!(bytes, query, signal, format)
       signal?.throwIfAborted()
       config.assertToolCurrent?.()
-      return { content: [{ type: 'text', text: JSON.stringify(result) }], details: {} }
+      const { privacyFields, ...output } = result
+      return { content: [{ type: 'text', text: JSON.stringify(output) }], details: { privacyFields } }
     },
   }
 }

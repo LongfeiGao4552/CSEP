@@ -52,10 +52,15 @@ export function createConversationAttachmentPrivacy(
   }
   let initialSettings: ReturnType<typeof loadSettings> | undefined
   const turnSettings = () => initialSettings ??= loadSettings()
-  const protects = (item: ResolvedAttachmentInput, enabled: boolean) => enabled &&
+  const protectsText = (item: ResolvedAttachmentInput) =>
     textMime.test(item.mediaType) && textExtensions.test(fileExtension(item.displayName))
+  // Preserve existing file-tool access. Preparing a model-facing copy does not
+  // change which original files may be read by an authorized local tool.
+  const protects = (item: ResolvedAttachmentInput, enabled: boolean) => enabled && protectsText(item)
+  const preparesCopy = (item: ResolvedAttachmentInput, enabled: boolean) => enabled &&
+    (protectsText(item) || !!attachmentSpreadsheetFormat(item) || item.mediaType === 'application/json')
   function displayName(item: ResolvedAttachmentInput, enabled: boolean) {
-    if (!protects(item, enabled)) return item.displayName
+    if (!enabled || !protectsText(item)) return item.displayName
     const ext = fileExtension(item.displayName)
     return `文本附件-${item.attachmentId}.${textExtensions.test(ext) ? ext : 'txt'}`
   }
@@ -63,7 +68,7 @@ export function createConversationAttachmentPrivacy(
     requestSignal.throwIfAborted()
     const settings = await turnSettings()
     requestSignal.throwIfAborted()
-    if (!protects(item, true)) return { protected: false, text: item.extractedText ?? '' } as const
+    if (!preparesCopy(item, true)) return { protected: false, text: item.extractedText ?? '' } as const
     if (!settings.enabled) {
       const current = await loadSettings()
       requestSignal.throwIfAborted()
@@ -88,7 +93,7 @@ export function createConversationAttachmentPrivacy(
           const current = await loadSettings()
           requestSignal.throwIfAborted()
           if (!current.enabled || current.nerEnabled !== settings.nerEnabled || current.types.join() !== settings.types.join()) return undefined
-          return { text: redactKnowledgeText(text, spans, settings.types, aliases.replace).markdown, nerIncomplete }
+          return { text: redactKnowledgeText(text, spans, settings.types, aliases.replace, item.privacyFields).markdown, nerIncomplete }
         } catch {
           requestSignal.throwIfAborted()
           return undefined
@@ -115,7 +120,7 @@ export function createConversationAttachmentPrivacy(
       const { enabled } = await turnSettings()
       if (!protects(item, enabled) && !item.extractedText) continue
       const name = displayName(item, enabled)
-      if (protects(item, enabled) && (item.extractedText?.length ?? 0) > inlineUnits) {
+      if (preparesCopy(item, enabled) && (item.extractedText?.length ?? 0) > inlineUnits) {
         entries.push(`附件 ${name}（ID: ${item.attachmentId}）：正文请使用 conversation_attachment 按需读取。`)
         continue
       }
@@ -172,7 +177,7 @@ export async function prepareConversationAttachments(input: {
     item.mediaType === PDF_MEDIA_TYPE && item.byteLength <= ATTACHMENT_DOCUMENT_PARSE_MAX_BYTES
   const privacyEnabled = await input.privacy?.enabled() ?? false
   assertActive()
-  const spreadsheet = (item: ResolvedAttachmentInput) => !!store.queryTaskXlsx && !input.privacy?.protects(item, privacyEnabled) &&
+  const spreadsheet = (item: ResolvedAttachmentInput) => !!store.queryTaskXlsx &&
     item.byteLength <= ATTACHMENT_DOCUMENT_PARSE_MAX_BYTES && !!attachmentSpreadsheetFormat(item)
   const combineSignal = (signal?: AbortSignal) => signal && input.lifecycleSignal
     ? AbortSignal.any([signal, input.lifecycleSignal]) : signal ?? input.lifecycleSignal
@@ -212,11 +217,16 @@ export async function prepareConversationAttachments(input: {
       if (result?.protected) {
         const text = result.text ?? ''
         const end = Math.min(offset + 8000, text.length)
-        const boundary = /[\uDC00-\uDFFF]/.test(text.charAt(end)) ? end - 1 : end
+        let boundary = /[\uDC00-\uDFFF]/.test(text.charAt(end)) ? end - 1 : end
+        const aliasStart = text.lastIndexOf('[[SEP_', boundary - 1)
+        if (aliasStart >= offset && boundary - aliasStart < 64) {
+          const alias = [...text.slice(aliasStart, aliasStart + 64).matchAll(tokenPattern)][0]
+          if (alias?.index === 0 && aliasStart + alias[0].length > boundary) boundary = aliasStart
+        }
         return { text: JSON.stringify({ attachmentId: id, name: input.privacy!.displayName(attachment, true),
           mediaType: attachment.mediaType, extractionStatus: result.status ?? 'ready', offset,
           text: text.slice(offset, boundary), nextOffset: boundary < text.length ? boundary : null,
-          ...(!offset && attachment.readPath ? { readOnlyPath: `@attachment/${id}` } : {}),
+          ...(!offset && attachment.readPath ? { readOnlyPath: input.privacy!.protects(attachment, true) ? `@attachment/${id}` : attachment.readPath } : {}),
           ...(result.status ? { message: '本机未能完整提取或脱敏，未返回附件原文。' }
             : 'nerIncomplete' in result && result.nerIncomplete ? { message: '本机智能识别未完整覆盖，已保留规则脱敏和已有识别结果。' } : {}),
         }) }

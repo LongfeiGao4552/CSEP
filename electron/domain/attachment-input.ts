@@ -19,6 +19,8 @@ export interface ResolvedAttachmentInput {
   /** Host-only binding from a trusted native file selection or drop; never a media or upload grant. */
   originalFile?: BoundOriginalFile
   extractedText?: string
+  /** Local offsets into extractedText, not a model-facing contract. */
+  privacyFields?: readonly import('./privacy-fields').PrivacyFieldSpan[]
   extractionStatus: string
   extractionWarnings?: readonly string[]
 }

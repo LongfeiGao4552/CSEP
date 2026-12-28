@@ -2,6 +2,22 @@ import { ATTACHMENT_DOCUMENT_PARSE_MAX_BYTES } from '../domain/attachment-extrac
 import { XLSX_RESULT_BYTES, type XlsxFailure, type XlsxQuery, type XlsxResult, type XlsxSample, type XlsxScalar } from '../domain/xlsx-analysis'
 import type { SpreadsheetFormat } from '../../src/shared/document-formats'
 import { readSpreadsheet, SpreadsheetReadError, type SpreadsheetCell, type SpreadsheetSheet } from './spreadsheet-reader'
+import { privacyHeaders, type PrivacyFieldLocations } from '../domain/privacy-fields'
+import { columnKey } from '../pi/sdk/gateway-egress-privacy'
+
+function sheetPrivacyFields(sheet: SpreadsheetSheet) {
+  return privacyHeaders((function* () {
+    for (const [row, cells] of sheet.rows) yield [row, [...cells].map(([col, cell]) => [col, cell.formula ? '0' : cell.text] as const)] as const
+  })(), columnKey)
+}
+
+function samplePrivacyFields(items: XlsxSample[], fieldAt: ReturnType<typeof sheetPrivacyFields>, path: (string | number)[]): PrivacyFieldLocations {
+  return items.flatMap((item, index) => {
+    const address = /^([A-Z]+)(\d+)$/.exec(item.address)
+    const field = address && item.state === 'value' ? fieldAt(Number(address[2]), columnNumber(address[1])) : undefined
+    return field ? [{ path: [...path, index, 'value'], field }] : []
+  })
+}
 
 const MAX_SCAN = 1_000_000
 const MAX_ROWS = 100_000
@@ -94,7 +110,9 @@ function inspect(sheets: SpreadsheetSheet[]): XlsxResult {
     info.sampleClipped ||= info.samples.length > 0
     info.samples = []
   }
-  return result
+  const privacyFields = result.sheets.flatMap((info, index) => info.samples.length
+    ? samplePrivacyFields(info.samples, sheetPrivacyFields(sheets[index]), ['sheets', index, 'samples']) : [])
+  return privacyFields.length ? { ...result, privacyFields } : result
 }
 
 function matches(cell: Extract<ReadCell, { state: 'value' }>, expected: XlsxScalar, op: typeof import('../domain/xlsx-analysis').xlsxComparisons[number]): boolean {
@@ -156,7 +174,8 @@ function analyze(sheet: SpreadsheetSheet, range: ReturnType<typeof parseRange>, 
     hiddenRows: 0, skippedHiddenRows: 0, filledMergedKeyRows: 0,
   }
   const missing = columns.map(column => ({ column, blank: 0, error: 0, uncachedFormula: 0 }))
-  const groups = new Map<string, { key: XlsxScalar[]; count: number; sum: number }>()
+  const groups = new Map<string, { key: XlsxScalar[]; count: number; sum: number; fields: (string | undefined)[] }>()
+  const fieldAt = sheetPrivacyFields(sheet)
   let groupKeySize = 0, total = 0, missingRows = 0
   for (let r = range.r1; r <= range.r2; r++) {
     const row = sheet.rows.get(r)
@@ -199,8 +218,12 @@ function analyze(sheet: SpreadsheetSheet, range: ReturnType<typeof parseRange>, 
       let group = groups.get(encoded)
       if (!group) {
         if (groups.size >= 20_000 || (groupKeySize += Buffer.byteLength(encoded)) > 4_000_000) fail('XLSX_BUDGET_EXCEEDED')
-        group = { key, count: 0, sum: 0 }
+        group = { key, count: 0, sum: 0, fields: keys.map(col => fieldAt(r, col)) }
         groups.set(encoded, group)
+      } else {
+        for (const [index, col] of keys.entries()) {
+          if (group.fields[index] !== fieldAt(r, col)) group.fields[index] = undefined
+        }
       }
       group.count++
       if (number !== undefined) { group.sum = add(group.sum, number); total = add(total, number) }
@@ -225,7 +248,9 @@ function analyze(sheet: SpreadsheetSheet, range: ReturnType<typeof parseRange>, 
     if (size(result) > XLSX_RESULT_BYTES - 100) { result.groups.pop(); break }
   }
   result.omittedGroups = eligible.length - result.groups.length
-  return result
+  const privacyFields = result.groups.flatMap((_, index) => eligible[index].fields.flatMap((field, key) =>
+    field ? [{ path: ['groups', index, 'key', key], field }] : []))
+  return privacyFields.length ? { ...result, privacyFields } : result
 }
 
 function visibleSheets(bytes: Uint8Array, format: SpreadsheetFormat) {
@@ -249,7 +274,8 @@ export async function queryXlsx(bytes: Uint8Array, query: XlsxQuery, format: Spr
   }
   const result: XlsxResult = { operation: query.operation, sheet: query.sheet, range: query.range, cells }
   if (size(result) > XLSX_RESULT_BYTES) fail('XLSX_BUDGET_EXCEEDED')
-  return result
+  const privacyFields = samplePrivacyFields(cells, sheetPrivacyFields(sheet), ['cells'])
+  return privacyFields.length ? { ...result, privacyFields } : result
 }
 
 export async function readXlsxHeadings(bytes: Uint8Array, requestedSheets: readonly (string | undefined)[], format: SpreadsheetFormat = 'xlsx') {

@@ -8,7 +8,7 @@ import { AttachmentStore } from '../data/attachment-store'
 import type { AttachmentStorePort, DiscussionFiles } from '../data/attachment-store'
 import { createHash, randomUUID } from 'node:crypto'
 import { extname } from 'node:path'
-import { ATTACHMENT_DOCUMENT_PARSE_MAX_BYTES, type AttachmentExtractor } from '../domain/attachment-extraction'
+import { ATTACHMENT_DOCUMENT_PARSE_MAX_BYTES, type AttachmentExtraction, type AttachmentExtractor } from '../domain/attachment-extraction'
 import type { AttachmentInputPort, BoundOriginalFile, ResolvedAttachmentInput } from '../domain/attachment-input'
 import { PDF_MEDIA_TYPE, type RunPdfPage } from '../domain/pdf-page'
 import type { RunXlsxQuery, XlsxQuery } from '../domain/xlsx-analysis'
@@ -683,11 +683,11 @@ export class AttachmentService {
       }
       return item
     })
-    const texts = new Map<string, string>()
+    const texts = new Map<string, AttachmentExtraction>()
     for (const item of items) {
       const extraction = await this.store.readExtraction?.(owner, sessionId, item.attachmentId)
       guard()
-      if (extraction?.text) texts.set(item.attachmentId, extraction.text.slice(0, 100000))
+      if (extraction?.text) texts.set(item.attachmentId, extraction)
     }
     return this.store.withDiscussionFiles(owner, sessionId, items, guard, async files => {
       const lifetime = new AbortController()
@@ -700,7 +700,7 @@ export class AttachmentService {
     })
   }
 
-  private discussionInputs(owner: TaskOwnerScope, taskId: string, items: AttachmentView[], texts: Map<string, string>,
+  private discussionInputs(owner: TaskOwnerScope, taskId: string, items: AttachmentView[], texts: Map<string, AttachmentExtraction>,
     files: DiscussionFiles, signal: AbortSignal): AttachmentInputPort {
     const guard = this.taskAttachmentGuard(owner, signal)
     const read = async (scope: TaskOwnerScope, id: string, ref: AttachmentRef, accepts?: (item: AttachmentView) => boolean) => {
@@ -728,7 +728,8 @@ export class AttachmentService {
           const { item, bytes } = await read(scope, id, ref)
           guard()
           const file = { ...ref, displayName: item.displayName, mediaType: item.mediaType, byteLength: item.byteLength,
-            extractionStatus: item.extractionStatus, extractionWarnings: item.warnings, extractedText: texts.get(item.attachmentId),
+            extractionStatus: item.extractionStatus, extractionWarnings: item.warnings, extractedText: texts.get(item.attachmentId)?.text,
+            privacyFields: texts.get(item.attachmentId)?.privacyFields,
             readPath: files.path(item.attachmentId) }
           attachments.push(file)
           if (item.mediaType.startsWith('image/')) images.push({ ...file, bytes })
@@ -815,7 +816,8 @@ export class AttachmentService {
     const metadata = await this.store.readTaskMetadata(scope, taskId)
     const paths = await this.store.pool?.describe(scope, taskId, refs, true)
     const attachments = (await this.describeInputs(scope, taskId, refs, metadata.items, paths, true))
-      .map(item => ({ ...item, extractedText: metadata.extractionTextById[item.attachmentId] }))
+      .map(item => ({ ...item, extractedText: metadata.extractionTextById[item.attachmentId],
+        privacyFields: metadata.privacyFieldsById?.[item.attachmentId] }))
     if (attachments.length !== refs.length) throw new Error('ATTACHMENT_REFERENCE_INVALID')
     const images: Array<ResolvedAttachmentInput & { bytes: Uint8Array }> = []
     let remaining = attachmentImportLimits.maxTotalBytes

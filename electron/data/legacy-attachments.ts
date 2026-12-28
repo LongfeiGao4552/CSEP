@@ -6,6 +6,7 @@ import type { ScopePath, TaskOwnerScope } from './scope-path'
 import { resolveUnlinkedChild, resolveUnlinkedDirectory } from './workspace-result-path'
 import { backupPath, diagnoseJsonWithBackup, readJsonFile, writeJsonAtomic } from './atomic-file'
 import { WriteChain } from './write-chain'
+import { attachmentPrivacyFieldsSchema } from '../domain/attachment-extraction'
 
 export const attachmentWrites = new WriteChain()
 
@@ -15,6 +16,7 @@ const savedSnapshot = snapshot.extend({ snapshotId: z.string().min(1), inputDige
 export const savedManifest = manifest.extend({
   snapshot: savedSnapshot.optional(), snapshots: z.array(savedSnapshot).optional(),
   extractionTextById: z.record(z.string(), z.string()).optional(),
+  privacyFieldsById: z.record(z.string(), attachmentPrivacyFieldsSchema).optional(),
 }).refine(value => {
   const history = value.snapshots ?? (value.snapshot ? [value.snapshot] : [])
   if (!history.length || (value.snapshot && JSON.stringify(history.at(-1)) !== JSON.stringify(value.snapshot))) return false

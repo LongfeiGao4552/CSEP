@@ -57,7 +57,7 @@ export interface AttachmentStorePort {
   sessionReadPath(scope: TaskOwnerScope, sessionId: string, attachmentId: string): Promise<string> | string
   sessionLocalSource?(scope: TaskOwnerScope, sessionId: string, ref: AttachmentRef): Promise<LocalAttachment>
   taskReadPath?(scope: TaskOwnerScope, taskId: string, attachmentId: string): Promise<string> | string
-  readTaskMetadata(scope: TaskOwnerScope, taskId: string): Promise<{ items: AttachmentView[]; extractionTextById: Record<string, string> }>
+  readTaskMetadata(scope: TaskOwnerScope, taskId: string): Promise<{ items: AttachmentView[]; extractionTextById: Record<string, string>; privacyFieldsById?: Record<string, NonNullable<AttachmentExtraction['privacyFields']>> }>
   claimDraft(scope: TaskOwnerScope, draftId: string, sessionId: string, refs: readonly { attachmentId: string; sha256: string }[], revision: number, journalKey: string): Promise<void>
   releaseDraft(scope: TaskOwnerScope, draftId: string): Promise<void>
   readTaskSnapshot(scope: TaskOwnerScope, taskId: string): Promise<InputSnapshotRef | null>
@@ -410,6 +410,7 @@ export class AttachmentStore implements AttachmentStorePort {
       const bindings: TaskAttachment[] = []
       const metadata: AttachmentView[] = []
       const extractionTextById: Record<string, string> = {}
+      const privacyFieldsById: Record<string, NonNullable<AttachmentExtraction['privacyFields']>> = {}
       for (const draft of selected as AttachmentView[]) {
         const prepared = byId.get(draft.attachmentId)
         const item = prepared?.item ?? draft
@@ -423,6 +424,7 @@ export class AttachmentStore implements AttachmentStorePort {
         try {
           const extraction = JSON.parse(await readFile(this.paths.attachmentExtractionFile(scope, sessionId, item.attachmentId), 'utf8')) as AttachmentExtraction
           if (typeof extraction.text === 'string') extractionTextById[item.attachmentId] = extraction.text.slice(0, 100000)
+          if (extraction.privacyFields) privacyFieldsById[item.attachmentId] = extraction.privacyFields
           const extractionPath = this.paths.attachmentTaskExtractionFile(scope, taskId, item.attachmentId)
           await mkdir(extractionPath.replace(/[/\\][^/\\]+$/, ''), { recursive: true })
           await writeJsonAtomic(extractionPath, extraction)
@@ -434,7 +436,8 @@ export class AttachmentStore implements AttachmentStorePort {
       const snapshots = [...(prior?.snapshots ?? (prior?.snapshot ? [prior.snapshot] : [])), snapshot]
       const mergedItems = [...(prior?.items ?? []), ...metadata].filter((item, index, all) => all.findIndex(candidate => candidate.attachmentId === item.attachmentId && candidate.sha256 === item.sha256) === index)
       const mergedText = { ...(prior?.extractionTextById ?? {}), ...extractionTextById }
-      const next = { snapshot, snapshots, items: mergedItems, extractionTextById: mergedText }
+      const next = { snapshot, snapshots, items: mergedItems, extractionTextById: mergedText,
+        privacyFieldsById: { ...prior?.privacyFieldsById, ...privacyFieldsById } }
       await this.pool.bindTask(scope, taskId, bindings, () => writeJsonAtomic(this.paths.attachmentTaskManifest(scope, taskId),
         next, { durable: true }), { prior, next })
       // The task manifest is the commit point. A failed journal update cannot undo a published snapshot.
@@ -455,6 +458,7 @@ export class AttachmentStore implements AttachmentStorePort {
       const bindings: TaskAttachment[] = []
       const items: AttachmentView[] = []
       const extractionTextById: Record<string, string> = {}
+      const privacyFieldsById: Record<string, NonNullable<AttachmentExtraction['privacyFields']>> = {}
       for (const ref of snapshot.attachments) {
         const item = metadata.items.find(item => item.attachmentId === ref.attachmentId && item.sha256 === ref.sha256)
         if (!item) throw new Error('ATTACHMENT_REFERENCE_INVALID')
@@ -463,9 +467,11 @@ export class AttachmentStore implements AttachmentStorePort {
         bindings.push({ item, source, kind: 'fixed' })
         items.push(taskView(item))
         if (metadata.extractionTextById[ref.attachmentId] !== undefined) extractionTextById[ref.attachmentId] = metadata.extractionTextById[ref.attachmentId]
+        const fields = metadata.privacyFieldsById?.[ref.attachmentId]
+        if (fields) privacyFieldsById[ref.attachmentId] = fields
       }
       const copied: InputSnapshotRef = { ...clone(snapshot), snapshotId: `snapshot-${randomUUID()}` }
-      const next = { snapshot: copied, snapshots: [copied], items, extractionTextById }
+      const next = { snapshot: copied, snapshots: [copied], items, extractionTextById, privacyFieldsById }
       await this.pool.bindTask(scope, taskId, bindings, () => writeJsonAtomic(this.paths.attachmentTaskManifest(scope, taskId),
         next, { durable: true }), { prior, next })
       return copied
@@ -509,9 +515,10 @@ export class AttachmentStore implements AttachmentStorePort {
     return data?.snapshot ?? data?.snapshots?.at(-1) ?? null
   }
 
-  async readTaskMetadata(scope: TaskOwnerScope, taskId: string): Promise<{ items: AttachmentView[]; extractionTextById: Record<string, string> }> {
+  async readTaskMetadata(scope: TaskOwnerScope, taskId: string): Promise<{ items: AttachmentView[]; extractionTextById: Record<string, string>; privacyFieldsById?: Record<string, NonNullable<AttachmentExtraction['privacyFields']>> }> {
     const data = await taskManifest(this.paths, scope, taskId)
-    return { items: data?.items ?? [], extractionTextById: data?.extractionTextById ?? {} }
+    return { items: data?.items ?? [], extractionTextById: data?.extractionTextById ?? {},
+      ...(data?.privacyFieldsById ? { privacyFieldsById: data.privacyFieldsById } : {}) }
   }
 
   async claimDraft(scope: TaskOwnerScope, draftId: string, sessionId: string, refs: readonly { attachmentId: string; sha256: string }[], revision: number, journalKey: string): Promise<void> {

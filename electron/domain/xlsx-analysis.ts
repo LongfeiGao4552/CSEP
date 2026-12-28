@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { SpreadsheetFormat } from '../../src/shared/document-formats'
+import { privacyFieldLocationsSchema } from './privacy-fields'
 
 export const XLSX_RESULT_BYTES = 24_000
 export const xlsxColumnPattern = '^[A-Z]{1,3}$'
@@ -34,9 +35,9 @@ const samples = z.array(sampleCell).max(120)
 export const xlsxResultSchema = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('xlsx_inspect'), visibleSheets: count, omittedSheets: count,
     sheets: z.array(z.object({ name: sheet, usedRange: range.nullable(), nonEmptyRows: count, verticalMergedRanges: count, samples,
-      sampleClipped: z.boolean() }).strict()).max(16),
+      sampleClipped: z.boolean() }).strict()).max(16), privacyFields: privacyFieldLocationsSchema.optional(),
   }).strict(),
-  z.object({ operation: z.literal('xlsx_read_range'), sheet, range, cells: samples }).strict(),
+  z.object({ operation: z.literal('xlsx_read_range'), sheet, range, cells: samples, privacyFields: privacyFieldLocationsSchema.optional() }).strict(),
   z.object({ operation: z.literal('xlsx_analyze'), sheet, range, kind: z.enum(xlsxKinds),
     scannedRows: count, emptyRows: count, filteredRows: count, unavailableFilterRows: count, matchedRows: count, includedRows: count,
     hiddenRows: count, skippedHiddenRows: count, filledMergedKeyRows: count,
@@ -45,6 +46,7 @@ export const xlsxResultSchema = z.discriminatedUnion('operation', [
     duplicateRows: count.optional(), duplicateExtraRows: count.optional(),
     totalGroups: count.optional(), omittedGroups: count.optional(), total: z.number().optional(),
     groups: z.array(z.object({ key: z.array(scalar).min(1).max(5), count, sum: z.number().optional(), clipped: z.literal(true).optional() }).strict()).max(50).optional(),
+    privacyFields: privacyFieldLocationsSchema.optional(),
   }).strict(),
 ])
 export type XlsxResult = z.infer<typeof xlsxResultSchema>

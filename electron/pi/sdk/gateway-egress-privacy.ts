@@ -13,6 +13,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { delimitedPrivacyFields, privacyHeaders, type PrivacyFieldLookup, type PrivacyFieldSpan } from '../../domain/privacy-fields';
+import { fileExtension, isSpreadsheetFormat } from '../../../src/shared/document-formats';
 const coreKinds = ['bank', 'identity', 'phone', 'address'] as const;
 type ExtraKind = Exclude<Kind, (typeof coreKinds)[number]>;
 export type PrivacyTaskScope = {
@@ -386,7 +388,7 @@ const toolCounters = () => ({
   replaced: 0,
   unsupported: 0,
 });
-const columnKey = (label: string) => {
+export const columnKey = (label: string) => {
   const key = normalizedKey(label.trim());
   if (
     /^(?:收货人手机号|收件人手机号|联系电话|联系手机|个人手机号|客户手机号|手机号码|收货手机|recipientmobile|recipientphone)$/.test(
@@ -396,7 +398,7 @@ const columnKey = (label: string) => {
     return 'phone';
   if (/^(?:个人银行账号|个人收款账号|收款银行账号|收款银行卡号|个人银行卡号)$/.test(key)) return 'bankAccount';
   if (/^(?:居民身份证号|居民身份证号码|个人身份证号)$/.test(key)) return 'nationalId';
-  if (/^(?:家庭住址|个人住址|收货详细地址|收件详细地址)$/.test(key)) return 'shippingAddress';
+  if (/^(?:详细住址|家庭住址|个人住址|收货详细地址|收件详细地址)$/.test(key)) return 'shippingAddress';
   // Generic address columns may be stores or warehouses. Do not infer their purpose.
   if (genericAddressField.test(key)) return;
   if (transportCredentialField.test(key) || kinds.some((k) => exactFields[k].test(key))) return key;
@@ -407,6 +409,7 @@ function applyToolPolicies(
   mask: (key: string, value: unknown) => unknown,
   editJson: (owner: ToolObject, key: string, edit: (obj: ToolObject) => void, binding?: unknown[]) => void,
   incomplete: () => void,
+  fieldLookup?: PrivacyFieldLookup,
 ) {
   type Call = { name: string; owner: ToolObject; field: string; position: number };
   const skip = () => {
@@ -466,11 +469,9 @@ function applyToolPolicies(
     const bounds = /^([A-Z]{1,3})([1-9]\d{0,6}):([A-Z]{1,3})([1-9]\d{0,6})$/.exec(range);
     if (!bounds) return skip();
     const col = (s: string) => [...s].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0);
-    const first = Number(bounds[2]),
-      seen = new Set<string>(),
-      fields = new Map<string, string>();
-    const cells: Array<{ cell: ToolObject; letter: string; row: number }> = [];
-    const headers = new Set<string>();
+    const first = Number(bounds[2]), seen = new Set<string>();
+    const cells: Array<{ cell: ToolObject; column: number; row: number }> = [];
+    const rows = new Map<number, Map<number, string>>();
     for (const entry of entries) {
       const cell = asObject(entry);
       if (!cell || typeof cell.address !== 'string' || seen.has(cell.address)) return skip();
@@ -489,30 +490,20 @@ function applyToolPolicies(
         skip();
         continue;
       }
-      const letter = m[1],
-        row = Number(m[2]);
-      if (row === first) {
-        if (typeof cell.value === 'string' && !cell.cachedFormula) {
-          if (cell.value.length > 80) return skip();
-          const heading = normalizedKey(cell.value.trim());
-          if (headers.has(heading)) return skip();
-          headers.add(heading);
-          const field = columnKey(cell.value);
-          if (field) fields.set(letter, field);
-        }
-      } else cells.push({ cell, letter, row });
+      const column = col(m[1]), row = Number(m[2]);
+      const records = rows.get(row) ?? new Map<number, string>();
+      records.set(column, typeof cell.value === 'string' && !cell.cachedFormula ? cell.value : '0');
+      rows.set(row, records);
+      cells.push({ cell, column, row });
     }
-    if (!fields.size) {
-      if (cells.length) skip();
-      return;
+    const fieldAt = privacyHeaders([...rows].sort(([a], [b]) => a - b), columnKey);
+    let typed = false;
+    for (const { cell, column, row } of cells) {
+      const field = fieldAt(row, column);
+      if (field) { typed = true; cell.value = mask(field, cell.value); }
     }
-    // A repeated header in a lower row may start a different table. Don't propagate the first layout.
-    if (cells.some(({ cell }) => typeof cell.value === 'string' && columnKey(cell.value))) return skip();
-    for (const { cell, letter } of cells) {
-      const field = fields.get(letter);
-      if (field) cell.value = mask(field, cell.value);
-    }
-    stats.sheets++;
+    if (typed) stats.sheets++;
+    else if (cells.length) skip();
   }
   function handle(call: Call, args: ToolObject, body: ToolObject) {
     if (body.error || body.isError || body.success === false) return skip();
@@ -534,7 +525,7 @@ function applyToolPolicies(
         args.operation !== body.operation ||
         (call.name === 'conversation_attachment'
           ? typeof args.attachmentId !== 'string' || args.attachmentId !== body.attachmentId
-          : typeof args.path !== 'string' || !args.path.toLowerCase().endsWith('.xlsx'))
+          : typeof args.path !== 'string' || !isSpreadsheetFormat(fileExtension(args.path)))
       )
         return skip();
       if (
@@ -551,6 +542,25 @@ function applyToolPolicies(
         }
       } else skip();
     }
+  }
+  function applyFields(body: ToolObject, source: unknown, id: string) {
+    const fields = typeof source === 'string' ? fieldLookup?.(source, id) : undefined;
+    if (!fields?.length) return false;
+    for (const { path, field } of fields) {
+      const key = columnKey(field), last = path.at(-1);
+      if (!key || last === undefined) continue;
+      let owner: unknown = body;
+      for (const part of path.slice(0, -1)) {
+        if (!owner || typeof owner !== 'object' || !Object.hasOwn(owner, part)) { owner = undefined; break; }
+        owner = (owner as ToolObject)[part];
+      }
+      if (owner && typeof owner === 'object' && Object.hasOwn(owner, last)) {
+        const target = owner as ToolObject;
+        if (scalar(target[last])) target[last] = mask(key, target[last]);
+      }
+    }
+    stats.sheets++;
+    return true;
   }
   for (const group of ['messages', 'input']) {
     const items = asList(root[group]);
@@ -611,8 +621,12 @@ function applyToolPolicies(
       }
     }
     for (const [id, call] of calls) {
-      if (!call || !toolNames.has(call.name)) continue;
+      if (!call) continue;
       const output = outputs.get(id);
+      const value = output?.owner[output.field];
+      const hasFields = (source: unknown) => typeof source === 'string' && !!fieldLookup?.(source, id)?.length;
+      const hasBoundFields = hasFields(value) || asList(value).some(block => hasFields(asObject(block)?.text));
+      if (!toolNames.has(call.name) && !hasBoundFields) continue;
       if (output && output.position > call.position) stats.paired++;
       let params: ToolObject | undefined;
       editJson(call.owner, call.field, (args) => {
@@ -646,11 +660,12 @@ function applyToolPolicies(
       if (
         call.name === 'conversation_attachment' &&
         args.operation !== 'xlsx_inspect' &&
-        args.operation !== 'xlsx_read_range'
+        args.operation !== 'xlsx_read_range' && args.operation !== 'xlsx_analyze'
       )
         continue;
-      const value = output.owner[output.field],
-        apply = (obj: ToolObject) => handle(call, args, obj);
+      const apply = (source: unknown) => (obj: ToolObject) => {
+        if (!applyFields(obj, source, id)) handle(call, args, obj);
+      };
       // Bind only after checking pairing and operation. Scripts may consume nested JSON budgets.
       const binding = ['database_execute', 'xlsx_file', 'conversation_attachment'].includes(call.name)
         ? [group, id, call.name, call.field, output.field, args] : undefined;
@@ -662,14 +677,15 @@ function applyToolPolicies(
         for (const block of value) {
           const b = asObject(block);
           if (b && (b.type === 'text' || b.type === 'input_text' || b.type === 'output_text'))
-            editJson(b, 'text', apply, binding);
+            editJson(b, 'text', apply(b.text), fieldLookup?.(String(b.text), id) ? undefined : binding);
         }
-      } else editJson(output.owner, output.field, apply, binding);
+      } else editJson(output.owner, output.field, apply(value), fieldLookup?.(String(value), id) ? undefined : binding);
     }
   }
 }
 
-type IncrementalOptions = { cache: PrivacyProjectionCache; protocol: string; maskAddress?: boolean; maskTools?: boolean; types?: readonly Kind[]; staticPromptSections?: readonly string[] };
+type SourceFields = { text: string; fields: readonly PrivacyFieldSpan[] };
+type IncrementalOptions = { cache: PrivacyProjectionCache; protocol: string; maskAddress?: boolean; maskTools?: boolean; types?: readonly Kind[]; staticPromptSections?: readonly string[]; sourceFields?: SourceFields };
 type SmartSpan = readonly [number, number, Kind];
 
 const textBlockTypes = new Set(['text', 'input_text', 'output_text']);
@@ -756,7 +772,13 @@ function visitToolText(value: unknown, edit: (text: string) => string, key = '',
       const doc = parsePreservingNumbers(value, randomBytes(8).toString('hex'));
       const next = visitToolText(doc.parsed, text => doc.literals.has(text) ? text : edit(text), '', depth + 1, argumentsOnly);
       return next === doc.parsed ? value : doc.encode(next);
-    } catch { return value; } // Do not insert model spans directly into malformed JSON.
+    } catch {
+      // A bracketed heading is prose, not a failed machine payload. Retain
+      // JSON-shaped fragments verbatim so offsets cannot corrupt their grammar.
+      const heading = /^\s*\[[^\r\n\[\]{}"]+\][ \t]*(?:\r?\n|\r)/u.test(value);
+      return (heading || !/^\s*(?:\{|\[\s*(?:[\[{"]|-?\d|true\b|false\b|null\b))/u.test(value)) &&
+        (!argumentsOnly || toolArgumentProse.test(field)) ? edit(value) : value;
+    }
   }
   if (Array.isArray(value)) {
     const next = value.map(item => visitToolText(item, edit, key, depth + 1, argumentsOnly));
@@ -900,9 +922,9 @@ function checkedSmartSpans(text: string, spans: readonly SmartSpan[], maskAddres
 }
 
 // Knowledge ingestion uses fixed labels, not the chat alias generator or reverse map.
-export function redactKnowledgeText(text: string, detected: readonly SmartSpan[], selected: readonly Kind[] = kinds.filter(kind => kind !== 'address'), replacement?: (kind: Kind, original: string) => string | undefined) {
+export function redactKnowledgeText(text: string, detected: readonly SmartSpan[], selected: readonly Kind[] = kinds.filter(kind => kind !== 'address'), replacement?: (kind: Kind, original: string) => string | undefined, fields?: readonly PrivacyFieldSpan[]) {
   const plan = prepareGatewayPrivacyBody(JSON.stringify({ input: text }), undefined,
-    { cache: new PrivacyProjectionCache(), protocol: 'responses', types: selected }, source => source === text ? detected : undefined);
+    { cache: new PrivacyProjectionCache(), protocol: 'responses', types: selected, sourceFields: fields && { text, fields } }, source => source === text ? detected : undefined);
   try {
     if (plan.fallback) throw new Error('本机脱敏未完成');
     const labels: Record<Kind, string> = { phone: '手机号', identity: '身份证号', bank: '金融账号', address: '地址',
@@ -924,19 +946,20 @@ type SmartLookup = (text: string) => readonly SmartSpan[] | undefined;
 type AliasFactory = (kind: Kind, raw: string) => string;
 
 export type PrivacyAliasLookup = (alias: string) => string | undefined;
-export function prepareGatewayPrivacyBody(original: string, scope?: PrivacyTaskScope, options?: IncrementalOptions, smart?: SmartLookup, aliasFor?: AliasFactory, lookup?: PrivacyAliasLookup) {
-  const projected = projectBody(original, scope, options, smart, aliasFor, undefined, undefined, undefined, undefined, lookup);
+export function prepareGatewayPrivacyBody(original: string, scope?: PrivacyTaskScope, options?: IncrementalOptions, smart?: SmartLookup, aliasFor?: AliasFactory, lookup?: PrivacyAliasLookup, fieldLookup?: PrivacyFieldLookup) {
+  const projected = projectBody(original, scope, options, smart, aliasFor, undefined, undefined, undefined, undefined, lookup, fieldLookup);
   if ((!options && !smart) || (!projected.incremental.retry && !projected.fallback)) return projected;
   // Bad model output or a cache failure must not bypass the deterministic rules.
   projected.dispose();
-  const full = projectBody(original, scope, undefined, smart, aliasFor, options?.maskAddress, options?.maskTools, options?.types, options?.staticPromptSections, lookup);
+  const full = projectBody(original, scope, undefined, smart, aliasFor, options?.maskAddress, options?.maskTools, options?.types, options?.staticPromptSections, lookup, fieldLookup, options?.sourceFields);
   full.incremental.retry = true;
   return full;
 }
 
 function projectBody(original: string, scope?: PrivacyTaskScope, options?: IncrementalOptions, smart?: SmartLookup,
   aliasFor?: AliasFactory, maskAddress = options?.maskAddress !== false, maskTools = options?.maskTools !== false,
-  selected = options?.types, staticPromptSections = options?.staticPromptSections, lookup?: PrivacyAliasLookup) {
+  selected = options?.types, staticPromptSections = options?.staticPromptSections, lookup?: PrivacyAliasLookup, fieldLookup?: PrivacyFieldLookup,
+  sourceFields = options?.sourceFields) {
   const enabled = new Set(selected ?? kinds);
   maskAddress = maskAddress && enabled.has('address');
   const incremental = { enabled: false, hits: 0, misses: 0, reusedChars: 0, toolHits: 0, toolReusedChars: 0, retry: false };
@@ -1329,6 +1352,19 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
     return plain(source);
   }
   function plain(source: string): string {
+    const fields = sourceFields?.text === source ? sourceFields.fields : delimitedPrivacyFields(source, columnKey);
+    if (fields.length) {
+      let cursor = 0, projected = '';
+      for (const { start, end, field } of fields) {
+        if (start < cursor || end <= start || end > source.length) { incompleteCount++; continue; }
+        const raw = source.slice(start, end);
+        const value = maskField(field, raw);
+        if (typeof value !== 'string' || value === raw) continue;
+        projected += source.slice(cursor, start) + value;
+        cursor = end;
+      }
+      if (cursor) source = projected + source.slice(cursor);
+    }
     // Split only at hard clause boundaries; a fixed cut could bisect a phone or an address.
     if (source.length <= MAX_TEXT_LENGTH) return scan(source);
     let start = 0,
@@ -1524,6 +1560,28 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
     if (!raw.trim() || credentialPlaceholder.test(raw.trim())) return value;
     return token('credential', raw, literal !== undefined || typeof value === 'number');
   }
+  // Structured inputs carry a field and the location at which to replace its value.
+  // This uses the same typed rules and aliases as ordinary JSON fields.
+  function maskField(field: string, value: unknown): unknown {
+    if (typeof value !== 'string' && typeof value !== 'number') return value;
+    const key = columnKey(field);
+    if (!key) return value;
+    if (transportCredentialField.test(key) || exactFields.credential.test(key)) return credentialScalar(value);
+    const kind = kinds.find(candidate => exactFields[candidate].test(key));
+    if (!kind || !enabled.has(kind)) return value;
+    const literal = typeof value === 'string' ? literals.get(value) : undefined;
+    const raw = literal ?? String(value), clean = fold(raw).trim();
+    if (!clean || values.has(clean)) return value;
+    if (kind === 'address') {
+      if (!maskAddress || typeof value !== 'string' || literal !== undefined) return value;
+      const view = fold(value);
+      const region = addressRegionHead.exec(view)![0].length;
+      if (!view.slice(region).trim() || !hasBuilding.test(view.slice(region))) return value;
+      return value.slice(0, region) + token(kind, value.slice(region));
+    }
+    if (extraKind(kind) ? !validExtra(kind, clean) : !/^[+0-9Xx. \t-]{8,70}$/.test(clean)) return value;
+    return walk(value, key);
+  }
   function walk(value: unknown, key = '', depth = 0, embedded = 0, inAddress = false, standaloneText = false): unknown {
     if (++visited > 100_000 || depth > 48) {
       incompleteCount++;
@@ -1618,7 +1676,19 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
     if (value && typeof value === 'object') {
       // Keep the original schema/media exclusions, including inside embedded JSON.
       if (/^(?:tools|functions|toolchoice|responseformat|textformat|imageurl|inputaudio|file|metadata)$/.test(k)) return value;
-      const record = value as Record<string, unknown>;
+      let record = value as Record<string, unknown>;
+      // A columns/rows contract carries its own semantics, irrespective of tool name.
+      const columns = asList(record.columns), rows = asList(record.rows);
+      if (columns.length && columns.length <= 256 && rows.length && rows.length * columns.length <= 20_000) {
+        const labels = columns.map(column => typeof column === 'string' ? column : asObject(column)?.name);
+        if (labels.every(label => typeof label === 'string' && label.trim() && label.length <= 80) &&
+            new Set((labels as string[]).map(label => normalizedKey(label.trim()))).size === labels.length &&
+            rows.every(row => Array.isArray(row) && row.length === columns.length && row.every(cell => cell == null || ['number', 'string', 'boolean'].includes(typeof cell)))) {
+          const fields = (labels as string[]).map(columnKey);
+          if (fields.some(Boolean)) record = { ...record, rows: (rows as unknown[][]).map(row =>
+            row.map((cell, index) => fields[index] ? maskField(fields[index]!, cell) : cell)) };
+        }
+      }
       const exemptResult = !embedded && exemptResults?.has(record);
       const envelope = !embedded && ((depth <= 1 && (group === 'messages' || group === 'input')) ||
         (depth <= 3 && k === 'content'));
@@ -1683,36 +1753,10 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
       parsed as ToolObject,
       toolPolicy,
       (key, value) => {
-        if (value == null || typeof value === 'boolean') return value;
-        if (transportCredentialField.test(normalizedKey(key)) || exactFields.credential.test(normalizedKey(key))) {
-          const before = masked.credential;
-          const projected = credentialScalar(value);
-          toolPolicy.replaced += masked.credential - before;
-          return projected;
-        }
-        if (typeof value === 'string' && value.length > 4096) {
-          missed();
-          return value;
-        }
-        if (visited >= 50000) {
-          missed();
-          return value;
-        }
-        const prev = toolPolicy.replaced;
-        const kind = kinds.find((c) => exactFields[c].test(normalizedKey(key)));
-        if (!kind) return value;
-        const raw = typeof value === 'string' ? (literals.get(value) ?? value) : String(value);
-        const clean = fold(raw).trim();
-        // Only pass strongly typed scalars through the field parser; the normal walk handles free text.
-        if (
-          extraKind(kind) ? !validExtra(kind, clean) : kind === 'address'
-            ? typeof value !== 'string' || !structuredAddress.test(clean)
-            : !/^[+0-9Xx. \t-]{8,70}$/.test(clean)
-        )
-          return value;
-        const count = masked[kind];
-        const projected = walk(value, key);
-        toolPolicy.replaced = prev + masked[kind] - count;
+        if (visited >= 50000) { missed(); return value; }
+        const before = kinds.reduce((count, kind) => count + masked[kind], 0);
+        const projected = maskField(key, value);
+        toolPolicy.replaced += kinds.reduce((count, kind) => count + masked[kind], 0) - before;
         return projected;
       },
       (owner, field, edit, binding) => {
@@ -1751,6 +1795,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
       () => {
         incompleteCount++;
       },
+      fieldLookup,
     );
     // Structural lookups have a separate budget; don't consume the baseline walk's node allowance.
     visited = 0;
