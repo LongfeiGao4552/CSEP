@@ -127,6 +127,41 @@ namespace CsepVirtualDesktop
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(
+            IntPtr hWnd,
+            IntPtr hWndInsertAfter,
+            int X,
+            int Y,
+            int cx,
+            int cy,
+            uint uFlags);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetLayeredWindowAttributes(
+            IntPtr hwnd,
+            out uint pcrKey,
+            out byte pbAlpha,
+            out uint pdwFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, out RECT pvParam, uint fWinIni);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
         [StructLayout(LayoutKind.Sequential)]
         private struct RECT
         {
@@ -194,6 +229,28 @@ namespace CsepVirtualDesktop
         private const uint GA_ROOT = 2;
         private const uint WM_CLOSE = 0x0010;
         private const int SM_REMOTESESSION = 0x1000;
+        private const int GWL_STYLE = -16;
+        private const int GWL_EXSTYLE = -20;
+        private const uint WS_CHILD = 0x40000000u;
+        private const uint WS_CAPTION = 0x00C00000u;
+        private const uint WS_SYSMENU = 0x00080000u;
+        private const uint WS_THICKFRAME = 0x00040000u;
+        private const uint WS_MINIMIZEBOX = 0x00020000u;
+        private const uint WS_MAXIMIZEBOX = 0x00010000u;
+        private const uint WS_EX_TOOLWINDOW = 0x00000080u;
+        private const uint WS_EX_TRANSPARENT = 0x00000020u;
+        private const uint WS_EX_LAYERED = 0x00080000u;
+        private const uint WS_EX_NOACTIVATE = 0x08000000u;
+        private const uint LWA_ALPHA = 0x00000002u;
+        private const uint SWP_NOSIZE = 0x0001u;
+        private const uint SWP_NOZORDER = 0x0004u;
+        private const uint SWP_NOACTIVATE = 0x0010u;
+        private const uint SWP_ASYNCWINDOWPOS = 0x4000u;
+        private const uint SPI_GETWORKAREA = 0x0030u;
+        private const int DWMWA_CLOAKED = 14;
+        private const int VK_LBUTTON = 0x01;
+        private const int VK_RBUTTON = 0x02;
+        private const int VK_MBUTTON = 0x04;
         private const uint OBJID_CLIENT = 0xFFFFFFFCu;
         private const uint LVM_GETNEXTITEM = 0x100C;
         private const int LVNI_SELECTED = 2;
@@ -353,6 +410,299 @@ namespace CsepVirtualDesktop
         private static long _prevLeftUpTick;
         private static ShellLaunchCandidate _probedCandidate;
 
+        private sealed class WindowRescueState
+        {
+            public int Attempts;
+            public long LastTick;
+        }
+
+        private static readonly object WindowRescueLock = new object();
+        private static readonly Dictionary<IntPtr, WindowRescueState> RescuedWindows = new Dictionary<IntPtr, WindowRescueState>();
+        private static readonly AutoResetEvent WindowRescueWakeEvent = new AutoResetEvent(false);
+        private static volatile bool _pointerDragActive;
+
+        private static void StartWindowRescueWatchdogThread()
+        {
+            var thread = new Thread(RunWindowRescueLoop)
+            {
+                IsBackground = true,
+                Name = "CsepWindowRescueWatchdog"
+            };
+            thread.Start();
+        }
+
+        private static void RunWindowRescueLoop()
+        {
+            while (!_shuttingDown)
+            {
+                WindowRescueWakeEvent.WaitOne(350);
+                if (_shuttingDown) break;
+                try
+                {
+                    RescueOffscreenSessionWindows();
+                }
+                catch { }
+            }
+        }
+
+        private static bool IsInIsolatedChildSession()
+        {
+            try
+            {
+                int currentSessionId = Process.GetCurrentProcess().SessionId;
+                uint consoleSessionId = WTSGetActiveConsoleSessionId();
+                bool isRemoteSession = GetSystemMetrics(SM_REMOTESESSION) != 0;
+                return currentSessionId > 0 && (uint)currentSessionId != consoleSessionId && isRemoteSession;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsAnyMouseButtonDown()
+        {
+            if (_pointerDragActive) return true;
+            try
+            {
+                return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+                       (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+                       (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static Rectangle GetPrimaryWorkingArea()
+        {
+            try
+            {
+                RECT rc;
+                if (SystemParametersInfo(SPI_GETWORKAREA, 0, out rc, 0) &&
+                    rc.Right > rc.Left &&
+                    rc.Bottom > rc.Top)
+                {
+                    return Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
+                }
+            }
+            catch { }
+            try
+            {
+                if (Screen.PrimaryScreen != null)
+                {
+                    Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+                    if (wa.Width > 0 && wa.Height > 0) return wa;
+                }
+            }
+            catch { }
+            return GetPrimaryBounds();
+        }
+
+        private static bool IsWindowCloaked(IntPtr hWnd)
+        {
+            try
+            {
+                int cloaked;
+                return DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static bool ComputeOffscreenRescueRect(
+            Rectangle windowRect,
+            Rectangle workArea,
+            bool resizable,
+            out Rectangle targetRect)
+        {
+            targetRect = windowRect;
+            if (workArea.Width <= 0 || workArea.Height <= 0) return false;
+            int w = windowRect.Width;
+            int h = windowRect.Height;
+            // Ignore degenerate or tiny utility/tooltip windows.
+            if (w < 120 || h < 80) return false;
+            // Ignore sentinel hidden-parking coordinates used by apps to hide windows off-screen (e.g. -32000, -20000).
+            if (Math.Abs(windowRect.Left) >= 15000 || Math.Abs(windowRect.Top) >= 15000) return false;
+
+            Rectangle inter = Rectangle.Intersect(windowRect, workArea);
+            int minVisibleW = Math.Min(100, Math.Max(40, w / 2));
+            int minVisibleH = Math.Min(80, Math.Max(40, h / 2));
+            bool horizontallyLost = inter.Width < minVisibleW;
+            bool verticallyLost = inter.Height < minVisibleH;
+            // Also rescue non-maximized windows whose title bar is unreachable above or below the work area.
+            bool titleBarAbove = windowRect.Top < workArea.Top - 24 && (workArea.Top - windowRect.Top) > Math.Max(32, h / 3);
+            bool titleBarBelow = windowRect.Top > workArea.Bottom - 32;
+
+            if (!horizontallyLost && !verticallyLost && !titleBarAbove && !titleBarBelow)
+            {
+                return false;
+            }
+
+            int targetW = resizable ? Math.Min(w, workArea.Width) : w;
+            int targetH = resizable ? Math.Min(h, workArea.Height) : h;
+
+            int targetX;
+            int targetY;
+            if (horizontallyLost || verticallyLost)
+            {
+                // Window opened on a remembered host secondary monitor / off-screen area: center cleanly inside workArea.
+                targetX = workArea.Left + Math.Max(0, (workArea.Width - targetW) / 2);
+                targetY = workArea.Top + Math.Max(0, (workArea.Height - targetH) / 2);
+            }
+            else
+            {
+                int maxX = Math.Max(workArea.Left, workArea.Right - targetW);
+                int maxY = Math.Max(workArea.Top, workArea.Bottom - targetH);
+                targetX = Clamp(windowRect.Left, workArea.Left, maxX);
+                targetY = Clamp(windowRect.Top, workArea.Top, maxY);
+            }
+
+            targetRect = new Rectangle(targetX, targetY, targetW, targetH);
+            return targetRect != windowRect;
+        }
+
+        private static bool TryReserveWindowRescueSlot(IntPtr hWnd)
+        {
+            long now = Environment.TickCount & 0x7FFFFFFF;
+            lock (WindowRescueLock)
+            {
+                if (RescuedWindows.Count > 64)
+                {
+                    var stale = new List<IntPtr>();
+                    foreach (var kv in RescuedWindows)
+                    {
+                        if (!IsWindow(kv.Key)) stale.Add(kv.Key);
+                    }
+                    foreach (IntPtr dead in stale) RescuedWindows.Remove(dead);
+                }
+                WindowRescueState state;
+                if (RescuedWindows.TryGetValue(hWnd, out state))
+                {
+                    if (state.Attempts >= 4) return false;
+                    long elapsed = (now - state.LastTick) & 0x7FFFFFFF;
+                    if (elapsed < 600) return false;
+                    state.Attempts++;
+                    state.LastTick = now;
+                    return true;
+                }
+                RescuedWindows[hWnd] = new WindowRescueState { Attempts = 1, LastTick = now };
+                return true;
+            }
+        }
+
+        private static bool TryRescueOffscreenWindow(IntPtr hWnd, Rectangle workArea, int currentSessionId, int selfPid)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindowVisible(hWnd) || IsIconic(hWnd) || IsZoomed(hWnd)) return false;
+
+            RECT rc;
+            if (!GetWindowRect(hWnd, out rc)) return false;
+            var winRect = Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
+            Rectangle previewRect;
+            if (!ComputeOffscreenRescueRect(winRect, workArea, true, out previewRect))
+            {
+                return false;
+            }
+
+            uint style = unchecked((uint)GetWindowLong(hWnd, GWL_STYLE));
+            uint exStyle = unchecked((uint)GetWindowLong(hWnd, GWL_EXSTYLE));
+            if ((style & WS_CHILD) != 0) return false;
+            if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) return false;
+            if ((exStyle & WS_EX_LAYERED) != 0)
+            {
+                uint crKey;
+                byte alpha;
+                uint lwaFlags;
+                if (GetLayeredWindowAttributes(hWnd, out crKey, out alpha, out lwaFlags) &&
+                    (lwaFlags & LWA_ALPHA) != 0 &&
+                    alpha == 0)
+                {
+                    return false;
+                }
+            }
+            if (IsWindowCloaked(hWnd)) return false;
+
+            string cls = GetWindowClassNameSafe(hWnd);
+            if (IgnoredHelperWindowClasses.Contains(cls)) return false;
+
+            uint pidU;
+            GetWindowThreadProcessId(hWnd, out pidU);
+            int pid = (int)pidU;
+            if (pid <= 0 || pid == selfPid) return false;
+
+            string procName = "";
+            int procSession = -1;
+            try
+            {
+                using (var p = Process.GetProcessById(pid))
+                {
+                    procSession = p.SessionId;
+                    procName = p.ProcessName ?? "";
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            if (procSession != currentSessionId) return false;
+
+            if (ProtectedSessionProcesses.Contains(procName))
+            {
+                bool allowedShellAppWindow =
+                    (string.Equals(procName, "explorer", StringComparison.OrdinalIgnoreCase) &&
+                        (string.Equals(cls, "CabinetWClass", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(cls, "ExploreWClass", StringComparison.OrdinalIgnoreCase))) ||
+                    (string.Equals(procName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(cls, "ApplicationFrameWindow", StringComparison.OrdinalIgnoreCase));
+                if (!allowedShellAppWindow) return false;
+            }
+
+            bool hasAppFrameStyle = (style & (WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0;
+            if (!hasAppFrameStyle && string.IsNullOrEmpty(GetWindowTitleSafe(hWnd))) return false;
+
+            bool resizable = (style & WS_THICKFRAME) != 0;
+            Rectangle targetRect;
+            if (!ComputeOffscreenRescueRect(winRect, workArea, resizable, out targetRect)) return false;
+            if (!TryReserveWindowRescueSlot(hWnd)) return false;
+
+            bool sameSize = targetRect.Width == winRect.Width && targetRect.Height == winRect.Height;
+            uint flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | (sameSize ? SWP_NOSIZE : 0u);
+            return SetWindowPos(hWnd, IntPtr.Zero, targetRect.Left, targetRect.Top, targetRect.Width, targetRect.Height, flags);
+        }
+
+        private static void RescueOffscreenSessionWindows()
+        {
+            if (_shuttingDown || !IsInIsolatedChildSession() || IsAnyMouseButtonDown()) return;
+            Rectangle workArea = GetPrimaryWorkingArea();
+            if (workArea.Width <= 0 || workArea.Height <= 0) return;
+            int currentSessionId = Process.GetCurrentProcess().SessionId;
+            int selfPid = Process.GetCurrentProcess().Id;
+            bool movedAny = false;
+            try
+            {
+                EnumWindows((hWnd, lParam) =>
+                {
+                    try
+                    {
+                        if (TryRescueOffscreenWindow(hWnd, workArea, currentSessionId, selfPid))
+                        {
+                            movedAny = true;
+                        }
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            if (movedAny)
+            {
+                StreamWakeEvent.Set();
+            }
+        }
+
         private static void StartShellInterceptorThread()
         {
             var thread = new Thread(RunShellInterceptorLoop)
@@ -410,11 +760,16 @@ namespace CsepVirtualDesktop
             try { SetProcessDPIAware(); } catch { }
             _shuttingDown = false;
             _cleanupExecuted = 0;
+            lock (WindowRescueLock) { RescuedWindows.Clear(); }
             bool connectedToHost = false;
 
             // Dedicated STA thread that detects clicks on locked browsers in Taskbar/Desktop/Start Menu
             // and seamlessly relaunches them in an isolated profile without blocking mouse/keyboard input.
             StartShellInterceptorThread();
+
+            // Lightweight watchdog that pulls visible top-level windows opened at remembered host multi-monitor
+            // off-screen coordinates back into the virtual desktop's working area.
+            StartWindowRescueWatchdogThread();
 
             // Dedicated high-priority input & stream-control pipe thread so mouse/keyboard never wait on screenshots.
             var inputThread = new Thread(() => RunFastInputPipe(pipeName + "-in", token))
@@ -456,6 +811,7 @@ namespace CsepVirtualDesktop
                             {
                                 _shuttingDown = true;
                                 ShellWorkWakeEvent.Set();
+                                WindowRescueWakeEvent.Set();
                                 StopFrameStream();
                                 CleanupSessionApps();
                                 writer.WriteLine("{\"id\":\"" + EscapeJson(id) + "\",\"ok\":true}");
@@ -536,6 +892,7 @@ namespace CsepVirtualDesktop
 
             _shuttingDown = true;
             ShellWorkWakeEvent.Set();
+            WindowRescueWakeEvent.Set();
             StopFrameStream();
             if (connectedToHost)
             {
@@ -1532,6 +1889,7 @@ namespace CsepVirtualDesktop
                     Thread.Sleep(35);
                     ClickMouse("left");
                     CompleteLeftClickForShell(seq, x, y, true);
+                    WindowRescueWakeEvent.Set();
                     break;
                 }
                 case "right_click":
@@ -1548,18 +1906,26 @@ namespace CsepVirtualDesktop
                     int fy = Clamp(JsonWire.GetInt(action, "fromY"), 0, bounds.Height - 1);
                     int tx = Clamp(JsonWire.GetInt(action, "toX"), 0, bounds.Width - 1);
                     int ty = Clamp(JsonWire.GetInt(action, "toY"), 0, bounds.Height - 1);
-                    MoveMouse(fx, fy, bounds);
-                    SendMouseFlag(MOUSEEVENTF_LEFTDOWN, 0);
-                    Thread.Sleep(20);
-                    const int steps = 8;
-                    for (int i = 1; i <= steps; i++)
+                    _pointerDragActive = true;
+                    try
                     {
-                        int ix = fx + ((tx - fx) * i) / steps;
-                        int iy = fy + ((ty - fy) * i) / steps;
-                        MoveMouse(ix, iy, bounds);
-                        Thread.Sleep(10);
+                        MoveMouse(fx, fy, bounds);
+                        SendMouseFlag(MOUSEEVENTF_LEFTDOWN, 0);
+                        Thread.Sleep(20);
+                        const int steps = 8;
+                        for (int i = 1; i <= steps; i++)
+                        {
+                            int ix = fx + ((tx - fx) * i) / steps;
+                            int iy = fy + ((ty - fy) * i) / steps;
+                            MoveMouse(ix, iy, bounds);
+                            Thread.Sleep(10);
+                        }
+                        SendMouseFlag(MOUSEEVENTF_LEFTUP, 0);
                     }
-                    SendMouseFlag(MOUSEEVENTF_LEFTUP, 0);
+                    finally
+                    {
+                        _pointerDragActive = false;
+                    }
                     break;
                 }
                 case "scroll":
@@ -1615,6 +1981,7 @@ namespace CsepVirtualDesktop
                     string target = JsonWire.GetString(action, "target");
                     var args = JsonWire.GetStringList(action, "args");
                     LaunchApp(target, args, blockedApps);
+                    WindowRescueWakeEvent.Set();
                     break;
                 }
                 case "wait":
@@ -2108,6 +2475,9 @@ namespace CsepVirtualDesktop
         {
             try
             {
+                bool isolated = IsInIsolatedChildSession();
+                Rectangle workArea = isolated ? GetPrimaryWorkingArea() : Rectangle.Empty;
+                int selfPid = Process.GetCurrentProcess().Id;
                 if (startedProc != null && !startedProc.HasExited)
                 {
                     startedProc.Refresh();
@@ -2115,6 +2485,7 @@ namespace CsepVirtualDesktop
                     if (h != IntPtr.Zero)
                     {
                         if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+                        if (isolated) TryRescueOffscreenWindow(h, workArea, currentSessionId, selfPid);
                         SetForegroundWindow(h);
                         return;
                     }
@@ -2128,6 +2499,7 @@ namespace CsepVirtualDesktop
                         {
                             IntPtr h = p.MainWindowHandle;
                             if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+                            if (isolated) TryRescueOffscreenWindow(h, workArea, currentSessionId, selfPid);
                             SetForegroundWindow(h);
                             return;
                         }
@@ -2332,10 +2704,12 @@ namespace CsepVirtualDesktop
             if (kind == ShellSurfaceKind.Taskbar || kind == ShellSurfaceKind.StartOrSearch)
             {
                 ArmShellFallbackVerification(seq);
+                WindowRescueWakeEvent.Set();
             }
             else if (kind == ShellSurfaceKind.Desktop && isDoubleClick)
             {
                 ArmShellFallbackVerification(seq);
+                WindowRescueWakeEvent.Set();
             }
         }
 
