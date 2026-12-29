@@ -17,6 +17,7 @@ export interface ApprovedSkillReadPath {
   readonly entryPath: string
   readonly packageRoot?: string
   readonly packageManifestSha256?: string
+  readonly standalone?: true
   readonly sha256?: string
   readonly label?: Readonly<{ name: string; description: string }>
 }

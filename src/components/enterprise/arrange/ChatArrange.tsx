@@ -19,6 +19,7 @@ import { FileMentionChips, FileMentionPicker, useFileMention } from '../attachme
 import { FileMentionEditor } from '../attachments/FileMentionEditor';
 import type { AttachmentImportSession, AttachmentView } from '../../../shared/attachment-contracts';
 import { KnowledgeSelector } from '../KnowledgeSelector';
+import { StandaloneSkillSelector } from '../StandaloneSkillSelector';
 import type { ConnectorId } from '../../../shared/connectors';
 import { withComposerConnector } from '../../../features/enterprise/composer-connectors';
 import { hasConversationInput } from '../../../features/enterprise/conversation-input';
@@ -119,6 +120,7 @@ export function ChatArrange({ employees, busy, employeeId, onEmployeeChange, onS
       if (await onStart(employeeId, submissionText, rerun ? [] : mention.attachments, rerun ? null : attachmentSession) === true) {
         setText(current => current === text ? '' : current);
         setEditorVersion(version => version + 1);
+        onSettingsChange({ standaloneSkillIds: [] });
       }
     } finally {
       release?.();
@@ -188,6 +190,7 @@ export function ChatArrange({ employees, busy, employeeId, onEmployeeChange, onS
           <FileMentionPicker mention={mention} />
           <ConversationEmployeePicker employees={employees} employeeId={employeeId} disabled={busy} onChange={onEmployeeChange} onChoose={() => input.current?.focus()} />
           <KnowledgeSelector value={settings.knowledge} onChange={knowledge => onSettingsChange({ knowledge })} disabled={busy} scopeKey={attachmentBindingKey} />
+          {(!isFollowup || followup?.scheduled) && <StandaloneSkillSelector value={settings.standaloneSkillIds} onChange={standaloneSkillIds => onSettingsChange({ standaloneSkillIds })} disabled={busy} scopeKey={attachmentBindingKey} />}
           <RunSettingsBar
             settings={settings}
             models={models}

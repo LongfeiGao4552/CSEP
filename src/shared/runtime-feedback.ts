@@ -2,9 +2,11 @@ import { z } from 'zod'
 import type { FeedbackController } from './feedback-controller'
 import type { TaskExecutionEvent } from './types'
 import { IMAGE_MISSING_TARGET_MESSAGE } from './media-failure'
+import { apiDiagnosticSchema } from './api-diagnostic'
 
 export const RUNTIME_FAILURE_EVENT = 'run_failure_notice'
 export const RUNTIME_FAILURE_MESSAGES = {
+  STANDALONE_SKILL_FAILED: '无法加载此对话所选的 Skill。',
   MODEL_TIMEOUT: '模型请求超时，请稍后重试',
   MODEL_RESPONSE_INTERRUPTED: '模型响应中断，请稍后重试',
   NETWORK_ERROR: '网络连接失败，请检查网络后重试',
@@ -144,6 +146,8 @@ export function formatRuntimeRetryMessage(input: { reasonCode?: unknown; reason?
 export const runtimeFailureNoticeSchema = z.object({
   owner: z.object({ memberId: z.string().min(1), enterpriseId: z.string().min(1) }).strict(),
   code: z.enum(Object.keys(RUNTIME_FAILURE_MESSAGES) as [RuntimeFailureCode, ...RuntimeFailureCode[]]),
+  skillMessage: z.string().max(8192).optional(),
+  diagnostic: apiDiagnosticSchema.optional(),
 }).strict()
 
 /** This listener lives with the signed-in workspace, independently of its route. */
@@ -160,7 +164,8 @@ export function createRuntimeFailureListener(feedback: FeedbackController, owner
       const key = JSON.stringify([event.taskId, event.runId])
       if (seen.has(key)) return
       seen.add(key)
-      feedback.show({ key: `runtime:${key}`, tone: 'error', message: RUNTIME_FAILURE_MESSAGES[parsed.data.code] })
+      feedback.show({ key: `runtime:${key}`, tone: 'error', message: parsed.data.code === 'STANDALONE_SKILL_FAILED' && parsed.data.skillMessage
+        ? parsed.data.skillMessage : RUNTIME_FAILURE_MESSAGES[parsed.data.code] })
     },
     dispose(): void { active = false; seen.clear() },
   }

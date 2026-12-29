@@ -304,6 +304,16 @@
         "filter": ["LICENSE"]
       },
       {
+        "from": "resources/skill-creator",
+        "to": "skill-creator",
+        "filter": ["SKILL.md", "license.txt"]
+      },
+      {
+        "from": "resources/writing-skills",
+        "to": "writing-skills",
+        "filter": ["SKILL.md", "license.txt"]
+      },
+      {
         "from": "resources/common-skills",
         "to": "common-skills",
         "filter": [

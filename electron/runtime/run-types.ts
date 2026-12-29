@@ -65,6 +65,7 @@ export interface ScheduledNativeAdmission {
 }
 
 export interface QueuedRun {
+  standaloneSkillIds?: string[]
   scheduledNativeAdmission?: ScheduledNativeAdmission
   remainingScheduledTime?: () => number
   fullFileAccess?: boolean

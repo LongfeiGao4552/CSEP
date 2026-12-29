@@ -55,8 +55,19 @@ function chatHarness() {
     '../scheduled/ScheduledFollowupPrompts': { ScheduledFollowupPrompts: 'prompts', scheduledRerunMessage },
     '../attachments/AttachmentComposer': { AttachmentComposer: 'attachments' },
     '../attachments/AttachmentDropZone': { AttachmentDropZone: 'dropzone' },
+    '../StandaloneSkillSelector': { StandaloneSkillSelector: 'skill-selector' },
   })
 }
+
+test('the skill selector is only shown for conversations that forward standalone skill selections', () => {
+  const draw = (followup?: { scheduled?: boolean }) => chatHarness()('ChatArrange', {
+    employees: [{ id: 'a' }], employeeId: 'a', settings: { modelId: 'm' }, models: ['m'], followup,
+    resultFiles: followup ? [] : undefined,
+  })
+  assert.ok(findElement(draw(), 'skill-selector'))
+  assert.ok(findElement(draw({ scheduled: true }), 'skill-selector'))
+  assert.throws(() => findElement(draw({}), 'skill-selector'), /Missing skill-selector/)
+})
 
 test('scheduled follow-up prompts show the permission of the linked execution', () => {
   const render = (filePermission?: React.ComponentProps<typeof ScheduledFollowupPrompts>['filePermission']) =>

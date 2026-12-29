@@ -11,6 +11,7 @@ export interface HomeDraft {
   modelId: string
   permissionPreset?: ArrangementPermissionPreset
   connectorId?: ConnectorId
+  standaloneSkillIds?: string[]
   composerId: string
   epoch: number
   attachment: RetainedAttachmentState

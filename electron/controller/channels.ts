@@ -14,6 +14,8 @@ export const INVOKE_CHANNELS = {
   MULTIMEDIA_GET_SETTINGS: 'multimedia:get-settings',
   MULTIMEDIA_QUOTE_PREFERENCE: 'multimedia:quote-preference',
   SKILL_IMPORT_STATE: 'skill-import:state',
+  STANDALONE_SKILL: 'standalone-skill:command',
+  SKILL_CREATION: 'skill-creation:command',
   SKILL_IMPORT_CONSENT: 'skill-import:consent',
   SKILL_IMPORT_SELECT_ROOT: 'skill-import:select-root',
   SKILL_IMPORT_REMOVE_ROOT: 'skill-import:remove-root',

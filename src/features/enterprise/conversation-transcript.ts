@@ -98,7 +98,8 @@ export function buildConversationTranscript(source: readonly TaskExecutionEvent[
     if (type === 'run_failed') {
       if (data.diagnosticAvailable === true) run.diagnosticAvailable = true
       if (data.error === RUNTIME_FAILURE_MESSAGES.MODEL_REQUEST_TOO_LARGE || data.error === RUNTIME_FAILURE_MESSAGES.TOOL_LOOP_STOPPED ||
-          data.error === RUNTIME_FAILURE_MESSAGES.SIDE_EFFECT_UNCONFIRMED) run.failureMessage = data.error
+          data.error === RUNTIME_FAILURE_MESSAGES.SIDE_EFFECT_UNCONFIRMED ||
+          (data.standaloneSkillFailure === true && typeof data.error === 'string')) run.failureMessage = data.error
       runs.set(runId, run)
       continue
     }

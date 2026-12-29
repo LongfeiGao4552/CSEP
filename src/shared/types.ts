@@ -349,6 +349,7 @@ export interface ArrangementPermissionSnapshot {
 }
 
 export interface ArrangementPlanSnapshot {
+  standaloneSkillIds?: string[]
   conversationFullFileAccess?: true
   inputSnapshot?: import('./attachment-contracts').InputSnapshotRef | null
   scheduledOrigin?: import('./scheduled-tasks').ScheduledOrigin & { execution?: 'general' | 'empty-text' }
@@ -363,6 +364,7 @@ export interface ArrangementPlanSnapshot {
   goal: string
   conversation: {
     kind?: 'employee' | 'general'
+    standaloneSkillId?: string
     modelId?: string
     participants: ArrangementParticipantSnapshot[]
     activeSubscriptionId: string | null
@@ -437,6 +439,7 @@ export interface ArrangementEmployeeAccessRequest {
 }
 
 export interface ArrangementDraftDocument {
+  standaloneSkillIds?: string[]
   knowledge?: KnowledgeSelection
   schemaVersion: 1 | 2
   mode: ArrangementMode
@@ -446,6 +449,7 @@ export interface ArrangementDraftDocument {
   sharedSkillIds: string[]
   conversation: {
     kind?: 'employee' | 'general'
+    standaloneSkillId?: string
     modelId?: string
     participants: ArrangementParticipantSnapshot[]
     activeSubscriptionId: string | null
@@ -474,6 +478,7 @@ export interface ArrangementDraftDocument {
 }
 
 export interface ArrangementExecutionSettings {
+  standaloneSkillIds?: string[]
   knowledge?: KnowledgeSelection
   nodeKnowledge?: Array<{ nodeId: string; knowledge: KnowledgeSelection | null }>
   modelId?: string

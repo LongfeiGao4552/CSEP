@@ -462,7 +462,7 @@ describe('TaskRuntime arrangement integration', () => {
     assert.ok(timeline.some(event => event.type === 'arrangement_node_completed'))
     assert.equal(checkpoints.value?.state.status, 'completed')
   })
-  it('loads each selected employee skills', async () => {
+  it('combines each employee’s skills with the Skill selected for the arrangement', async () => {
     const userDataDir = await mkdtemp(join(tmpdir(), 'sep-arrangement-employee-skills-'))
     directories.push(userDataDir)
     const runStore = new TaskRunStore(userDataDir)
@@ -474,7 +474,11 @@ describe('TaskRuntime arrangement integration', () => {
       [employee.subscriptionId, [join(userDataDir, 'skills', 'employee-a')]],
       ['employee-b', [join(userDataDir, 'skills', 'employee-b')]],
     ])
+    const directory = join(userDataDir, 'standalone')
+    const grant = { entryPath: join(directory, 'SKILL.md'), packageRoot: directory, standalone: true as const }
+    const preparations: string[] = []
     const arrangement = twoNodePlan(task.id)
+    arrangement.standaloneSkillIds = ['standalone']
     arrangement.nodes = arrangement.nodes.map((node, index) => ({
       ...node,
       subscriptionId: index === 0 ? employee.subscriptionId : 'employee-b',
@@ -486,6 +490,7 @@ describe('TaskRuntime arrangement integration', () => {
       arrangementCheckpointStore: new MemoryCheckpointStore(),
       getRefreshToken: () => 'refresh-token', onAuthenticationRequired: () => {}, onEvent: () => {}, onApprovalRequest: () => {},
       resolveEmployee: id => id === employee.subscriptionId ? employee : null,
+      prepareStandaloneSkill: async id => { preparations.push(id); return { directory, grant, revision: 3, artifactSha256: 'a'.repeat(64) } },
       authorizeEmployee: async subscriptionId => {
         authorizedSubscriptions.push(subscriptionId)
         const skillPaths = employeeSkills.get(subscriptionId)
@@ -493,7 +498,7 @@ describe('TaskRuntime arrangement integration', () => {
       },
       createWorker: options => {
         contexts.push(options.context)
-        return { async run() {}, async abort() {}, async dispose() {} }
+        return { async run(prompt) { assert.match(prompt, /已选择的 Skill/) }, async abort() {}, async dispose() {} }
       },
     })
 
@@ -502,8 +507,12 @@ describe('TaskRuntime arrangement integration', () => {
 
     assert.deepEqual(contexts.map(context => context.subscriptionId), ['employee-a', 'employee-b'])
     for (const context of contexts) {
-      assert.deepEqual(context.additionalSkillPaths, employeeSkills.get(context.subscriptionId))
+      assert.deepEqual(context.additionalSkillPaths, [...employeeSkills.get(context.subscriptionId)!, directory])
+      assert.deepEqual(context.toolPolicy?.approvedSkillPaths, [grant])
     }
+    assert.deepEqual(preparations, ['standalone', 'standalone'])
+    const records = await runStore.list(scope, task.id)
+    assert.equal(records.filter(run => run.standaloneSkills?.[0]?.id === 'standalone' && run.standaloneSkills[0].revision === 3).length, 2)
     assert.ok(authorizedSubscriptions.includes('employee-a'))
     assert.ok(authorizedSubscriptions.includes('employee-b'))
   })

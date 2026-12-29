@@ -10,6 +10,7 @@ export interface RunSettings {
   modelId: string;
   permissions: ArrangementDraftDocument['permissions'];
   knowledge: KnowledgeSelection;
+  standaloneSkillIds?: string[];
 }
 
 export const RUN_PERMISSIONS: { id: ArrangementPermissionPreset; label: string; hint: string }[] = [
@@ -47,11 +48,12 @@ export function defaultConversationRunSettings(preset = DEFAULT_CONVERSATION_PER
 
 export function conversationDocument(
   title: string, prompt: string, subscriptionId: string, modelId: string,
-  settings: { workDir?: string; permissions?: ArrangementDraftDocument['permissions']; knowledge?: KnowledgeSelection } = {},
+  settings: { workDir?: string; permissions?: ArrangementDraftDocument['permissions']; knowledge?: KnowledgeSelection; standaloneSkillIds?: string[] } = {},
 ): ArrangementDraftDocument {
   return {
     schemaVersion: 1, mode: 'conversation', title, goal: prompt,
     knowledge: settings.knowledge ?? noKnowledgeSelection(),
+    standaloneSkillIds: settings.standaloneSkillIds,
     confirmedInputs: [], sharedSkillIds: [], nodes: [], lastPlanning: null,
     conversation: subscriptionId === GENERAL_ASSISTANT_ID
       ? { kind: 'general', modelId, participants: [], activeSubscriptionId: null }

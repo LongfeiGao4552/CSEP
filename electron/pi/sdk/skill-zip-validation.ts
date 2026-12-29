@@ -1,6 +1,6 @@
 /**
- * ZIP v1 installation validation shared by CSEP and SEP. Keep this Node-only
- * module identical to the counterpart in the other repository.
+ * ZIP v1 installation validation. Standalone downloads supply a ZIP digest
+ * but no entry digest or file count; all structural checks still apply.
  */
 import { createHash } from 'node:crypto'
 import { inflateRawSync } from 'node:zlib'
@@ -91,10 +91,11 @@ function zip64Extra(bytes: Buffer, fields: readonly boolean[], rawName: Buffer):
 /** Authenticated in-memory ZIP reader. No extraction library, process, or dependency is needed. */
 export function validateSkillZip(
   bytes: Buffer,
-  artifact: SkillZipIdentity,
+  artifact: SkillZipIdentity | Pick<SkillZipIdentity, 'byteLength' | 'artifactSha256'>,
   isSafeSkillPathComponent: (part: string) => boolean,
   validatePaths?: (paths: readonly string[]) => void,
   onFile?: (file: SkillPackageFile) => void,
+  limits?: { entries: number; expanded: number },
 ): void {
   if (bytes.length !== artifact.byteLength || packageSha256(bytes) !== artifact.artifactSha256) invalidZip('artifact length or SHA256 mismatch', 'SKILL_ZIP_INTEGRITY_INVALID')
   let end = -1
@@ -124,6 +125,7 @@ export function validateSkillZip(
     count = fullCount; centralSize = fullSize; centralStart = fullStart; centralEnd = record
   } else if (centralSize === 0xffffffff || centralStart === 0xffffffff) invalidZip('missing ZIP64 end record')
   if (!count || count > centralSize / 46 || centralStart + centralSize !== centralEnd) invalidZip('invalid central directory size or offset')
+  if (limits && count > limits.entries) invalidZip('too many ZIP entries')
   if (validatePaths) {
     const names: string[] = []
     let offset = centralStart
@@ -143,6 +145,7 @@ export function validateSkillZip(
     validatePaths(names)
   }
   let fileCount = 0
+  let expanded = 0
   let entryMatches = false
   const entryPaths: string[] = []
   const paths = new Map<string, boolean>()
@@ -217,6 +220,7 @@ export function validateSkillZip(
     // SEP accepts empty directory entries encoded with DEFLATE. Verify their
     // bounded decompression just like a zero-length file, including CRC and size.
     if (directory && (size !== 0 || crc !== 0)) invalidZip('directory declares non-empty content', 'SKILL_ZIP_INTEGRITY_INVALID')
+    if (limits && (expanded += size) > limits.expanded) invalidZip('expanded ZIP exceeds size limit')
     const compressedBytes = bytes.subarray(start, dataEnd)
     let data: Buffer
     // Some writers mark a byte-free directory as DEFLATE without emitting a stream.
@@ -233,13 +237,13 @@ export function validateSkillZip(
     if (data.length !== size || packageCrc32(data) !== crc) invalidZip('entry size or CRC mismatch', 'SKILL_ZIP_INTEGRITY_INVALID')
     if (!directory) {
       fileCount++
-      if (path === artifact.entryPath) entryMatches = packageSha256(data) === artifact.entrySha256
+      if ('entryPath' in artifact && path === artifact.entryPath) entryMatches = packageSha256(data) === artifact.entrySha256
     }
     onFile?.(directory ? { path, bytes: data, directory: true } : { path, bytes: data })
     cursor = next
   }
   if (cursor !== centralEnd) invalidZip('central directory size mismatch')
-  if (fileCount !== artifact.fileCount) invalidZip('artifact file count mismatch', 'SKILL_ZIP_INTEGRITY_INVALID')
+  if ('fileCount' in artifact && fileCount !== artifact.fileCount) invalidZip('artifact file count mismatch', 'SKILL_ZIP_INTEGRITY_INVALID')
   ranges.sort((a, b) => a[0] - b[0])
   let previous = 0
   for (const [start, finish] of ranges) { if (start !== previous) invalidZip('overlapping or non-contiguous ZIP entries'); previous = finish }
@@ -259,5 +263,5 @@ export function validateSkillZip(
       spellings.set(key, spelling)
     }
   }
-  if (!entryMatches) invalidZip('approved entry missing or SHA256 mismatch', 'SKILL_ZIP_INTEGRITY_INVALID')
+  if ('entryPath' in artifact && !entryMatches) invalidZip('approved entry missing or SHA256 mismatch', 'SKILL_ZIP_INTEGRITY_INVALID')
 }

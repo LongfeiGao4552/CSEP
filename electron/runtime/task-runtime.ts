@@ -96,6 +96,7 @@ export interface TaskRuntimeOptions {
   wechatFullFileAccess?: ConversationExecutorOptions['wechatFullFileAccess']
   browserWorkspace?: ConversationExecutorOptions['browserWorkspace']
   virtualDesktop?: ConversationExecutorOptions['virtualDesktop']
+  prepareStandaloneSkill?: ConversationExecutorOptions['prepareStandaloneSkill']
   wechatFiles?: ConversationExecutorOptions['wechatFiles']
   wechatOutbound?: ConversationExecutorOptions['wechatOutbound']
   wechatScheduledResults?: ConversationExecutorOptions['wechatScheduledResults']
@@ -187,6 +188,7 @@ export class TaskRuntime {
   private readonly arrangementMedia: ArrangementMediaPort | undefined
   private readonly arrangementDiagnostics: TaskRuntimeOptions['arrangementDiagnostics']
   private readonly knowledgeSearch: KnowledgeSearchPort | undefined
+  private readonly prepareStandaloneSkill: TaskRuntimeOptions['prepareStandaloneSkill']
   private readonly attachmentInputs: AttachmentInputPort | undefined
   private readonly workspaceXlsx: TaskRuntimeOptions['workspaceXlsx']
   private readonly convertSpreadsheet: TaskRuntimeOptions['convertSpreadsheet']
@@ -277,6 +279,7 @@ export class TaskRuntime {
     this.arrangementMedia = options.arrangementMedia
     this.arrangementDiagnostics = options.arrangementDiagnostics
     this.knowledgeSearch = options.knowledgeSearch
+    this.prepareStandaloneSkill = options.prepareStandaloneSkill
     this.attachmentInputs = options.attachmentInputs
     this.workspaceXlsx = options.workspaceXlsx
     this.convertSpreadsheet = options.convertSpreadsheet
@@ -317,6 +320,7 @@ export class TaskRuntime {
     this.conversationExecutor = new ConversationExecutor({
       browserWorkspace: options.browserWorkspace,
       virtualDesktop: options.virtualDesktop,
+      prepareStandaloneSkill: options.prepareStandaloneSkill,
       taskManager: this.taskManager,
       taskRunStore: this.taskRunStore,
       conversationArtifacts: options.conversationArtifactStore ?? new ConversationArtifactStore(),
@@ -628,7 +632,7 @@ export class TaskRuntime {
   async continueConversation(
     taskId: string,
     prompt: string,
-    recovery: { mode?: SessionRecoveryMode; confirmed?: boolean; inputSnapshot?: InputSnapshotRef; attachmentRefs?: import('../../src/shared/attachment-contracts').AttachmentRef[]; knowledge?: import('../../src/shared/knowledge-selection').KnowledgeSelection; runId?: string; signal?: AbortSignal; messageId?: string; messageReceivedAt?: number;
+    recovery: { mode?: SessionRecoveryMode; confirmed?: boolean; inputSnapshot?: InputSnapshotRef; attachmentRefs?: import('../../src/shared/attachment-contracts').AttachmentRef[]; knowledge?: import('../../src/shared/knowledge-selection').KnowledgeSelection; standaloneSkillIds?: string[]; runId?: string; signal?: AbortSignal; messageId?: string; messageReceivedAt?: number;
       scheduleDraftAction?: import('../../src/shared/scheduled-creation').ConversationScheduleDraftAction; wechatTurn?: QueuedRun['wechatTurn']; wecomTurn?: QueuedRun['wecomTurn'] } = {},
   ): Promise<void> {
     this.startLifecycleAudit()
@@ -1302,6 +1306,7 @@ export class TaskRuntime {
         ? this.wechatOutbound(scope, queued.signal) : undefined
       arrangement = new ArrangementExecutor({
         browserWorkspace: this.browserWorkspace,
+        prepareStandaloneSkill: this.prepareStandaloneSkill,
         scheduledScripts,
         interactiveScripts,
         remainingScheduledTime: queued.remainingScheduledTime,

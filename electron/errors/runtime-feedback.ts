@@ -7,6 +7,7 @@ import { AppError } from './app-error'
 import { transportKind } from '../common/transport-error'
 import { httpFailureStatus } from '../common/error-envelope'
 import { ConversationRecoveryError } from '../runtime/conversation-recovery-error'
+import { StandaloneSkillRunError } from './standalone-skill-run-error'
 import { ArrangementMediaRecoveryError, ImageDownloadDeferredError } from '../domain/arrangement-media-runtime'
 import { LEGACY_MODEL_VALIDATION_PREFIX, SDK_CONTEXT_OVERFLOW, modelRequestFailure } from './gateway-response-error'
 
@@ -39,6 +40,7 @@ const unrecoverableSessionMessages = new Set([
 ])
 
 export function runtimeFeedback(error: unknown): RuntimeFailure {
+  if (error instanceof StandaloneSkillRunError) return { code: 'STANDALONE_SKILL_FAILED', message: error.message }
   if (error instanceof Error) {
     if (error.message === 'ATTACHMENT_SOURCE_UNREADABLE') return failure('ATTACHMENT_SOURCE_UNREADABLE')
     if (error.message === 'ATTACHMENT_ORIGINAL_MISSING' || error.message === 'ATTACHMENT_SOURCE_CHANGED') return failure('ATTACHMENT_SOURCE_UNAVAILABLE')
@@ -115,7 +117,8 @@ export function runtimeFeedback(error: unknown): RuntimeFailure {
 
 export function runtimeFailureEvent(input: { taskId: string; runId: string; subscriptionId: string; owner: TaskOwnerScope }, error: unknown): TaskExecutionEvent {
   const { owner, ...identity } = input
-  return { ...identity, sequence: 0, type: RUNTIME_FAILURE_EVENT, occurredAt: Date.now(), data: { owner: { ...owner }, code: runtimeFeedback(error).code } }
+  return { ...identity, sequence: 0, type: RUNTIME_FAILURE_EVENT, occurredAt: Date.now(), data: { owner: { ...owner }, code: runtimeFeedback(error).code,
+    ...(error instanceof StandaloneSkillRunError ? { skillMessage: error.message, diagnostic: error.diagnostic } : {}) } }
 }
 
 /** Model diagnostics stay in the main-process log, including while Pi retries. */

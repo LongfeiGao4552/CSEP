@@ -241,6 +241,7 @@ export interface ExecuteTaskInput {
 }
 
 export interface ContinueTaskInput {
+  standaloneSkillIds?: string[]
   messageId?: string
   approveConversationFullFileAccess?: true
   scheduleDraftAction?: import('./scheduled-creation').ConversationScheduleDraftAction
@@ -373,6 +374,8 @@ export interface ElectronAPI {
   disconnectConnector(id: import('./connectors').ConnectorId): Promise<{ success: boolean; error?: IpcError }>
   resolveDouyinShare(url: string): Promise<IpcCommandResult & { data?: { id: string } }>
   getSkillImportState: () => Promise<IpcCommandResult & { data?: import('./skill-import-contracts').SkillImportStateView }>
+  skillCreation: (input: import('./skill-creation').SkillCreationCommand) => Promise<import('./skill-creation').SkillCreationResult>
+  standaloneSkill: (input: import('./standalone-skill').StandaloneSkillCommand) => Promise<import('./standalone-skill').StandaloneSkillResult>
   confirmSkillImportConsent: (input: { pairingId: string; rememberDevice: boolean; scope: 'user' | 'project' | 'all'; rootIds: string[] }) => Promise<IpcCommandResult>
   selectSkillImportRoot: () => Promise<IpcCommandResult>
   removeSkillImportRoot: (input: { rootId: string }) => Promise<IpcCommandResult>
