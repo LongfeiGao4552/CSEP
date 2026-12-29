@@ -105,7 +105,7 @@ export interface VirtualDesktopDriver {
   /** Starts continuous binary frame pushing for interactive preview. */
   startFrameStream?(options: VirtualDesktopStreamStartOptions): void
   stopFrameStream?(): void
-  stop(): Promise<void>
+  stop(options?: { preserveApps?: boolean }): Promise<void>
   enableWindowsChildSessions?(): Promise<VirtualDesktopDiagnostics>
   openSystemSettings?(target: 'screen-recording' | 'accessibility' | 'screen-sharing'): Promise<void>
 }

@@ -527,14 +527,15 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
     proc.stdin.write(`${JSON.stringify({ cmd: 'stream_stop' })}\n`)
   }
 
-  async stop(): Promise<void> {
+  async stop(options?: { preserveApps?: boolean }): Promise<void> {
     const proc = this.hostProc
     this.hostProc = null
     this.rejectAll(new Error('本地虚拟桌面已断开。'))
     if (!proc) return
+    const preserveApps = options?.preserveApps !== false
     try {
       if (proc.stdin.writable) {
-        proc.stdin.write(`${JSON.stringify({ id: 'shutdown', cmd: 'shutdown' })}\n`)
+        proc.stdin.write(`${JSON.stringify({ id: 'shutdown', cmd: 'shutdown', preserveApps })}\n`)
       }
     } catch { /* ignore */ }
     await new Promise<void>(resolve => {

@@ -919,7 +919,13 @@ describe('VirtualDesktopManager', () => {
       async stop() {},
     }
 
-    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const elevationFlags: Array<boolean | undefined> = []
+    const manager = new VirtualDesktopManager({
+      driver,
+      settings,
+      onStateChanged: state => { elevationFlags.push(state.awaitingSystemElevation) },
+      settleAfterActionMs: 0,
+    })
     const abort = new AbortController()
     const agent = await manager.acquireAgent('task-legacy-ok', abort.signal)
     assert.ok(agent)
@@ -929,6 +935,8 @@ describe('VirtualDesktopManager', () => {
     assert.equal(startCalls, 2)
     assert.equal(shot.state.enabled, true)
     assert.equal(shot.state.status, 'running')
+    assert.equal(shot.state.awaitingSystemElevation, undefined)
+    assert.equal(elevationFlags.includes(true), true)
     assert.equal(shot.state.diagnostics?.childSessionsEnabled, true)
 
     await manager.stopAll()
@@ -1015,5 +1023,36 @@ describe('VirtualDesktopManager', () => {
     await ownerAgent.release?.()
     assert.equal(getStats().stopped, 1)
     assert.equal((await manager.getState()).activeTaskId, null)
+  })
+
+  it('preserves logged-in apps on task release/stop and only cleans up apps when disabling virtual desktop', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const stopFlags: Array<boolean | undefined> = []
+    const { driver } = createFakeDriver()
+    driver.stop = async options => {
+      stopFlags.push(options?.preserveApps)
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort1 = new AbortController()
+    const agent1 = await manager.acquireAgent('task-keep-1', abort1.signal)
+    assert.ok(agent1)
+    await agent1.screenshot()
+    await agent1.release?.()
+    assert.deepEqual(stopFlags, [true])
+
+    const abort2 = new AbortController()
+    const agent2 = await manager.acquireAgent('task-keep-2', abort2.signal)
+    assert.ok(agent2)
+    await agent2.screenshot()
+    await manager.command({ action: 'stop' })
+    assert.deepEqual(stopFlags, [true, true])
+
+    const abort3 = new AbortController()
+    const agent3 = await manager.acquireAgent('task-disable-3', abort3.signal)
+    assert.ok(agent3)
+    await agent3.screenshot()
+    await manager.command({ action: 'configure', config: { enabled: false } })
+    assert.deepEqual(stopFlags, [true, true, false])
   })
 })

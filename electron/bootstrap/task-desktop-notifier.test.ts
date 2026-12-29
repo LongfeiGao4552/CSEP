@@ -384,5 +384,28 @@ describe('TaskDesktopNotifier', () => {
     assert.equal(notifications[2]!.payload.title, '虚拟桌面需要验证密码')
     notifications[2]!.emit('click')
     assert.equal(getFocusedCount(), 1)
+
+    // Background Windows UAC child-session elevation notifies once, auto-closes when finished, and opens task on click.
+    const elevationState = makeVirtualDesktopState({
+      status: 'starting',
+      activeTaskId: 't-vd',
+      awaitingSystemElevation: true,
+    })
+    notifier.virtualDesktopChanged(elevationState)
+    notifier.virtualDesktopChanged(elevationState)
+    assert.equal(notifications.length, 4)
+    assert.equal(notifications[3]!.payload.title, '虚拟桌面需要系统管理员授权')
+    assert.equal(notifications[3]!.payload.body, '打开浏览器搜索招聘\n请确认 Windows 管理员授权弹窗以启用虚拟桌面，仅需确认一次')
+
+    notifier.virtualDesktopChanged(makeVirtualDesktopState({
+      status: 'starting',
+      activeTaskId: 't-vd',
+    }))
+    assert.equal(notifications[3]!.closed, true)
+
+    notifier.virtualDesktopChanged(elevationState)
+    assert.equal(notifications.length, 5)
+    notifications[4]!.emit('click')
+    assert.deepEqual(openedTaskIds, ['t-vd', 't-vd'])
   })
 })

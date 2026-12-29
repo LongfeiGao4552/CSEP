@@ -146,6 +146,7 @@ export const virtualDesktopStateSchema = z.object({
   config: virtualDesktopConfigSchema,
   diagnostics: virtualDesktopDiagnosticsSchema.nullable(),
   authPrompt: virtualDesktopAuthPromptSchema.nullable().optional(),
+  awaitingSystemElevation: z.boolean().optional(),
   stream: virtualDesktopStreamSchema.nullable().optional(),
 }).strict()
 

@@ -95,6 +95,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   private errorMessage: string | null = null
   private diagnostics: VirtualDesktopDiagnostics | null = null
   private authPrompt: VirtualDesktopAuthPrompt | null = null
+  private awaitingSystemElevation = false
   private frameSequence = 0
   private lastFrame: VirtualDesktopFrame | null = null
   private connected = false
@@ -148,6 +149,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       config: { ...this.config, blockedApps: [...this.config.blockedApps] },
       diagnostics: this.diagnostics ? { ...this.diagnostics } : null,
       authPrompt: this.authPrompt ? { ...this.authPrompt } : null,
+      ...(this.awaitingSystemElevation ? { awaitingSystemElevation: true } : {}),
       stream: this.connected && this.streamServer ? this.streamServer.endpoint : null,
     }
   }
@@ -213,7 +215,10 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         this.errorMessage = null
 
         if (disabledNow || modeOrSizeChanged) {
-          await this.stopSession(disabledNow ? new VirtualDesktopStopped('已在设置中关闭虚拟桌面操控。') : undefined)
+          await this.stopSession(
+            disabledNow ? new VirtualDesktopStopped('已在设置中关闭虚拟桌面操控。') : undefined,
+            { preserveApps: !disabledNow },
+          )
         } else if (!this.connected) {
           this.status = nextConfig.enabled ? 'idle' : 'disabled'
         }
@@ -662,16 +667,20 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           ) {
             if (this.sessionGeneration !== gen) throw new VirtualDesktopStopped()
             signal?.throwIfAborted()
+            this.awaitingSystemElevation = true
             this.currentActivity = '正在启用 Windows 本地子会话，请在系统弹窗中确认授权'
             this.notify()
             let enableDiag: VirtualDesktopDiagnostics
             try {
               enableDiag = await this.options.driver.enableWindowsChildSessions()
             } catch (enableError) {
+              this.awaitingSystemElevation = false
               if (this.sessionGeneration !== gen || signal?.aborted) throw enableError
               const errMsg = enableError instanceof Error ? enableError.message : '启用 Windows 本地子会话失败，请重试。'
               await this.disableLegacyChildSessionConfig(errMsg)
               throw enableError
+            } finally {
+              this.awaitingSystemElevation = false
             }
             if (this.sessionGeneration !== gen) throw new VirtualDesktopStopped()
             signal?.throwIfAborted()
@@ -1082,13 +1091,14 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     await this.options.driver.performAction(nativeAction, opSignal)
   }
 
-  private async stopSession(reason?: Error): Promise<void> {
+  private async stopSession(reason?: Error, options?: { preserveApps?: boolean }): Promise<void> {
     this.sessionGeneration++
     const turnAbort = this.activeTurnAbort
     this.activeTurnAbort = null
     this.activeTaskId = null
     this.handoffReason = null
     this.authPrompt = null
+    this.awaitingSystemElevation = false
     this.currentActivity = null
     const barrier = this.pauseBarrier
     this.pauseBarrier = null
@@ -1111,7 +1121,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       try { await streamServer.close() } catch { /* ignore */ }
     }
     try {
-      await this.options.driver.stop()
+      await this.options.driver.stop({ preserveApps: options?.preserveApps !== false })
     } catch (error) {
       log.warn('virtual desktop stop error', { cause: describeError(error) })
     }
