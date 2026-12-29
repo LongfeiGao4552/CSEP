@@ -2,7 +2,7 @@ import { attachmentRefSchema, type AttachmentRef } from '../../src/shared/attach
 import { attachmentSpreadsheetFormat, fileExtension } from '../../src/shared/document-formats'
 import { clientPrivacySettings } from '../pi/sdk/client-privacy'
 import type { ConversationPrivacyStatus } from '../../src/shared/conversation-privacy'
-import { columnKey, compatiblePrivacyColumnValue, inferPrivacyColumnKind, isPrivacyBusinessField, redactKnowledgeText, tokenPattern } from '../pi/sdk/gateway-egress-privacy'
+import { columnKey, privacyColumnCandidate, inferPrivacyColumnKind, isPrivacyBusinessField, privacyCandidates, redactKnowledgeText, tokenPattern, type PrivacyCandidate } from '../pi/sdk/gateway-egress-privacy'
 import { groupPrivacyColumns, privacyTextRecordViews, samplePrivacyColumn, spansInPrivacyRange } from '../domain/privacy-fields'
 import { DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD } from '../../src/shared/ipc'
 import type { Kind } from '../pi/sdk/gateway-privacy-cache'
@@ -97,6 +97,7 @@ export function createConversationAttachmentPrivacy(
           const deadline = AbortSignal.any([requestSignal, AbortSignal.timeout(45_000)])
           let nerIncomplete = false
           let spans: Awaited<ReturnType<typeof scanDocumentPrivacyText>> = []
+          const supplemental: PrivacyCandidate[] = []
           try {
             const ranges = item.privacyScanRanges?.length ? item.privacyScanRanges : [{ start: 0, end: text.length }]
             for (const { start, end, context } of ranges) {
@@ -142,11 +143,16 @@ export function createConversationAttachmentPrivacy(
                   const existing = [...spans].sort((a, b) => a[0] - b[0])
                   let i = 0
                   for (const cell of column) {
-                    if (!compatiblePrivacyColumnValue(kind, cell.value)) continue
-                    const start = cell.sourceStart + cell.value.length - cell.value.trimStart().length
-                    const end = cell.sourceStart + cell.value.trimEnd().length
+                    const candidate = privacyColumnCandidate(kind, cell.value, cell.sourceStart, cell.field)
+                    if (!candidate) continue
+                    const { start, end } = candidate
                     while (i < existing.length && existing[i][1] <= start) i++
-                    if (!(i < existing.length && existing[i][0] < end)) spans.push([start, end, kind])
+                    let blocked = false
+                    for (let j = i; j < existing.length && existing[j][0] < end; j++) {
+                      const [a, b, detected] = existing[j]
+                      if (b > start && (detected !== kind || (a <= start && b >= end))) { blocked = true; break }
+                    }
+                    if (!blocked) supplemental.push(candidate)
                   }
                 }
               }
@@ -156,7 +162,8 @@ export function createConversationAttachmentPrivacy(
           const current = await loadSettings()
           requestSignal.throwIfAborted()
           if (!stillCurrent(current)) return undefined
-          return { text: redactKnowledgeText(text, spans, settings.types, aliases.replace, item.privacyFields).markdown, nerIncomplete }
+          const candidates = [...privacyCandidates(spans, 'ner'), ...supplemental]
+          return { text: redactKnowledgeText(text, candidates, settings.types, aliases.replace, item.privacyFields).markdown, nerIncomplete }
         } catch {
           requestSignal.throwIfAborted()
           return undefined

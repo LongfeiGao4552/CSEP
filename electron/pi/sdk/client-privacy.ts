@@ -3,7 +3,7 @@ import { groupPrivacyColumns, privacyTextRecordViews, samplePrivacyColumn, spans
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { CLIENT_PRIVACY_COLUMN_THRESHOLDS, CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD, DEFAULT_CLIENT_PRIVACY_TYPES, type ClientPrivacyColumnThreshold, isClientPrivacyCredentialAlias, type ClientPrivacyCategory, type ClientPrivacyNotice, type ClientPrivacyPreferences, type ClientPrivacyResult } from '../../../src/shared/ipc'
-import { clientPrivacyNerInput, columnKey, compatiblePrivacyColumnValue, hasCurrentTurnPrivacyReplacement, inferPrivacyColumnKind, isPrivacyBusinessField, prepareGatewayPrivacyBody, smartTextEligible, structuredPrivacyRecordViews, tokenPattern, visitClientPrivacyText, type ConversationPrivacyFeedbackScope } from './gateway-egress-privacy'
+import { clientPrivacyNerInput, columnKey, privacyColumnCandidate, hasCurrentTurnPrivacyReplacement, inferPrivacyColumnKind, isPrivacyBusinessField, prepareGatewayPrivacyBody, privacyCandidates, smartTextEligible, structuredPrivacyRecordViews, tokenPattern, visitClientPrivacyText, type ConversationPrivacyFeedbackScope, type PrivacyCandidate, type PrivacyRecognizer } from './gateway-egress-privacy'
 import { PrivacyProjectionCache, type Kind } from './gateway-privacy-cache'
 import { writeJsonAtomic } from '../../data/atomic-file'
 import { ClientPrivacyMappingStore, privacyAliasFactory, type PrivacyAliasFactory, type PrivacyVaultCipher } from '../../data/client-privacy-records'
@@ -326,23 +326,28 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
           if (kind) columnKinds.set(column, kind)
         }
       }
-      const smart = relevant.size || contextual.size ? (text: string, leaf?: { id: string; path: readonly (string | number)[] }) => {
+      const smart: PrivacyRecognizer<{ id: string; path: readonly (string | number)[] }> | undefined = relevant.size || contextual.size ? (text, leaf) => {
         const targets = leaf && contextual.get(leafKey(leaf))?.get(text)
-        if (!targets?.length) return relevant.get(text)
+        if (!targets?.length) {
+          const spans = relevant.get(text)
+          return spans && privacyCandidates(spans, 'ner')
+        }
         const business = targets.filter(target => target.business)
         const raw = (relevant.get(text) ?? []).filter(([start, end, kind]) => !business.some(target =>
           /^(?:phone|bank|identity|account|private_date)$/.test(kind) && start < target.offset + target.value.length && target.offset < end))
         const direct = [...raw, ...targets.flatMap(target => target.business ? [] : spansInPrivacyRange(relevant.get(target.source) ?? [], target.start, target.end)
           .map(([start, end, kind]): ModelSpan => [target.offset + start, target.offset + end, kind]))]
-        const supplemental: ModelSpan[] = []
+        const supplemental: PrivacyCandidate[] = []
         for (const target of targets) {
           const kind = target.column === undefined ? undefined : columnKinds.get(target.column)
-          const start = target.offset + target.value.length - target.value.trimStart().length
-          const end = target.offset + target.value.trimEnd().length
-          if (kind && !target.business && compatiblePrivacyColumnValue(kind, target.value) &&
-            !direct.some(([a, b]) => a < end && start < b)) supplemental.push([start, end, kind])
+          const candidate = kind && !target.business ? privacyColumnCandidate(kind, target.value, target.offset, target.field) : undefined
+          if (!candidate) continue
+          const { start, end } = candidate
+          if (!direct.some(([a, b, detected]) => a < end && start < b && (detected !== kind || (a <= start && b >= end)))) {
+            supplemental.push(candidate)
+          }
         }
-        return [...direct, ...supplemental]
+        return [...privacyCandidates(direct, 'ner'), ...supplemental]
       } : undefined
       plan = prepareGatewayPrivacyBody(original, scope, options, smart, aliasFor, attachmentAlias, fieldLookup)
       if (plan.fallback && smart) {

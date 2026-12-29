@@ -204,7 +204,7 @@ test('uses the configured column threshold across attachment, paged workbook, JS
   const signal = new AbortController().signal
   const names = '林小禾 沈云舟 白沐 许知遥 周沐辰 顾安宁 陈洛 江宁 袁小雨 夏朝阳 赵子昂 梁书言 程一诺 韩见秋 唐清 和雨 苏行 宁夕'.split(' ')
   const direct = names.slice(0, 3)
-  const small = names.slice(0, 8)
+  const small = [...names.slice(0, 7), '宁']
   const later = small.slice(direct.length)
   const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => direct.flatMap(name => {
     const at = text.indexOf(name)
@@ -344,6 +344,27 @@ test('uses the original text for NER and merges rule-only, NER-only and duplicat
       assert.ok(wire.includes(name) && !wire.includes(key) && !wire.includes(fixturePhone))
     } finally { degraded.restore?.dispose() }
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a candidate recognizer shares rule overlap resolution and preserves its original offsets', () => {
+  const code = 'CUST-00042'
+  const input = `客户内部标记：${code}；手机号：${fixturePhone}。`
+  const body = JSON.stringify({ input })
+  const projected = prepareGatewayPrivacyBody(body, undefined, undefined, text => {
+    assert.equal(text, input)
+    const start = text.indexOf(code), phone = text.indexOf(fixturePhone)
+    return [
+      { kind: 'account', start, end: start + code.length, source: 'custom', score: 0.6 },
+      { kind: 'person', start: phone, end: phone + fixturePhone.length, source: 'ner' },
+      { kind: 'email', start: -1, end: 2, source: 'column' },
+    ]
+  })
+  try {
+    assert.equal(projected.fallback, false)
+    const text = JSON.parse(projected.body).input
+    assert.deepEqual([...text.matchAll(tokenPattern)].map(match => match[1]), ['ACCOUNT', 'PHONE'])
+    assert.equal(projected.restoreText(text), input)
+  } finally { projected.dispose() }
 })
 
 test('merges paragraph and full-context NER hits in original coordinates', async () => {

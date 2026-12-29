@@ -1481,6 +1481,7 @@ describe('conversation attachments through the real Pi SDK', () => {
     const workbook = createRequire(import.meta.url)('xlsx') as typeof import('xlsx')
     const book = workbook.utils.book_new()
     const names = '林小禾 沈云舟 白沐 许知遥 周沐辰 顾安宁 陈洛 江宁 袁小雨 夏朝阳 赵子昂 梁书言 程一诺 韩见秋 唐清 和雨 苏行 宁夕'.split(' ')
+    names[17] = '宁'
     const neighbor = 'LOCAL_COLUMN_CONTEXT_ONLY'
     workbook.utils.book_append_sheet(book, workbook.utils.aoa_to_sheet([['经办', '事项'], ...names.map(name => [name, neighbor])]), 'Records')
     const bytes = Buffer.from(workbook.write(book, { type: 'buffer', bookType: 'xlsx' }))

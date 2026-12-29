@@ -311,7 +311,7 @@ export function ClientPrivacySettings() {
         <option value={0.65}>优先减少误脱敏（65%）</option>
         <option value={1}>关闭列级脱敏</option>
       </select>
-      <small id="ent-privacy-column-help" role="status">{busy ? '正在保存隐私设置…' : '比例越低，越容易补遮同列的相似值。关闭后仍逐格识别。'}</small>
+      <small id="ent-privacy-column-help" role="status">{busy ? '正在保存隐私设置…' : '达到所选比例且无明确类型冲突时，按同一类型处理该列。关闭后仍逐格识别。'}</small>
     </div>
     {prefs?.enabled && prefs.nerEnabled && (prefs.nerStatus === 'missing' || prefs.nerStatus === 'failed') &&
       <p role="status" className="ent-privacy-scope-note">本机智能识别不可用。对话仍使用规则；知识库脱敏预览会提示失败，不会自动上传。</p>}

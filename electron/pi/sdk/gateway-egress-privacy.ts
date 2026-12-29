@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { delimitedPrivacyFields, privacyHeaders, privacyRecordView, type PrivacyFieldLookup, type PrivacyFieldSpan } from '../../domain/privacy-fields';
+import { columnSampleKey, delimitedPrivacyFields, privacyHeaders, privacyRecordView, type PrivacyFieldLookup, type PrivacyFieldSpan } from '../../domain/privacy-fields';
 import { fileExtension, isSpreadsheetFormat } from '../../../src/shared/document-formats';
 const coreKinds = ['bank', 'identity', 'phone', 'address'] as const;
 type ExtraKind = Exclude<Kind, (typeof coreKinds)[number]>;
@@ -688,6 +688,29 @@ type SourceFields = { text: string; fields: readonly PrivacyFieldSpan[] };
 type IncrementalOptions = { cache: PrivacyProjectionCache; protocol: string; maskAddress?: boolean; maskTools?: boolean; types?: readonly Kind[]; staticPromptSections?: readonly string[]; sourceFields?: SourceFields };
 type SmartSpan = readonly [number, number, Kind];
 
+/** Local-only UTF-16 offsets into the original leaf, with an exclusive end. */
+export type PrivacyCandidate = Readonly<{
+  kind: Kind;
+  start: number;
+  end: number;
+  source: 'rule' | 'ner' | 'column' | 'custom';
+  score?: number;
+}>;
+export type PrivacyRecognizer<Context = unknown> = (text: string, context?: Context) => readonly PrivacyCandidate[] | undefined;
+
+export function privacyCandidates(spans: readonly SmartSpan[], source: PrivacyCandidate['source']): PrivacyCandidate[] {
+  return spans.map(([start, end, kind]) => ({ start, end, kind, source }));
+}
+
+type PrivacyEdit = PrivacyCandidate & { alias: string };
+// Compatibility while existing recognizers migrate from tuples.
+type PrivacyMatch = PrivacyCandidate | SmartSpan;
+function normalizePrivacyCandidate(match: PrivacyMatch): PrivacyCandidate {
+  if ('kind' in match) return match;
+  const [start, end, kind] = match;
+  return { start, end, kind, source: 'ner' };
+}
+
 const textBlockTypes = new Set(['text', 'input_text', 'output_text']);
 const opaqueToolBlock = /^(?:image|image_url|input_image|audio|input_audio|video|input_video|file|input_file|document|thinking|reasoning|redacted_thinking)$/;
 
@@ -834,11 +857,28 @@ export function columnPrivacyKind(field?: string): Kind | undefined {
   return key ? kinds.find(kind => exactFields[kind].test(key)) : undefined;
 }
 
-// Shape only checks compatibility with column evidence. It is not evidence by itself.
-export function compatiblePrivacyColumnValue(kind: Kind, value: string): boolean {
+const organizationNameEnding = /(?:公司|集团|银行|有限合伙|事务所|委员会|协会|学校|医院|分店|分行|工作室|大学|研究院|中心)$/u;
+
+function conflictsWithPrivacyColumn(kind: Kind, value: string, field?: string): boolean {
+  const declared = columnPrivacyKind(field);
+  return (field !== undefined && isPrivacyBusinessField(field)) ||
+    (declared !== undefined && declared !== kind) ||
+    (kind === 'person' && organizationNameEnding.test(fold(value).trim()));
+}
+
+/** In a promoted column, a different shape alone is not a reason to leave a value exposed. */
+export function privacyColumnCandidate(kind: Kind, value: string, offset: number, field?: string): PrivacyCandidate | undefined {
+  if (!columnSampleKey(value) || conflictsWithPrivacyColumn(kind, value, field)) return;
+  const start = offset + value.length - value.trimStart().length;
+  const end = offset + value.trimEnd().length;
+  return { kind, start, end, source: 'column' };
+}
+
+// Shape checks are evidence only alongside a declared field, or for a valid email.
+function compatiblePrivacyColumnValue(kind: Kind, value: string): boolean {
   const clean = fold(value).trim();
   if (/[\r\n\t]/.test(clean) || clean.length > 512) return false;
-  if (kind === 'person') return !/(?:公司|集团|银行|有限合伙|事务所|委员会|协会|学校|医院|分店|分行|工作室|大学|研究院|中心|队|部)$/u.test(clean) &&
+  if (kind === 'person') return !organizationNameEnding.test(clean) &&
     /^(?:\p{Script=Han}{2,8}(?:[·•]\p{Script=Han}{1,8}){0,3}|\p{L}{2,}(?:['’ -]\p{L}{1,}){1,4})$/u.test(clean);
   if (kind === 'phone') return /^(?:(?:\+?86|0086))?1[3-9]\d{9}$/.test(clean.replace(/[ -]/g, ''));
   if (kind === 'identity') return /^\d{17}[\dXx]$/.test(clean.replace(/[ -]/g, ''));
@@ -870,8 +910,7 @@ export function inferPrivacyColumnKind(cells: readonly ColumnEvidenceCell[], thr
   if (count / cells.length < threshold || !enabled.includes(kind)) return;
   // A run of identifier-shaped numbers is not proof of phone/account semantics.
   if (kind !== 'person' && kind !== 'email' && !cells.some(cell => columnPrivacyKind(cell.field) === kind)) return;
-  if (cells.some(cell => !compatiblePrivacyColumnValue(kind, cell.value) ||
-    (columnPrivacyKind(cell.field) !== undefined && columnPrivacyKind(cell.field) !== kind))) return;
+  if (cells.some(cell => conflictsWithPrivacyColumn(kind, cell.value, cell.field))) return;
   return kind;
 }
 
@@ -1082,13 +1121,13 @@ export function smartTextEligible(text: string) {
 // Align rule edits with NER offsets on the original text. Existing aliases from
 // earlier messages are not rule edits of the current leaf.
 function originalForMerge(text: string, lookup: (alias: string) => { raw: string; kind: Kind } | undefined) {
-  const rules: { start: number; end: number; alias: string; kind: Kind }[] = [];
+  const rules: PrivacyEdit[] = [];
   let delta = 0;
   const input = text.replace(tokenPattern, (alias: string, _kind: string, index: number) => {
     const value = lookup(alias);
     if (!value) return alias;
     const start = index + delta;
-    rules.push({ start, end: start + value.raw.length, alias, kind: value.kind });
+    rules.push({ start, end: start + value.raw.length, alias, kind: value.kind, source: 'rule' });
     delta += value.raw.length - alias.length;
     return value.raw;
   });
@@ -1099,13 +1138,16 @@ function originalForMerge(text: string, lookup: (alias: string) => { raw: string
 // remain visible; do not infer sensitivity from street syntax or surrounding words.
 const addressRegionHead = new RegExp(String.raw`^\s*${standalonePrefix}`, 'u');
 
-function checkedSmartSpans(text: string, spans: readonly SmartSpan[], maskAddress: boolean): SmartSpan[] {
-  if (!smartTextEligible(clientPrivacyNerInput(text))) return [];
+function checkPrivacyCandidates(text: string, candidates: readonly PrivacyCandidate[], maskAddress: boolean): PrivacyCandidate[] {
+  const eligibleForNer = smartTextEligible(clientPrivacyNerInput(text));
+  if (!eligibleForNer && !candidates.some(candidate => candidate.source === 'column')) return [];
   const code = smartCodeRanges(text);
   const view = fold(text);
-  const selected: SmartSpan[] = [];
+  const selected: PrivacyCandidate[] = [];
   const aliases = [...text.matchAll(tokenPattern)].map(m => [m.index!, m.index! + m[0].length]);
-  for (const [start, end, kind] of spans) {
+  for (const candidate of candidates) {
+    if (!eligibleForNer && candidate.source !== 'column') continue;
+    const { start, end, kind } = candidate;
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || end > text.length ||
         !kinds.includes(kind) || /[\uDC00-\uDFFF]/.test(text.charAt(start)) || /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) continue;
     if ((kind === 'address' && !maskAddress) || code.some(([left, right]) => start < right && left < end)) continue;
@@ -1115,23 +1157,61 @@ function checkedSmartSpans(text: string, spans: readonly SmartSpan[], maskAddres
     for (const [a, b] of aliases) {
       if (b <= cursor) continue;
       if (a >= end) break;
-      if (cursor < a) selected.push([cursor, a, kind]);
+      if (cursor < a) selected.push({ ...candidate, start: cursor, end: a });
       cursor = b;
     }
-    if (cursor < end) selected.push([cursor, end, kind]);
+    if (cursor < end) selected.push({ ...candidate, start: cursor });
   }
-  const merged: SmartSpan[] = [];
-  for (const span of selected.sort((a, b) => a[0] - b[0] || b[1] - a[1])) {
+  const merged: PrivacyCandidate[] = [];
+  for (const candidate of selected.sort((a, b) => a.start - b.start || b.end - a.end)) {
     const previous = merged.at(-1);
-    if (!previous || previous[1] <= span[0]) { merged.push(span); continue; }
-    const kind = span[2] === 'credential' ? 'credential' : previous[2];
-    merged[merged.length - 1] = [previous[0], Math.max(previous[1], span[1]), kind];
+    if (!previous || previous.end <= candidate.start) { merged.push(candidate); continue; }
+    const preferred = candidate.kind === 'credential' ? candidate : previous;
+    merged[merged.length - 1] = { kind: preferred.kind, source: preferred.source,
+      start: previous.start, end: Math.max(previous.end, candidate.end) };
   }
   return merged;
 }
 
+// Keep rule edits as the baseline during migration. New recognizers only supply candidates.
+function resolvePrivacyEdits(input: string, rules: readonly PrivacyEdit[], matches: readonly PrivacyMatch[],
+  enabled: ReadonlySet<Kind>, maskAddress: boolean, replace: (candidate: PrivacyCandidate, raw: string) => string,
+  onSupersede: (kind: Kind, count: number) => void): PrivacyEdit[] {
+  const edits = [...rules];
+  const candidates = matches.map(normalizePrivacyCandidate).filter(match => enabled.has(match.kind));
+  for (const candidate of checkPrivacyCandidates(input, candidates, maskAddress)) {
+    const { start, end, kind } = candidate;
+    const add = (left: number, right: number) => {
+      if (left >= right) return false;
+      const span = left === start && right === end ? candidate : { kind, source: candidate.source, start: left, end: right };
+      const raw = input.slice(left, right), alias = replace(span, raw);
+      if (alias === raw) return false;
+      edits.push({ ...span, alias });
+      return true;
+    };
+    const overlaps = edits.filter(edit => start < edit.end && edit.start < end).sort((a, b) => a.start - b.start);
+    if (overlaps.length && overlaps.every(edit => edit.kind === kind)) {
+      const left = Math.min(start, overlaps[0].start), right = Math.max(end, overlaps[overlaps.length - 1].end);
+      if (overlaps.length === 1 && left === overlaps[0].start && right === overlaps[0].end) continue;
+      if (add(left, right)) {
+        for (const edit of overlaps) edits.splice(edits.indexOf(edit), 1);
+        onSupersede(kind, overlaps.length);
+      }
+      continue;
+    }
+    // Preserve existing rule aliases and cover the remaining parts of the candidate.
+    let cursor = start;
+    for (const edit of overlaps) {
+      add(cursor, edit.start);
+      cursor = edit.end;
+    }
+    add(cursor, end);
+  }
+  return edits;
+}
+
 // Knowledge ingestion uses fixed labels, not the chat alias generator or reverse map.
-export function redactKnowledgeText(text: string, detected: readonly SmartSpan[], selected: readonly Kind[] = kinds.filter(kind => kind !== 'address'), replacement?: (kind: Kind, original: string) => string | undefined, fields?: readonly PrivacyFieldSpan[]) {
+export function redactKnowledgeText(text: string, detected: readonly PrivacyMatch[], selected: readonly Kind[] = kinds.filter(kind => kind !== 'address'), replacement?: (kind: Kind, original: string) => string | undefined, fields?: readonly PrivacyFieldSpan[]) {
   const plan = prepareGatewayPrivacyBody(JSON.stringify({ input: text }), undefined,
     { cache: new PrivacyProjectionCache(), protocol: 'responses', types: selected, sourceFields: fields && { text, fields } }, source => source === text ? detected : undefined);
   try {
@@ -1151,11 +1231,11 @@ export function redactKnowledgeText(text: string, detected: readonly SmartSpan[]
   } finally { plan.dispose(); }
 }
 
-type SmartLookup = (text: string, leaf?: PrivacyResultLeaf) => readonly SmartSpan[] | undefined;
+type CandidateLookup = PrivacyRecognizer<PrivacyResultLeaf> | ((text: string, leaf?: PrivacyResultLeaf) => readonly PrivacyMatch[] | undefined);
 type AliasFactory = (kind: Kind, raw: string) => string;
 
 export type PrivacyAliasLookup = (alias: string) => string | undefined;
-export function prepareGatewayPrivacyBody(original: string, scope?: PrivacyTaskScope, options?: IncrementalOptions, smart?: SmartLookup, aliasFor?: AliasFactory, lookup?: PrivacyAliasLookup, fieldLookup?: PrivacyFieldLookup) {
+export function prepareGatewayPrivacyBody(original: string, scope?: PrivacyTaskScope, options?: IncrementalOptions, smart?: CandidateLookup, aliasFor?: AliasFactory, lookup?: PrivacyAliasLookup, fieldLookup?: PrivacyFieldLookup) {
   const projected = projectBody(original, scope, options, smart, aliasFor, undefined, undefined, undefined, undefined, lookup, fieldLookup);
   if ((!options && !smart) || (!projected.incremental.retry && !projected.fallback)) return projected;
   // Bad model output or a cache failure must not bypass the deterministic rules.
@@ -1165,7 +1245,7 @@ export function prepareGatewayPrivacyBody(original: string, scope?: PrivacyTaskS
   return full;
 }
 
-function projectBody(original: string, scope?: PrivacyTaskScope, options?: IncrementalOptions, smart?: SmartLookup,
+function projectBody(original: string, scope?: PrivacyTaskScope, options?: IncrementalOptions, smart?: CandidateLookup,
   aliasFor?: AliasFactory, maskAddress = options?.maskAddress !== false, maskTools = options?.maskTools !== false,
   selected = options?.types, staticPromptSections = options?.staticPromptSections, lookup?: PrivacyAliasLookup, fieldLookup?: PrivacyFieldLookup,
   sourceFields = options?.sourceFields) {
@@ -2036,35 +2116,10 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
     );
     if (smart) visitClientPrivacyText(projected, (text, _source, leaf) => {
       const { input, rules } = originalForMerge(text, alias => values.get(alias));
-      const candidates = smart(input, leaf)?.filter(([, , kind]) => enabled.has(kind));
+      const candidates = smart(input, leaf);
       if (!candidates?.length) return text;
-      const edits = [...rules];
-      function addSmartEdit(start: number, end: number, kind: Kind) {
-        if (start >= end) return false;
-        const raw = input.slice(start, end), alias = token(kind, raw);
-        if (alias === raw) return false;
-        edits.push({ start, end, alias, kind });
-        return true;
-      }
-      for (const [start, end, kind] of checkedSmartSpans(input, candidates, maskAddress)) {
-        const overlaps = edits.filter(edit => start < edit.end && edit.start < end).sort((a, b) => a.start - b.start);
-        if (overlaps.length && overlaps.every(edit => edit.kind === kind)) {
-          const left = Math.min(start, overlaps[0].start), right = Math.max(end, overlaps[overlaps.length - 1].end);
-          if (overlaps.length === 1 && left === overlaps[0].start && right === overlaps[0].end) continue;
-          if (addSmartEdit(left, right, kind)) {
-            for (const edit of overlaps) edits.splice(edits.indexOf(edit), 1);
-            masked[kind] -= overlaps.length;
-          }
-          continue;
-        }
-        // Preserve existing rule aliases, but still mask every uncovered part of the NER span.
-        let cursor = start;
-        for (const rule of overlaps) {
-          addSmartEdit(cursor, rule.start, kind);
-          cursor = rule.end;
-        }
-        addSmartEdit(cursor, end, kind);
-      }
+      const edits = resolvePrivacyEdits(input, rules, candidates, enabled, maskAddress,
+        ({ kind }, raw) => token(kind, raw), (kind, count) => { masked[kind] -= count; });
       if (!edits.length) return text;
       let cursor = 0, maskedText = '';
       for (const { start, end, alias } of edits.sort((a, b) => a.start - b.start)) {
