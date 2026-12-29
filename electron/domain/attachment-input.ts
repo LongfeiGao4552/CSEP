@@ -19,6 +19,9 @@ export interface ResolvedAttachmentInput {
   /** Host-only binding from a trusted native file selection or drop; never a media or upload grant. */
   originalFile?: BoundOriginalFile
   extractedText?: string
+  /** Local offsets into extractedText, not a model-facing contract. */
+  privacyFields?: readonly import('./privacy-fields').PrivacyFieldSpan[]
+  privacyScanRanges?: readonly import('./privacy-fields').PrivacyTextRange[]
   extractionStatus: string
   extractionWarnings?: readonly string[]
 }
@@ -41,8 +44,13 @@ export interface AttachmentInputPort {
   resolvePlannerMaterials(scope: TaskOwnerScope, refs: readonly AttachmentRef[]): Promise<PlannerAttachmentMaterial[]>
 }
 
+export interface ConversationAttachmentList {
+  files: ReadonlyArray<{ attachmentId: string; name: string; mediaType: string; messageNumber: number; imageNumber?: number; xlsxAnalysis?: true; pdfVisual?: true }>
+  nextOffset: number | null
+}
+
 export interface ConversationAttachmentReader {
-  list(offset: number): { files: ReadonlyArray<{ attachmentId: string; name: string; mediaType: string; messageNumber: number; imageNumber?: number; xlsxAnalysis?: true; pdfVisual?: true }>; nextOffset: number | null }
+  list(offset: number, signal?: AbortSignal): ConversationAttachmentList
   pdfPage?(attachmentId: string, page: number, signal?: AbortSignal): Promise<PdfPageResult>
   xlsx?(attachmentId: string, query: XlsxQuery, signal?: AbortSignal): Promise<XlsxResult>
   read(attachmentId: string, offset: number, signal?: AbortSignal): Promise<{

@@ -2,7 +2,10 @@ import { protocol } from 'electron'
 import type { ResultFileService } from '../service/result-file-service'
 
 export function registerResultFileScheme(): void {
-  protocol.registerSchemesAsPrivileged([{ scheme: 'sep-result', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } }])
+  protocol.registerSchemesAsPrivileged([
+    { scheme: 'sep-result', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } },
+    { scheme: 'sep-privacy-preview', privileges: { standard: true, secure: true } },
+  ])
 }
 
 export function installResultFileProtocol(service: Pick<ResultFileService, 'handle'>): () => void {

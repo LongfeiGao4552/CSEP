@@ -595,6 +595,30 @@ test('external files and directory listings retain path protections', async t =>
   }
 })
 
+test('scheduled file tools read external files across all presets and distinguish missing workspace paths', async t => {
+  const { root, workspaceDir, config } = await fixture(t)
+  const input = join(root, 'scheduled-input.txt')
+  const denied = join(root, 'denied.txt')
+  await writeFile(input, 'scheduled external input')
+  await writeFile(denied, 'denied input')
+  for (const preset of ['read-only', 'workspace-edit', 'full-local'] as const) {
+    const policy = runtimeFileToolPolicy(effectivePermissionPolicy({ preset, deniedPaths: [denied] }), workspaceDir,
+      { unattended: true, scheduledFullFileAccess: preset === 'full-local' })
+    const [read, ls, find, grep] = managedReadTools({ ...config, toolPolicy: policy })
+    assert.equal(evaluateToolCall('read', { path: input }, policy).allowed, true, preset)
+    const result = await read.execute('call', { path: input }, undefined, undefined, {} as never)
+    assert.match(JSON.stringify(result.content), /scheduled external input/)
+    assert.equal(evaluateToolCall('read', { path: denied }, policy).reason, 'path-not-allowed')
+    if (preset !== 'full-local') assert.equal(evaluateToolCall('write', { path: input }, policy).allowed, false, preset)
+    for (const [tool, args] of [[ls, { path: 'outputs' }], [find, { path: 'outputs', pattern: '*.txt' }],
+      [grep, { path: 'outputs', pattern: 'input' }]] as const) {
+      assert.equal(evaluateToolCall(tool.name, args, policy).allowed, true, tool.name)
+      await assert.rejects(tool.execute('call', args, undefined, undefined, {} as never), /Path not found/)
+    }
+    assert.equal(evaluateToolCall('ls', { path: '../outputs' }, policy).allowed, false)
+  }
+})
+
 test('managed recursive search omits protected matches', async t => {
   const { workspaceDir, config } = await fixture(t)
   await writeFile(join(workspaceDir, '.env'), 'test-token hidden')

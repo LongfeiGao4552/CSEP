@@ -8,14 +8,16 @@ import { formatScheduleReceiptTime } from '../../src/shared/scheduled-creation'
 import { scheduleApprovalTime, scheduleRecurrenceLabel } from '../../src/shared/schedule-approval-message'
 import { describeScheduledWechatDelivery, scheduledWechatDeliveryPreview } from '../../src/shared/scheduled-wechat-delivery'
 import { defaultScheduledPermissions, hasScheduledFullFileAccess, mentionsCountedScheduledClientImages, retiredScheduledExecutionMessage, scheduleInputSchema, type ScheduleInput, type ScheduledDefinition, type ScheduledOccurrence, type ScheduledSnapshot, type ScheduledWorkPlan } from '../../src/shared/scheduled-tasks'
-import { redactModelTraceText, redactText } from '../common/redact'
+import { redactModelTraceText, redactText, redactValue } from '../common/redact'
+import type { RunXlsxQuery } from '../domain/xlsx-analysis'
+import { isSpreadsheetFormat } from '../../src/shared/document-formats'
 import { AppError } from '../errors/app-error'
 import { toEnvelope } from '../errors/error-mapper'
 import type { ScheduledTaskService } from '../service/scheduled-task-service'
 import type { ScheduledCreationService } from '../service/scheduled-creation-service'
 
 export interface ScheduleManagementServices {
-  service: Pick<ScheduledTaskService, 'list' | 'updateConversationSchedule' | 'pause' | 'plan' | 'confirm' | 'interpretTime' | 'workSource' | 'create' | 'createAndEnable' | 'edit' | 'createFromWork' | 'editFromWork' | 'check' | 'cancel' | 'resume' | 'runScheduledTaskNow' | 'rerunScheduledRun'>
+  service: Pick<ScheduledTaskService, 'list' | 'readRunResult' | 'readRunOutput' | 'readRunResultFile' | 'updateConversationSchedule' | 'pause' | 'plan' | 'confirm' | 'interpretTime' | 'workSource' | 'create' | 'createAndEnable' | 'edit' | 'createFromWork' | 'editFromWork' | 'check' | 'cancel' | 'resume' | 'runScheduledTaskNow' | 'rerunScheduledRun'>
   creations?: Pick<ScheduledCreationService, 'cancel' | 'deleteRecord'>
 }
 
@@ -26,6 +28,7 @@ interface Options extends ScheduleManagementServices {
   isCurrent(): boolean
   conversationIds(): Promise<ReadonlySet<string>>
   hasUncreatedConversationSchedule?: boolean
+  readReports?: { spreadsheet?: RunXlsxQuery }
   listWechatResults?: (run: ScheduledOccurrence) => Promise<ReadonlyArray<{ scheduledResultId: string; name: string; size: number }>>
   approve(tool: ScheduleManagementRequest['tool'], input: ScheduleManagementApproval): Promise<boolean>
   approveAction?(tool: ScheduleManagementRequest['tool'], input: ScheduleActionApproval): Promise<boolean>
@@ -233,6 +236,29 @@ async function executeAction(options: Options, request: ScheduleManagementReques
   }
   if (request.tool === SCHEDULE_QUERY_TOOL) {
     const input = request.input
+    if (input.view === 'run_output') {
+      if (!options.readReports) throw new AppError('INVALID_STATE', { message: '当前会话无法读取定时执行正文。' })
+      const result = await service.readRunOutput(input.runId, input.nodeId, input.offset ?? 0, signal)
+      guard()
+      return ok(result)
+    }
+    if (input.view === 'run_file') {
+      if (!options.readReports) throw new AppError('INVALID_STATE', { message: '当前会话无法读取定时报表明细。' })
+      const file = await service.readRunResultFile(input.runId, input.nodeId, input.deliverableId, signal)
+      guard()
+      const source = { runId: input.runId, nodeId: input.nodeId, deliverableId: input.deliverableId, name: file.name }
+      if (isSpreadsheetFormat(file.format)) {
+        const analyze = options.readReports.spreadsheet
+        if (!analyze) throw new AppError('INVALID_STATE', { message: '当前会话无法读取电子表格。' })
+        const analysis = await analyze(file.bytes, input.spreadsheetRange
+          ? { operation: 'xlsx_read_range', ...input.spreadsheetRange } : { operation: 'xlsx_inspect' }, signal, file.format)
+        guard()
+        return ok({ source, spreadsheet: redactValue(analysis, 0, '', { maxDepth: 10, maxArrayLength: 120 }) })
+      }
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(file.bytes)
+      const limit = 12_000
+      return ok({ source, text: safeText(text, limit), truncated: text.length > limit })
+    }
     const snapshot = await list()
     if (input.view === 'tasks') {
       const search = input.search?.toLocaleLowerCase()
@@ -252,13 +278,24 @@ async function executeAction(options: Options, request: ScheduleManagementReques
       const run = snapshot.occurrences.find(value => value.id === input.runId)
       if (!run) throw new AppError('NOT_FOUND')
       const results = options.listWechatResults && run.status === 'completed' ? await options.listWechatResults(run) : undefined
+      const runResult = options.readReports && terminalScheduledRuns.has(run.status) ? await service.readRunResult(run.id, signal) : undefined
       guard()
-      return ok({ ...runView(run, true), ...(results ? { results } : {}) })
+      return ok({ ...runView(run, true), ...(runResult ? { runResult } : {}), ...(results ? { results } : {}) })
     }
     const item = await lookup(input.target, snapshot, true)
     if ('status' in item) return item
-    if (input.view === 'runs') return ok({ operationMeaning, ...pageOf(snapshot.occurrences.filter(run => run.definitionId === item.id)
-      .sort((a, b) => b.scheduledAt - a.scheduledAt || a.id.localeCompare(b.id)), input, run => runView(run)) })
+    if (input.view === 'runs') {
+      const { period } = input
+      const matches = snapshot.occurrences.filter(run => {
+        if (run.definitionId !== item.id) return false
+        if (!period) return true
+        const { startedAt, resolvedDataRange } = run
+        return period.field === 'startedAt' ? startedAt !== null && startedAt >= period.from && startedAt < period.until
+          : !!resolvedDataRange && resolvedDataRange.from < period.until && period.from < resolvedDataRange.until
+      })
+      return ok({ operationMeaning, ...pageOf(matches.sort((a, b) => b.scheduledAt - a.scheduledAt || a.id.localeCompare(b.id)), input,
+        run => ({ ...runView(run), startedAt: run.startedAt, dataRange: run.resolvedDataRange ?? null })) })
+    }
     return ok({ ...taskView(item), ...scheduledTaskState(item, snapshot.occurrences.filter(run => run.definitionId === item.id)),
       mode: item.input.mode ?? 'employee', modelId: safeText(item.input.modelId ?? ''), subscriptionId: item.input.subscriptionId,
       copiedFromWork: item.plan?.kind === 'arrangement' && !!item.plan.source,

@@ -235,6 +235,7 @@ export const INVOKE_CHANNELS = {
   WINDOW_SET_THEME: 'window:set-theme',
   WINDOW_RENDER_FAILURE: 'window:render-failure',
   WINDOW_CLOSE: 'window:close-command',
+  CLIENT_PRIVACY: 'privacy:local-settings',
   WINDOW_PASTE_INTO_FOCUSED_EDITOR: 'window:paste-into-focused-editor',
 } as const
 

@@ -8,6 +8,7 @@ import type { ConnectorCommandResult, ScheduledToolExecution } from '../domain/c
 import { ConnectorInputError } from '../domain/connectors'
 import { scheduledWechatFileTargets, scheduledWechatItemKey, type ScheduledWechatItem } from '../domain/scheduled-wechat-delivery'
 import { WECHAT_SEND_TOOL } from '../../src/shared/wechat-connector'
+import { scheduledMetricsFrom, scheduledValueAtPath } from '../domain/scheduled-metrics'
 export { scheduledFilePublicationTool }
 
 export function scheduledEffectsAuthorized(run: ScheduledOccurrence, definition: ScheduledDefinition | undefined): boolean {
@@ -78,11 +79,8 @@ function reasonForResult(result: ConnectorCommandResult): ScheduledOperation['re
 
 type Condition = NonNullable<Extract<ScheduledCompletionRequirement, { kind: 'action' }>['when']>
 
-function evaluateCondition(data: unknown, condition: Condition): boolean | undefined {
-  for (const part of condition.path) {
-    if (!data || typeof data !== 'object' || !Object.hasOwn(data, part)) return
-    data = (data as Record<string, unknown>)[part]
-  }
+function evaluateCondition(input: unknown, condition: Condition): boolean | undefined {
+  const data = scheduledValueAtPath(input, condition.path)
   const { operator, value } = condition
   if (typeof data !== typeof value || (typeof data === 'object' && data !== null)) return
   if (operator === 'eq' || operator === 'ne') return operator === 'eq' ? data === value : data !== value
@@ -176,6 +174,11 @@ export class ScheduledOperations {
       const requirements = run.plan?.completionRequirements ?? []
       const queries = requirements.filter(item => item.kind === 'query' && item.tool === tool && (!item.action || item.action === action))
       if (!queries.length) return
+      const metricQuery = queries.length === 1 && queries[0].kind === 'query' ? queries[0] : undefined
+      const attemptId = metricQuery?.metrics?.length ? run.attempts.at(-1)?.id : undefined
+      if (attemptId && run.metrics) {
+        run.metrics = run.metrics.filter(metric => metric.attemptId !== attemptId || metric.source.kind !== 'query' || metric.source.queryId !== metricQuery?.id)
+      }
       if (result.isError || result.notExecuted || result.executionUncertain || result.connectorFailure || !result.text.trim()) {
         if (run.queryEvidence) run.queryEvidence = run.queryEvidence.filter(entry => !queries.some(query => query.id === entry.id))
         return
@@ -190,6 +193,11 @@ export class ScheduledOperations {
         const met = evaluateCondition(json, item.when)
         return met === undefined ? [] : [{ actionId: item.id, met }]
       })
+      if (metricQuery) {
+        const metrics = scheduledMetricsFrom(metricQuery.metrics ?? [], json, attemptId,
+          { kind: 'query', queryId: metricQuery.id, evidenceKey: key })
+        if (metrics.length) run.metrics = [...(run.metrics ?? []), ...metrics].slice(-64)
+      }
       run.queryEvidence = [...evidence.filter(entry => entry.id !== query.id), { id: query.id, key, conditions }]
     }
     const recordQuery: NonNullable<ScheduledToolExecution['recordQuery']> = async (tool, action, result, signal) => {

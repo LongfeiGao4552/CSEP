@@ -107,6 +107,7 @@ export interface TaskRuntimeOptions {
   connectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../domain/connectors').ConnectorBinding | undefined>
   connectorBindingFor?: (id: import('../../src/shared/connectors').ConnectorId, owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../domain/connectors').ConnectorBinding | undefined>
   customMcpBinding?: (owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../../src/shared/custom-mcp').CustomMcpRuntimeBinding | undefined>
+  takeConversationMcp?: ConversationExecutorOptions['takeConversationMcp']
   scheduledConnectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope, entry: ScheduledConnectorEntry, signal: AbortSignal) => Promise<ConnectorBinding>
   scheduledConnectorTools?: (owner: import('../data/scope-path').TaskOwnerScope, catalog: ScheduledConnectorCatalog) => Promise<ScheduledConnectorCatalog>
   onConversationSettled?: (taskId: string, runId: string, owner: { memberId: string; enterpriseId: string }, wechat?: true) => Promise<void>
@@ -365,6 +366,7 @@ export class TaskRuntime {
       media: this.media,
       video: options.conversationVideo ?? this.video,
       conversationMedia: options.conversationMedia,
+      takeConversationMcp: options.takeConversationMcp,
       submitConversationSchedule: options.submitConversationSchedule,
       hasConversationScheduleDrafts: options.hasConversationScheduleDrafts,
       scheduledTaskManagement: options.scheduledTaskManagement,

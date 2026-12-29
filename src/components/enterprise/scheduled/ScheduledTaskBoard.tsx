@@ -23,7 +23,7 @@ type Filter = typeof filters[number][0]
 
 function inFilter({ status }: ScheduledTaskEntry, filter: Filter) {
   switch (filter) {
-    case 'all': return status.group !== 'history'
+    case 'all': return status.state !== 'deleted'
     case 'enabled': return status.group === 'enabled'
     case 'paused': return status.state === 'paused' || status.state === 'ended'
     case 'deleted': return status.state === 'deleted'

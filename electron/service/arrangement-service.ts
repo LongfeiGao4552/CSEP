@@ -53,6 +53,7 @@ import { WriteChain } from '../data/write-chain'
 import { listArrangementOutputFiles } from '../data/arrangement-output-files'
 import type { ArrangementDiscussionExecution } from '../domain/arrangement-discussion-context'
 import type { ScheduledFollowup } from '../../src/shared/scheduled-output-requirements'
+import type { ConversationMcpDrafts } from './conversation-mcp-drafts'
 
 type StartedArrangement = { plan: WorkPlan; execution: { id: string; status: 'queued' | 'running' } }
 
@@ -87,6 +88,7 @@ export interface ArrangementServiceDependencies {
   attachments?: AttachmentService
   confirmations?: import('../data/arrangement-confirmation-store').ArrangementConfirmationStorePort
   conversationQueue?: Pick<import('./conversation-queue-service').ConversationQueueService, 'scheduleInitial'>
+  conversationMcpDrafts?: Pick<ConversationMcpDrafts, 'prepare'>
 }
 
 export interface ArrangementContext {
@@ -469,7 +471,8 @@ export class ArrangementService {
     if (!result) return null
     const { checkpoint, media, outputFiles } = result
     return { status: checkpoint?.state.status ?? null, media, outputFiles,
-      nodes: checkpoint?.state.nodes.map(node => ({ nodeId: node.nodeId, status: node.status, finalFiles: node.delivery?.finalFiles ?? [] })) ?? [] }
+      nodes: checkpoint?.state.nodes.map(node => ({ nodeId: node.nodeId, status: node.status, error: node.error,
+        finalFiles: node.delivery?.finalFiles ?? [] })) ?? [] }
   }
 
   private async readExecutionEvidence(taskId: string, discussionPlanHash?: string) {
@@ -555,12 +558,15 @@ export class ArrangementService {
     if (input.attachmentCandidates?.length && (!input.attachmentSessionId || !this.deps.attachments)) throw new AppError('INVALID_ARGUMENT', { message: '附件需要有效的导入会话。' })
     const scope = requireScope(this.deps.scope)
     const generation = this.generation
-    const draft = await this.deps.drafts.create(scope, input)
+    const mcp = input.mode === 'conversation' ? this.deps.conversationMcpDrafts?.prepare(scope, input.goal) : undefined
+    const draft = await this.deps.drafts.create(scope, mcp && mcp.prompt !== input.goal
+      ? { ...input, title: '自定义 MCP 配置', goal: mcp.prompt } : input)
     this.assertPlanningScope(scope, generation)
     if (input.attachmentCandidates?.length && input.attachmentSessionId && this.deps.attachments) {
       await this.deps.attachments.claimDraft(input.attachmentSessionId, draft.id, draft.revision, input.attachmentCandidates.map(item => item.attachment))
     }
     this.assertPlanningScope(scope, generation)
+    mcp?.stage({ initialDraftId: draft.id })
     this.notifyPlanningRecord(draft)
     return draft
   }
@@ -1383,7 +1389,7 @@ export class ArrangementService {
     }
     const source = await this.deps.scheduledFollowupSource?.(sourceTaskId)
     checkScope()
-    if (!source) throw new AppError('NOT_FOUND', { message: '未找到已完成的定时执行。' })
+    if (!source) throw new AppError('NOT_FOUND', { message: '未找到可追问的定时执行记录。' })
     const tasks = await this.deps.taskManager.getAllTasks()
     for (const task of tasks) {
       if (task.scheduledFollowup?.taskId !== sourceTaskId) continue

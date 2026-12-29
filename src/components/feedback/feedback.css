@@ -78,6 +78,44 @@ dialog[data-feedback-host]::backdrop { background: transparent !important; }
 .feedback-review .feedback-actions .feedback-cancel { border-color: transparent; background: transparent; color: var(--feedback-review-muted); }
 .feedback-review .feedback-actions .feedback-cancel:hover:not(:disabled) { background: var(--feedback-review-line); }
 
+.client-privacy-toast-slot {
+  position: fixed;
+  inset-block-start: calc(var(--window-chrome-height, 44px) + 16px);
+  inset-inline-end: 16px;
+  max-inline-size: min(23rem, calc(100vw - 32px));
+  z-index: 1200;
+  color-scheme: light;
+  pointer-events: none;
+}
+:is(:root[data-theme='dark'], :root:has(.ent-shell.dark)) .client-privacy-toast-slot { color-scheme: dark; }
+.client-privacy-toast {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid light-dark(#e5e1e4, #40404b);
+  border-radius: 12px;
+  background: light-dark(#fbfafb, #262630);
+  color: light-dark(#38343d, #e6e3eb);
+  box-shadow: 0 8px 24px light-dark(#251b251a, #12101670);
+  line-height: 1.5;
+  animation: client-privacy-appear 150ms ease-out both;
+}
+.client-privacy-toast-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  block-size: 32px;
+  border-radius: 8px;
+  background: light-dark(#e8f2ed, #30413d);
+  color: light-dark(#386a5e, #9fd7c7);
+}
+.client-privacy-toast-copy { display: grid; min-inline-size: 0; overflow-wrap: anywhere; }
+.client-privacy-toast-copy strong { font-size: 14px; font-weight: 600; }
+.client-privacy-toast-copy > span { font-size: 12px; color: light-dark(#615a66, #c6bfce); }
+@keyframes client-privacy-appear { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) { .client-privacy-toast { animation: none; } }
+
 @media (max-width: 540px) {
   .feedback-dialog.feedback-review { --feedback-review-pad: 16px; }
   .feedback-review-body { display: block; overflow-y: auto; }

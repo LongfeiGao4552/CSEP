@@ -2,7 +2,7 @@
 
 import {
   AlertTriangle, CheckCircle2, ChevronDown, Cloud, Copy, ExternalLink, FileOutput, History, Inbox, Info, LoaderCircle, MessageCircle,
-  Monitor, PanelRight, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
+  Monitor, PanelRight, PanelRightOpen, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Empty, StepStateChip } from '../../components/enterprise/atoms';
@@ -35,6 +35,7 @@ import { ScheduledRunTimepoints } from '../../components/enterprise/scheduled/Sc
 import { ScheduledTaskConfiguration } from '../../components/enterprise/scheduled/ScheduledTaskConfiguration';
 import { scheduledFollowupConversation, scheduledFollowupFilePermission, scheduledHistoryRoute, scheduledNotice, scheduledResultFiles, scheduledRunPresentation, scheduledTaskRuns, scheduleTime, TERMINAL_RUNS } from '../../features/enterprise/scheduled-task-model';
 import type { ScheduledOccurrence } from '../../shared/scheduled-tasks';
+import { canDiscussScheduledRun } from '../../shared/scheduled-task-state';
 import type { EnterpriseWorkspace } from '../../features/enterprise/useEnterpriseWorkspace';
 import type { SiliconEmployee, WorkActivity, WorkItem } from '../../features/enterprise/types';
 import { currentWorkOperation, processActivityLabel } from '../../features/enterprise/work-process';
@@ -148,12 +149,13 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
   const schedule = useScheduledTasks(undefined, workspace.attachmentScopeKey, !!(origin || work.scheduledFollowup));
   const scheduledRun = origin ? schedule.data?.occurrences.find(item => item.id === origin.occurrenceId && item.definitionId === origin.definitionId && item.taskId === work.id) : undefined;
   const scheduledPresentation = scheduledRun && scheduledRunPresentation(scheduledRun);
-  const linkedConversation = origin && (!scheduledRun || scheduledRun.status === 'completed')
+  const canDiscussRun = scheduledRun ? canDiscussScheduledRun(scheduledRun.status) : false;
+  const linkedConversation = origin && (!scheduledRun || canDiscussRun)
     ? scheduledFollowupConversation(work, workspace.works) : undefined;
   const followup = linkedConversation?.workType.state === 'resolved' && linkedConversation.workType.kind === 'conversation'
     ? linkedConversation : undefined;
   const followupFiles = scheduledRun?.status === 'completed' ? scheduledResultFiles(work) : [];
-  const canDiscussResult = Boolean(linkedConversation || scheduledRun?.status === 'completed');
+  const showScheduledDiscussion = canDiscussRun || !!linkedConversation;
   const linkedId = origin?.definitionId ?? work.scheduledFollowup?.definitionId;
   const definition = schedule.data?.definitions.find(item => item.id === linkedId);
   const rerunDisabled = !definition || definition.deleted;
@@ -278,11 +280,13 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
       </span>
     ),
   };
+  const pinScheduledToolbar = !isConversation && !!origin && showScheduledDiscussion;
+  const scheduledActions = origin && <ScheduledFollowupSource source={{ ...origin, taskId: work.id }}
+    workspace={workspace} schedule={schedule} showIdentity={false} />;
   const transcript = !isConversation && <ArrangementTranscript work={displayWork} employees={workspace.employees} scopeKey={workspace.attachmentScopeKey}
-    scheduledStatus={scheduledStatus} onScheduledHistory={scheduledIssue || canDiscussResult ? undefined : openScheduledHistory}
-    scheduledActions={canDiscussResult && origin && <ScheduledFollowupSource source={{ ...origin, taskId: work.id }}
-      workspace={workspace} schedule={schedule} showIdentity={false} />}
-    embedded={(!origin && !work.isActive) || canDiscussResult} busy={workspace.busy} onStop={workspace.stopWork} onResults={() => openInspector('results')} />;
+    scheduledStatus={scheduledStatus} scheduledActions={pinScheduledToolbar ? undefined : scheduledActions}
+    showToolbar={!pinScheduledToolbar}
+    embedded={(!origin && !work.isActive) || showScheduledDiscussion} busy={workspace.busy} onStop={workspace.stopWork} onResults={() => openInspector('results')} />;
   const runRecord = <div className="ent-scheduled-run-record">{transcript}</div>;
   const showRunHistory = Boolean(origin && !isConversation);
   const runHistoryVisible = showRunHistory && historyOpen && !(browserOpen && browser.expanded) && !virtualDesktopOpen;
@@ -334,7 +338,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
                   return;
                 }
                 setHistoryOpen(open => !open);
-              }}><History size={16} aria-hidden /></button>
+              }}><PanelRightOpen size={16} aria-hidden /></button>
           </IconHint>}
         </div>
       </div>
@@ -374,6 +378,10 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
       <div className={`ent-wk-detail${runHistoryVisible ? ' ent-wk-detail-with-run-history' : ''}`}>
         {/* 主轴：两种工作类型都以内容为主体，内部滚动 */}
         <div className="ent-wk-detail-main" hidden={(browserOpen && browser.expanded) || (virtualDesktopOpen && virtualDesktop.expanded)}>
+          {pinScheduledToolbar && <div className="ent-transcript-toolbar">
+            <div className="ent-transcript-running"><span role="status">{scheduledStatus}</span></div>
+            {scheduledActions}
+          </div>}
           {!origin && !work.fromWechat && <NeedsYou work={work} workspace={workspace} mediaRetryState={isConversation ? mediaSummary.retryState : 'clear'} conversationSkipped={conversationSkipped} conversationSwitching={isConversation && conversationSwitching} onViewResults={() => openInspector('results')} />}
           {!origin && !isConversation && <InlineFileApproval taskId={work.id} />}
           {!origin && work.kind === 'flow' ? <FailedNodeActions work={work} busy={workspace.busy} onRetry={workspace.retryWork} /> : null}
@@ -399,7 +407,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
                 <VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />
               </>} />
           </section> : !origin ? (work.isActive ? transcript : <ArrangementDiscussion work={work} workspace={workspace} execution={transcript} />)
-            : canDiscussResult ? <section className="ent-chat-panel ent-execution-chat ent-scheduled-chat" aria-label="本次定时执行的对话">
+            : showScheduledDiscussion ? <section className="ent-chat-panel ent-execution-chat ent-scheduled-chat" aria-label="本次定时执行的对话">
             {followup ? <WorkConversation key={followup.id} rerunDisabled={rerunDisabled} followupPermission={followupPermission} work={followup} workspace={workspace} addFileRef={addToConversation}
               mediaRetryState={mediaSummary.retryState} onSkippedChange={setConversationSkipped} onSwitchingChange={setConversationSwitching} beforeMessages={runRecord}
               beforeComposer={<>

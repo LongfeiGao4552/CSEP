@@ -26,10 +26,13 @@ const isLegacyReview = (run: ScheduledOccurrence) => run.status === 'review' || 
 const convertLegacyIssue = (issue: ScheduledIssue): ScheduledIssue => ({ code: issue.code,
   message: issue.code === interactionUnavailable.code ? interactionUnavailable.message : executionUncertain.message,
   action: 'fail', outcomeUncertain: true })
+type ScheduledInspectionEvidence = Pick<ScheduledOccurrence, 'contentEvidence' | 'metrics'>
+type ScheduledInspection = { evidence: ScheduledInspectionEvidence; attemptId?: string }
+
 export interface ScheduledRunnerPort {
   prepare(run: ScheduledOccurrence, guard: () => void): Promise<void>
   launch(run: ScheduledOccurrence, guard: () => void, remainingScheduledTime: () => number): Promise<void>
-  inspect(run: ScheduledOccurrence): Promise<{ state: 'pending' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'interrupted' | 'missing'; error?: ScheduledIssue; contentEvidence?: ScheduledOccurrence['contentEvidence'] }>
+  inspect(run: ScheduledOccurrence): Promise<{ state: 'pending' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'interrupted' | 'missing'; error?: ScheduledIssue } & ScheduledInspectionEvidence>
   cancel(run: ScheduledOccurrence): Promise<void>
   conflicts?(left: ScheduledOccurrence, right: ScheduledOccurrence): Promise<boolean>
   hasActiveExecution?(run: ScheduledOccurrence): Promise<boolean>
@@ -92,10 +95,11 @@ export class ScheduledDispatcher {
         })
         if (run.status === 'launching') {
           const result = await this.runner.inspect(run)
-          if (result.state === 'completed') await this.finish(scope, run.id, 'completed', result.error?.action === 'warn' ? result.error : undefined, result.contentEvidence)
-          else if (result.state === 'failed') await this.finish(scope, run.id, run.stopReason ?? 'failed', result.error, result.contentEvidence)
+          const inspection = { evidence: result, attemptId: run.attempts.at(-1)?.id }
+          if (result.state === 'completed') await this.finish(scope, run.id, 'completed', result.error?.action === 'warn' ? result.error : undefined, inspection)
+          else if (result.state === 'failed') await this.finish(scope, run.id, run.stopReason ?? 'failed', result.error, inspection)
           else if (result.state === 'waiting_approval') await this.stopForInteraction(scope, run)
-          else await this.failUncertain(scope, run.id, result.error)
+          else await this.failUncertain(scope, run.id, result.error, inspection)
         } else await this.reconcile(scope, run)
       }
     }
@@ -280,12 +284,13 @@ export class ScheduledDispatcher {
   private async reconcile(scope: TaskOwnerScope, run: ScheduledOccurrence): Promise<void> {
     const result = await this.runner.inspect(run)
     this.assertScope(scope)
+    const inspection = { evidence: result, attemptId: run.attempts.at(-1)?.id }
     if (result.state === 'completed') {
-      await this.finish(scope, run.id, run.stopReason ?? 'completed', !run.stopReason && result.error?.action === 'warn' ? result.error : undefined, result.contentEvidence)
+      await this.finish(scope, run.id, run.stopReason ?? 'completed', !run.stopReason && result.error?.action === 'warn' ? result.error : undefined, inspection)
     } else if (result.state === 'failed') {
-      await this.finish(scope, run.id, run.stopReason ?? 'failed', result.error, result.contentEvidence)
+      await this.finish(scope, run.id, run.stopReason ?? 'failed', result.error, inspection)
     } else if (result.state === 'interrupted' || result.state === 'missing') {
-      await this.failUncertain(scope, run.id, result.error)
+      await this.failUncertain(scope, run.id, result.error, inspection)
     } else if (result.state === 'waiting_approval' && run.status !== 'cancelling') {
       await this.stopForInteraction(scope, run)
     } else if (run.status === 'cancelling') {
@@ -316,9 +321,24 @@ export class ScheduledDispatcher {
       attempt.status = 'interrupted'; attempt.finishedAt = finishedAt; attempt.error = run.error
     }
   }
-  private async failUncertain(scope: TaskOwnerScope, id: string, issue: ScheduledIssue = executionUncertain): Promise<void> {
+  private acceptInspection(item: ScheduledOccurrence, inspection?: ScheduledInspection): boolean {
+    const attempt = item.attempts.at(-1)
+    if (inspection && inspection.attemptId !== attempt?.id) return false
+    if (inspection && !item.stopReason) {
+      const evidence = scheduledContentEvidenceSchema.parse(inspection.evidence.contentEvidence)
+      if (evidence?.length) item.contentEvidence = evidence
+      const metrics = inspection.evidence.metrics
+      if (attempt && metrics?.length) {
+        const previous = item.metrics?.filter(metric => metric.attemptId !== attempt.id || metric.source.kind !== 'report') ?? []
+        item.metrics = [...previous, ...metrics].slice(-64)
+      }
+    }
+    return true
+  }
+  private async failUncertain(scope: TaskOwnerScope, id: string, issue: ScheduledIssue = executionUncertain,
+    inspection?: ScheduledInspection): Promise<void> {
     const run = await this.change(scope, id, item => {
-      if (terminalScheduledRuns.has(item.status)) return
+      if (terminalScheduledRuns.has(item.status) || !this.acceptInspection(item, inspection)) return
       this.markUncertain(item, issue)
     })
     if (!scheduledRunOutcomeUncertain(run)) return
@@ -329,17 +349,15 @@ export class ScheduledDispatcher {
     })
   }
   private async finish(scope: TaskOwnerScope, id: string, status: ScheduledRunStatus, error?: ScheduledIssue,
-    contentEvidence?: ScheduledOccurrence['contentEvidence']): Promise<void> {
-    if (error?.outcomeUncertain) return this.failUncertain(scope, id, error)
+    inspection?: ScheduledInspection): Promise<void> {
+    if (error?.outcomeUncertain) return this.failUncertain(scope, id, error, inspection)
     await this.change(scope, id, item => {
-      if (terminalScheduledRuns.has(item.status)) return
+      if (terminalScheduledRuns.has(item.status) || !this.acceptInspection(item, inspection)) return
+      const attempt = item.attempts.at(-1)
       // The live stop intent wins even when it arrived after the inspection snapshot.
       const stoppedWhileSettling = item.stopReason && status !== item.stopReason
       item.status = item.stopReason ?? status; item.finishedAt = this.now(); item.nextRetryAt = null
       item.error = item.status === 'timed_out' && item.startedAt !== null ? scheduledTimeout : stoppedWhileSettling ? null : error ?? null
-      const evidence = item.stopReason ? undefined : scheduledContentEvidenceSchema.parse(contentEvidence)
-      if (evidence?.length) item.contentEvidence = evidence
-      const attempt = item.attempts.at(-1)
       if (attempt && !attempt.finishedAt) { attempt.finishedAt = this.now(); attempt.status = item.status === 'completed' ? 'completed' : 'failed'; attempt.error = item.error }
     })
   }
