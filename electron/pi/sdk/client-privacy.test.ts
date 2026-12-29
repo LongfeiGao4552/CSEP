@@ -659,7 +659,7 @@ test('applies selected types to both rules and NER, including when a conversatio
   install()
   try {
     await writeFile(join(dir, 'client-privacy.json'), JSON.stringify({ enabled: true, nerEnabled: true }))
-    assert.deepEqual((await clientPrivacySettings()).types, ['bank', 'identity', 'phone', 'address', 'email', 'account', 'ip_address', 'url', 'credential'])
+    assert.deepEqual((await clientPrivacySettings()).types, ['bank', 'identity', 'phone', 'address', 'email', 'account', 'ip_address', 'url', 'credential', 'person'])
     const run = createClientPrivacySession('scope-fixture', async texts => texts.map(text => {
       const i = text.indexOf(name)
       return i < 0 ? [] : [[i, i + name.length, 'person']]
@@ -667,7 +667,7 @@ test('applies selected types to both rules and NER, including when a conversatio
     const defaults = await wire(run)
     assert.match(defaults, pattern)
     assert.match(defaults, addressPattern)
-    assert.ok(defaults.includes(name) && defaults.includes(date))
+    assert.ok(!defaults.includes(name) && defaults.includes(date))
     assert.ok(!defaults.includes(detail))
     await setClientPrivacySettings({ types: ['phone'] })
     const phoneOnly = await wire(run)

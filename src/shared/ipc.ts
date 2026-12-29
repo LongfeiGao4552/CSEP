@@ -19,7 +19,7 @@ export type ClientPrivacyCategory = typeof CLIENT_PRIVACY_CATEGORIES[number]
 export type ClientPrivacyNotice = { kind: 'masked'; count: number; categories: ClientPrivacyCategory[]; source?: 'attachment' }
 export const CLIENT_PRIVACY_TYPES = ['bank', 'identity', 'phone', 'address', 'email', 'account', 'ip_address', 'url', 'credential', 'private_date', 'person'] as const
 export type ClientPrivacyType = typeof CLIENT_PRIVACY_TYPES[number]
-export const DEFAULT_CLIENT_PRIVACY_TYPES = CLIENT_PRIVACY_TYPES.filter(type => type !== 'person' && type !== 'private_date')
+export const DEFAULT_CLIENT_PRIVACY_TYPES = CLIENT_PRIVACY_TYPES.filter(type => type !== 'private_date')
 export const CLIENT_PRIVACY_COLUMN_THRESHOLDS = [0.35, 0.65, 1] as const
 export type ClientPrivacyColumnThreshold = typeof CLIENT_PRIVACY_COLUMN_THRESHOLDS[number]
 export const DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD: ClientPrivacyColumnThreshold = 0.35
