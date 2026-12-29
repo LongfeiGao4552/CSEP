@@ -586,6 +586,7 @@ export class ArrangementService {
     return this.deps.drafts.update(scope, draftId, expectedRevision, {
       ...draft,
       ...(settings.knowledge ? { knowledge: structuredClone(settings.knowledge) } : {}),
+      ...(settings.standaloneSkillIds ? { standaloneSkillIds: [...settings.standaloneSkillIds] } : {}),
       nodes: draft.nodes.map(node => {
         const override = nodeKnowledge.find(item => item.nodeId === node.id)
         return {
@@ -1332,6 +1333,7 @@ export class ArrangementService {
           : draft.conversation ? structuredClone(draft.conversation) : null,
         nodes,
         ...(draft.knowledge ? { knowledge: structuredClone(draft.knowledge) } : {}),
+        ...(draft.standaloneSkillIds ? { standaloneSkillIds: [...draft.standaloneSkillIds] } : {}),
         workspace: { mode: 'shared' as const, path: task.workDir },
         permissions: preflight.permissionPolicy,
         ...(approveConversationFullFileAccess ? { conversationFullFileAccess: true } : {}),

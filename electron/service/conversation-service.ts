@@ -46,6 +46,7 @@ export interface ConversationServiceDependencies {
 }
 
 export interface ContinueConversationInput {
+  standaloneSkillIds?: string[]
   messageId?: string
   taskId: string
   prompt: string
@@ -108,7 +109,8 @@ export class ConversationService {
       if (current.memberId !== scope.memberId || current.enterpriseId !== scope.enterpriseId) throw new AppError('AUTH_REQUIRED')
       const messageId = input.messageId
       const requestKey = createHash('sha256').update(JSON.stringify([rawPrompt, input.attachmentSessionId, input.attachmentRefs, input.knowledge, input.recoveryMode, input.confirmRecovery,
-        ...(input.scheduleDraftAction ? [input.scheduleDraftAction] : [])])).digest('hex')
+        ...(input.scheduleDraftAction ? [input.scheduleDraftAction] : []),
+        ...(input.standaloneSkillIds?.length ? [input.standaloneSkillIds] : [])])).digest('hex')
       const result = await this.deps.queue.enqueue(input.taskId, { id: messageId, prompt, requestKey }, async () => {
         if (plan?.conversation?.kind !== 'general' && !await this.deps.employees.authorize(task.subscriptionId!)) throw new AppError('EMPLOYEE_UNAVAILABLE')
         const current = requireScope(this.deps.scope)
@@ -123,6 +125,7 @@ export class ConversationService {
         await persistConsent()
         if (!input.scheduleDraftAction && !plan?.scheduledOrigin && !task.scheduledFollowup) mcp?.stage({ taskId: input.taskId, messageId })
         return { attachmentRefs, attachmentNames, knowledge: input.knowledge ?? plan?.knowledge ?? { mode: 'none' as const, knowledgeBaseIds: [] }, mode: input.recoveryMode, confirmed: input.confirmRecovery,
+          ...(input.standaloneSkillIds ? { standaloneSkillIds: input.standaloneSkillIds } : {}),
           ...(input.scheduleDraftAction ? { scheduleDraftAction: input.scheduleDraftAction } : {}) }
       })
       return { queued: result.queued }
@@ -146,6 +149,7 @@ export class ConversationService {
       confirmed: input.confirmRecovery === true,
       ...(inputSnapshot ? { inputSnapshot } : {}),
       ...(input.knowledge ? { knowledge: input.knowledge } : {}),
+      ...(input.standaloneSkillIds ? { standaloneSkillIds: input.standaloneSkillIds } : {}),
       ...(input.scheduleDraftAction ? { scheduleDraftAction: input.scheduleDraftAction } : {}),
     })
     return { queued: false }

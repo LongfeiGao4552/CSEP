@@ -6,6 +6,7 @@ import { useWechatShareDraft } from '../../../features/enterprise/use-wechat-sha
 import { WechatTranscriptDialog } from '../attachments/WechatTranscriptDialog'
 import assistantImage from '../../../assets/home/assistant.svg'
 import type { HomeDraft } from '../../../features/enterprise/home-draft'
+import { StandaloneSkillSelector } from '../StandaloneSkillSelector'
 import { GENERAL_ASSISTANT_ID, generalAssistant } from '../../../features/enterprise/general-assistant'
 import { useAttachmentComposer } from '../../../features/enterprise/use-attachment-composer'
 import type { ConversationOptions } from '../../../features/enterprise/useEnterpriseWorkspace'
@@ -114,6 +115,8 @@ function AssistantForm({ employees, draft, onSubmit, onCreate, onManageConnector
   const [employeeId, setEmployeeId] = useState(draft.employeeId)
   const [modelId, setModelId] = useState(draft.modelId)
   const [connectorId, setConnectorId] = useState(draft.connectorId)
+  const [skillIds, setSkillIds] = useState(draft.standaloneSkillIds)
+  const selectSkills = (ids: string[]) => { draft.standaloneSkillIds = ids; setSkillIds(ids) }
   const connectorName = connectorId ? composerConnectorName(connectorId) : undefined
   const selectConnector = (id?: ComposerConnectorSelection) => {
     draft.connectorId = id
@@ -161,12 +164,14 @@ function AssistantForm({ employees, draft, onSubmit, onCreate, onManageConnector
       const text = withComposerConnector(mention.submissionText, connectorId)
       const success = await onSubmit(employeeId, text, {
         modelId: selectedModel,
+        standaloneSkillIds: skillIds,
         permissions: defaultConversationRunSettings(permissionPreset).permissions,
         attachmentSessionId: mention.attachmentSessionId,
         attachmentRefs: mention.attachments.map(item => ({ attachmentId: item.attachmentId, sha256: item.sha256 })),
       })
       if (success) {
         editor.update('')
+        selectSkills([])
         draft.connectorId = undefined
         setConnectorId(undefined)
         draft.permissionPreset = undefined
@@ -200,6 +205,7 @@ function AssistantForm({ employees, draft, onSubmit, onCreate, onManageConnector
       </div>)}</div> : null}
       <div className="sep-home-composer-toolbar"><div className="sep-home-composer-actions">
         <ComposerAddMenu disabled={blocked} demo={demo} selected={connectorId} onFile={() => demo ? setPanel('file') : attachment?.select()} onSelect={selectConnector} onSelectCustomMcp={selectConnector} onManage={onManageConnectors} />
+        {!demo && <StandaloneSkillSelector value={skillIds} onChange={selectSkills} disabled={blocked} />}
         {!demo && <FileMentionPicker mention={mention} />}
         <button type="button" disabled={blocked} onClick={() => { setQuery(''); setPanel('employee') }}><Settings size={15} aria-hidden /><span>选择员工</span></button>
         <div className="sep-home-model-control" aria-label="选择模型">

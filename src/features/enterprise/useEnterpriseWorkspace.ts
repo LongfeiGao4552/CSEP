@@ -118,6 +118,7 @@ export interface ArrangeSeed {
  * 技能还没有下发通道，所以页面必须写清它现在生效到哪一层。
  */
 export interface ConversationOptions {
+  standaloneSkillIds?: string[];
   scheduledSourceTaskId?: string;
   knowledge?: KnowledgeSelection;
   modelId?: string;
@@ -247,7 +248,7 @@ export interface EnterpriseWorkspace extends SkillLibraryWorkspace {
   startConversation: (employeeId: string, text: string, options?: ConversationOptions) => Promise<boolean>;
   arrangeWork: (draft: ArrangeWorkDraft) => Promise<boolean>;
   sendMessage: (workId: string, text: string, attachments?: AttachmentView[], attachmentSessionId?: string, knowledge?: KnowledgeSelection, messageId?: string,
-    scheduleDraftAction?: import('../../shared/scheduled-creation').ConversationScheduleDraftAction) => Promise<boolean>;
+    scheduleDraftAction?: import('../../shared/scheduled-creation').ConversationScheduleDraftAction, standaloneSkillIds?: string[]) => Promise<boolean>;
   switchEmployee: (workId: string, employeeId: string) => Promise<void>;
   switchModel: (workId: string, modelId: string) => Promise<void>;
   switchPermission: (workId: string, preset: ArrangementPermissionPreset) => Promise<void>;
@@ -903,7 +904,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
 
   const { plans: conversationPlans } = arrangement;
   const sendMessage = useCallback(async (workId: string, text: string, attachments: AttachmentView[] = [], attachmentSessionId?: string, knowledge?: KnowledgeSelection, messageId: string = crypto.randomUUID(),
-    scheduleDraftAction?: import('../../shared/scheduled-creation').ConversationScheduleDraftAction): Promise<boolean> => {
+    scheduleDraftAction?: import('../../shared/scheduled-creation').ConversationScheduleDraftAction, standaloneSkillIds?: string[]): Promise<boolean> => {
     const key = JSON.stringify([scopeKey, workId]);
     if (configurationChangesInFlight.current.has(key) || !hasConversationInput(text, attachments, attachmentSessionId)) return false;
     const prompt = text.trim();
@@ -912,7 +913,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
     const api = window.electronAPI;
     const send = async (approveConversationFullFileAccess = false): Promise<boolean> => {
       if (!notice.isCurrent() || configurationChangesInFlight.current.has(key)) return false;
-      const result = await api.continueTask({ taskId: workId, messageId, prompt, knowledge, ...(scheduleDraftAction ? { scheduleDraftAction } : {}),
+      const result = await api.continueTask({ taskId: workId, messageId, prompt, knowledge, ...(standaloneSkillIds?.length ? { standaloneSkillIds } : {}), ...(scheduleDraftAction ? { scheduleDraftAction } : {}),
         ...(approveConversationFullFileAccess ? { approveConversationFullFileAccess: true as const } : {}),
         ...(attachments.length ? { attachmentSessionId, attachmentRefs: attachments.map(item => ({ attachmentId: item.attachmentId, sha256: item.sha256 })) } : {}) });
       if (!notice.isCurrent()) return false;

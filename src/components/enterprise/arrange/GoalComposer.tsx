@@ -12,6 +12,7 @@ import { FileMentionChips, FileMentionPicker, useFileMention } from '../attachme
 import { FileMentionEditor } from '../attachments/FileMentionEditor';
 import type { AttachmentImportSession, AttachmentView } from '../../../shared/attachment-contracts';
 import { KnowledgeSelector } from '../KnowledgeSelector';
+import { StandaloneSkillSelector } from '../StandaloneSkillSelector';
 import type { ConnectorId } from '../../../shared/connectors';
 import { withComposerConnector } from '../../../features/enterprise/composer-connectors';
 
@@ -113,6 +114,7 @@ export function GoalComposer({
             <AttachmentComposer operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} connectorId={connectorId} onConnectorChange={setConnectorId} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId: composerId.current }} bindingKey={attachmentBindingKey} disabled={busy || speech.busy} onChange={items => { setAttachments(items); onAttachmentsChange?.(items); }} onSessionChange={handleAttachmentSession} onBusyChange={value => { setAttachmentsBusy(value); onAttachmentsBusyChange?.(value); }} onPasteEdit={onPasteEdit} />
             <FileMentionPicker mention={mention} />
             <KnowledgeSelector value={settings.knowledge} onChange={knowledge => onSettingsChange({ knowledge })} disabled={busy} scopeKey={attachmentBindingKey} />
+            <StandaloneSkillSelector value={settings.standaloneSkillIds} onChange={standaloneSkillIds => onSettingsChange({ standaloneSkillIds })} disabled={busy} scopeKey={attachmentBindingKey} />
             <RunSettingsBar
               settings={settings}
               models={models}

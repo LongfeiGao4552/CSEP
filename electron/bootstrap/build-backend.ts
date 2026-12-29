@@ -7,6 +7,11 @@ import { NotificationSocket } from '../common/platform/notification-socket'
 import { SkillSubmissionStore } from '../data/skill-submission-store'
 import { SkillLibraryService } from '../service/skill-library-service'
 import type { SkillImportService } from '../service/skill-import-service'
+import { StandaloneSkillService } from '../service/standalone-skill-service'
+import { SkillCreationService } from '../service/skill-creation-service'
+import { SkillCreationStore } from '../data/skill-creation-store'
+import { StandaloneSkillStore } from '../data/standalone-skill-store'
+import { StandaloneSkillApi } from '../common/platform/standalone-skill-api'
 import { KnowledgeService } from '../service/knowledge-service'
 import { KnowledgeApi } from '../common/platform/knowledge-api'
 import { ResultFileService } from '../service/result-file-service'
@@ -185,6 +190,8 @@ class BackendRuntime {
   private readonly scheduledOperations: ScheduledOperations
   private readonly connectorRuntime: LazyAsync<ConnectorRegistryPort>
   readonly skillImport?: SkillImportService
+  readonly standaloneSkills: StandaloneSkillService
+  readonly skillCreation: SkillCreationService
   readonly knowledge: KnowledgeService
   readonly authSession: AuthSessionManager
   readonly taskManager: TaskManager
@@ -326,6 +333,28 @@ class BackendRuntime {
       })
     this.conversationMcpDrafts = new ConversationMcpDrafts(() => this.authSession.getSessionRevision(),
       (owner, json, assertActive, signal) => this.customMcp.createFromConversation(owner, json, assertActive, signal))
+    this.standaloneSkills = new StandaloneSkillService(this, () => this.authSession.getSessionRevision(),
+      new StandaloneSkillApi(force => this.authSession.getValidAccessToken(force)), new StandaloneSkillStore(new ScopePath(userDataDir)))
+    const skillCreationRuntime = loadOnce(async () => {
+      const { PiSkillCreation } = await import('../runtime/pi-skill-creation')
+      return new PiSkillCreation({
+        guidePath: join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources'), 'skill-creator', 'SKILL.md'),
+        writingGuidePath: join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources'), 'writing-skills', 'SKILL.md'),
+        gatewayUrl: config.SEP_GATEWAY_URL,
+        getRefreshToken: () => this.authSession.getRefreshToken(),
+        onAuthenticationRequired: () => this.invalidateAuthentication(),
+      })
+    })
+    this.skillCreation = new SkillCreationService({
+      scope: this, sessionRevision: () => this.authSession.getSessionRevision(),
+      store: new SkillCreationStore(userDataDir), standalone: this.standaloneSkills,
+      authorizeModel: modelId => this.employees.authorizeModel(modelId),
+      referenceMaterials: (owner, selection) => this.attachments.referenceMaterials(owner, selection),
+      runtime: () => skillCreationRuntime.get(),
+    })
+    this.authSession.subscribeAccessToken(token => {
+      if (token === null) { this.standaloneSkills.clear(); this.skillCreation.clear() }
+    })
     this.knowledge = new KnowledgeService({
       scope: this,
       api: new KnowledgeApi({ getAccessToken: force => this.authSession.getValidAccessToken(force) }),
@@ -604,7 +633,7 @@ class BackendRuntime {
         const wecomSignal = wecomGuard?.()
         await runtime.continueConversation(taskId, entry.prompt, { runId: entry.runId, messageId: entry.id, messageReceivedAt: entry.createdAt,
           signal: wechatTurn ? AbortSignal.any([signal, wechatTurn.workspace.signal]) : wecomSignal ? AbortSignal.any([signal, wecomSignal]) : signal, mode: entry.mode, confirmed: entry.confirmed,
-          knowledge: entry.knowledge, attachmentRefs: entry.attachmentRefs, scheduleDraftAction: entry.scheduleDraftAction, wechatTurn,
+          knowledge: entry.knowledge, standaloneSkillIds: entry.standaloneSkillIds, attachmentRefs: entry.attachmentRefs, scheduleDraftAction: entry.scheduleDraftAction, wechatTurn,
           wecomTurn: wecom && wecomGuard ? { group: wecom.group, assertCurrent: () => { wecomGuard().throwIfAborted() } } : undefined })
       },
       retry: async (taskId, signal) => {
@@ -1185,6 +1214,10 @@ class BackendRuntime {
       return new LocalMediaRuntime(binDir, () => this.localMediaSettings.prepare(),
         async () => (await import('./create-speech-runtime')).createSpeechRuntime(), () => this.currentScope())
     }) : undefined
+    const standaloneInstaller = loadOnce(async () => {
+      const { StandaloneSkillInstaller } = await import('../runtime/standalone-skill-install')
+      return new StandaloneSkillInstaller(new ScopePath(this.userDataDir))
+    })
     const runtime = new TaskRuntime({
       enableScriptJobs: this.scriptJobsEnabled(),
       onScriptJobsChanged: () => this.renderer.scriptJobsChanged?.(),
@@ -1194,6 +1227,14 @@ class BackendRuntime {
         acquireAgent: (taskId, signal) => this.virtualDesktop!.acquireAgent(taskId, signal),
         releaseTask: taskId => this.virtualDesktop!.releaseTask(taskId),
       } : undefined,
+      prepareStandaloneSkill: async (id, signal) => {
+        const input = await this.standaloneSkills.authorizeUse(id, signal)
+        const skill = await (await standaloneInstaller.get()).prepare({ ...input, id })
+        input.assertCurrent()
+        await this.standaloneSkills.recordInstallation(input.owner, id, skill.revision)
+        input.assertCurrent()
+        return skill
+      },
       conversationPythonBackend: devBackends?.conversation.python ?? scriptBackends?.conversation.python ?? macPythonBackend,
       conversationPowerShellBackend: devBackends?.conversation.powershell ?? scriptBackends?.conversation.powershell,
       scheduledScriptBackends: devBackends?.scheduled ?? scriptBackends?.scheduled,

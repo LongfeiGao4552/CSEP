@@ -35,7 +35,7 @@ export function useTextReferenceComposer({ input, value, update, bindingKey, dis
     setError('')
     try { await composer.remove(id) } finally { setRemoving(false) }
   }
-  return { mention, referenceFiles, blocked: composer.busy || removing || mention.pending || invalid,
+  return { mention, referenceFiles, selectReference: () => operations.current?.select(false), blocked: composer.busy || removing || mention.pending || invalid,
     composerId: composer.composerId, dropDisabled: mention.disabled || mention.pending || !composer.session, removeAttachment,
     error: error || (unsupported ? `无法读取「${unsupported.displayName}」的文本，请删除该引用或更换可提取文本的文件。`
       : mention.attachments.length > referenceFileLimit ? `最多引用 ${referenceFileLimit} 份文件。` : overlength ? '引用后的内容过长，请缩短正文。' : '') }

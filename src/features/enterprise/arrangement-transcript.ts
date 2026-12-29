@@ -84,9 +84,11 @@ export function selectTranscriptEvent(event: TaskExecutionEvent): TaskExecutionE
     const diagnosticAvailable = data.diagnosticAvailable === true
     const knownError = [RUNTIME_FAILURE_MESSAGES.MODEL_REQUEST_TOO_LARGE, RUNTIME_FAILURE_MESSAGES.TOOL_LOOP_STOPPED,
       RUNTIME_FAILURE_MESSAGES.SIDE_EFFECT_UNCONFIRMED].find(message => message === data.error)
-    return diagnosticAvailable || knownError ? { ...event, data: {
+    const standaloneSkillFailure = data.standaloneSkillFailure === true && typeof data.error === 'string' && data.error.length <= 8192
+    return diagnosticAvailable || knownError || standaloneSkillFailure ? { ...event, data: {
       ...(diagnosticAvailable ? { diagnosticAvailable: true } : {}),
       ...(knownError ? { error: knownError } : {}),
+      ...(standaloneSkillFailure ? { standaloneSkillFailure: true, error: data.error } : {}),
     } } : null
   }
   const type = event.type === 'arrangement_node_progress' ? data.eventType : event.type

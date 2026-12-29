@@ -24,6 +24,7 @@ import { documentPreviewRoutes } from './document-preview'
 import { attachmentRoutes } from './attachments'
 import { resultFileRoutes } from './result-files'
 import { skillImportRoutes } from './skill-import'
+import { skillCreationRoute, standaloneSkillRoute } from './standalone-skill'
 import { scheduledRoutes } from './scheduled'
 import { connectorRoutes } from './connectors'
 import { multimediaRoutes } from './multimedia'
@@ -36,6 +37,8 @@ export const routes: readonly Route[] = [
   ...multimediaRoutes,
   ...connectorRoutes,
   ...skillImportRoutes,
+  standaloneSkillRoute,
+  skillCreationRoute,
   ...resultFileRoutes,
   ...scheduledRoutes,
   ...attachmentRoutes,

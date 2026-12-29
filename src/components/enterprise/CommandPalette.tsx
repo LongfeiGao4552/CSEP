@@ -73,9 +73,9 @@ export function CommandPalette({
       },
       {
         id: "skills",
-        label: "员工技能",
-        hint: "查看技能原文和个人版本",
-        keywords: "技能 知识 能力",
+        label: "技能库",
+        hint: "查看员工技能、我创建的技能和可使用的技能",
+        keywords: "技能 Skill 知识 能力",
         icon: Search,
         action: () => onNavigate({ name: "skills" }),
       },

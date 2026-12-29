@@ -1,4 +1,6 @@
 import { withApprovedSkillReadPaths } from './run-skill-policy'
+import { prepareRunStandaloneSkills, standaloneSkillPrompt, withStandaloneSkillGrants, type PrepareStandaloneSkill } from './run-standalone-skills'
+import { StandaloneSkillRunError } from '../errors/standalone-skill-run-error'
 import { allowsScheduledNativeScripts, runtimeAttachmentReadScope, runtimeFileToolPolicy, runtimeOriginalFiles } from './file-tool-policy'
 import { runSkillDisplay } from '../common/run-skill-display'
 /**
@@ -115,6 +117,7 @@ export interface ArrangementExecutionOptions {
   onEvent: (event: TaskExecutionEvent) => Promise<void>
   beforeNodeCompletion?: (scope: TaskOwnerScope, taskId: string, runId: string, completion: ArrangementNodeEvent) => Promise<ReadonlyMap<string, import('../../src/shared/result-files').ResultSaveIntent> | undefined>
   authorizeEmployee: (subscriptionId: string, modelId?: string) => Promise<EmployeeRuntimeConfig | null>
+  prepareStandaloneSkill?: PrepareStandaloneSkill
   findReplacement?: (input: ArrangementReplacementSearchInput) => Promise<ArrangementReplacementSearchResult>
   replacePlanEmployee?: (taskId: string, nodeId: string, subscriptionId: string) => Promise<void>
   workspaceRoot: string
@@ -759,20 +762,23 @@ export class ArrangementExecutor {
           ? [{ name: item.displayName, path: item.readPath }] : [])
         if (legacyWordSources.length) prompt += `\n\n【旧版 Word 附件只读路径】\n${JSON.stringify(legacyWordSources)}\n仅当任务要求编辑该附件时，通过 Office 工具 import-doc 将对应路径导入工作区中的新 DOCX 副本。导入前需要确认，不修改附件原件；要交付 DOC 时用 export-doc 生成新文件。`
       }
+      const standalone = await prepareRunStandaloneSkills(plan.scheduledOrigin ? undefined : plan.standaloneSkillIds, signal, this.options.prepareStandaloneSkill)
+      prompt += standaloneSkillPrompt(standalone)
       diagnosticPhase = 'run-persistence'
       if (this.options.scope && this.options.taskRunStore) {
         await this.options.taskRunStore.create(this.options.scope, {
           taskId, runId: nodeRunId, subscriptionId: node.subscriptionId, modelId: node.modelId,
           runtimeKey: `${node.subscriptionId}:${node.modelId}`, workspaceDir, prompt,
           arrangementNodeId: node.id, ...(recovery ? { resumedFromRunId: recovery.runId } : {}),
+          ...(standalone.length ? { standaloneSkills: standalone.map(({ id, revision }) => ({ id, revision })) } : {}),
         })
         created = true
       }
-      const toolPolicy = { ...withApprovedSkillReadPaths(runtimeFileToolPolicy(plan.permissions, workspaceDir, {
+      const toolPolicy = { ...withStandaloneSkillGrants(withApprovedSkillReadPaths(runtimeFileToolPolicy(plan.permissions, workspaceDir, {
         fullFileAccess: this.options.fullFileAccess, unattended: !!plan.scheduledOrigin, scheduledFullFileAccess, scheduledImageGeneration,
         scheduledPublicationDirectory: plan.scheduledOrigin?.publicationDirectory,
         applicationDataRoot: this.options.taskRunStore?.userDataDir,
-      }), employee)!,
+      }), employee)!, standalone),
         readableDeliveryPaths: dependencies.flatMap(dependency => dependency.files.flatMap(file => file.readPath ? [file.readPath] : [])),
         ...runtimeAttachmentReadScope(attachmentInputs?.attachments ?? []),
         originalFiles: undefined as ReturnType<typeof runtimeOriginalFiles>['bindings'] | undefined }
@@ -1015,7 +1021,8 @@ export class ArrangementExecutor {
           agentDir: paths?.agentDir ?? `${workspaceDir}/.pi-runs/${nodeRunId}`,
           sessionDir: paths?.sessionDir ?? `${workspaceDir}/.pi-sessions/${nodeRunId}`,
           ...(recovery ? { resumeSessionFile: recovery.sessionFile } : {}),
-          additionalSkillPaths: plan.scheduledOrigin?.localOnly ? undefined : employee.additionalSkillPaths,
+          additionalSkillPaths: localOnly ? undefined : standalone.length
+            ? [...(employee.additionalSkillPaths ?? []), ...standalone.map(skill => skill.directory)] : employee.additionalSkillPaths,
           employeeProfile: plan.scheduledOrigin?.localOnly ? undefined : employee.employeeProfile,
           ...(scheduledFullFileAccess && !localOnly ? { enableCommonTools: true } : {}),
           ...(localOnly ? { mcpServers: [], disableSkills: true, disablePython: true } : {}),
@@ -1281,6 +1288,7 @@ export class ArrangementExecutor {
       }
       const { message, terminal } = accessIssue ? { message: accessIssue.message, terminal: true }
         : executionBlocker ? { message: executionBlocker.message, terminal: true }
+        : !interrupted && error instanceof StandaloneSkillRunError ? { message: error.message, terminal: false }
         : resolveArrangementNodeFailure(error, interrupted, terminalMediaFailure !== undefined)
       let diagnosticAvailable = false
       if (!interrupted && this.options.scope && this.options.arrangementDiagnostics) {
@@ -1303,6 +1311,7 @@ export class ArrangementExecutor {
       const failure: ArrangementNodeEvent = {
         type: 'arrangement_node_failed', arrangementRunId, nodeId: node.id, nodeRunId, subscriptionId: node.subscriptionId,
         attempt: checkpoint.attempt, data: { ...metadata(), output: output || null, error: message, ...(diagnosticAvailable ? { diagnosticAvailable } : {}),
+          ...(error instanceof StandaloneSkillRunError && message === error.message ? { standaloneSkillFailure: true } : {}),
           status: interrupted ? this.stopRequested ? 'CANCELLED' : 'PAUSED' : 'FAILED', completedAt: new Date().toISOString() },
       }
       const freshFileSetupFailure = scheduledFileNode && !interrupted && !checkpoint.sessionRunId &&

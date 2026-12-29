@@ -1,9 +1,10 @@
 import { constants, realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
-import { basename, join, matchesGlob, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, matchesGlob, relative, sep } from 'node:path'
 import type { PiReadSdk } from './pi-coding-agent-adapter'
-import { isMissingScheduledWorkspacePath, managedReadPath } from '../../../pi-extension/guard'
+import { isApprovedSkillRead, isMissingScheduledWorkspacePath, managedReadPath } from '../../../pi-extension/guard'
+import { packageManifestName, packageSha256, parsePackageCache } from './skill-package-zip'
 import type { PiAgentSessionConfig } from './pi-agent-runtime'
 import { decodeToolText } from './pi-text-encoding'
 import { isScheduledSkillAlias, type bindScheduledSkills } from './pi-scheduled-skill-read'
@@ -91,7 +92,24 @@ export function managedReadTools(sdk: PiReadSdk, config: PiAgentSessionConfig, r
     const path = checkedRead()
     const tool = createReadToolDefinition(cwd, { operations: {
       access: async () => { checkedRead() },
-      readFile: async () => readManagedFileContents(checkedRead(), 24 * 1024 * 1024, true),
+      readFile: async () => {
+        const target = checkedRead()
+        const grant = policy.approvedSkillPaths?.find(item => {
+          if (!item.standalone || !item.packageRoot) return false
+          const fromRoot = relative(item.packageRoot, target)
+          return !!fromRoot && !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith('..' + sep)
+        })
+        if (!grant) return readManagedFileContents(target, 24 * 1024 * 1024, true)
+        const fail = () => new Error('此 Skill 的本机资源已变化，无法读取。')
+        if (!isApprovedSkillRead(target, { ...policy, approvedSkillPaths: [grant] })) throw fail()
+        const manifest = await readManagedFileContents(join(dirname(grant.entryPath), packageManifestName), 16 * 1024 * 1024, true)
+        if (packageSha256(manifest) !== grant.packageManifestSha256) throw fail()
+        const expected = parsePackageCache(manifest).files.find(file => file.path === relative(grant.packageRoot!, target).split(sep).join('/'))
+        if (!expected) throw fail()
+        const bytes = await readManagedFileContents(target, 24 * 1024 * 1024, true)
+        if (bytes.length !== expected.byteLength || packageSha256(bytes) !== expected.sha256) throw fail()
+        return bytes
+      },
     } })
     return tool.execute(id, { ...input, path }, signal, onUpdate, ctx)
   } }), defineTool(createLsToolDefinition(cwd, { operations: {

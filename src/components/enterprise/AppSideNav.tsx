@@ -28,7 +28,7 @@ const MAIN: { name: AppRouteName; label: string; icon: typeof Users; route: AppR
   { name: 'records', label: '工作', icon: Workflow, route: { name: 'records' } },
   { name: 'scheduled', label: '定时任务', icon: CalendarClock, route: { name: 'scheduled' } },
   { name: 'employees', label: '硅基员工', icon: Users, route: { name: 'employees' } },
-  { name: 'skills', label: '员工技能', icon: ListTodo, route: { name: 'skills' } },
+  { name: 'skills', label: '技能库', icon: ListTodo, route: { name: 'skills' } },
   { name: 'knowledge', label: '知识库', icon: BookOpen, route: { name: 'knowledge' } },
   { name: 'connectors', label: '连接器', icon: Plug, route: { name: 'connectors' } },
   { name: 'compute-center', label: '算力中心', icon: Gauge, route: { name: 'compute-center' } },
@@ -125,7 +125,7 @@ export function AppSideNav({
           <div className="ent-icon-menu ent-enterprise-menu" role="menu" ref={enterpriseMenu} onKeyDown={event => handleMenuKeyDown(event, enterpriseMenu)}>
             <strong>{enterpriseName}</strong>
             <button type="button" role="menuitem" onClick={() => { setEnterpriseMenuOpen(false); onNavigate({ name: 'employees' }); }}>员工管理</button>
-            <button type="button" role="menuitem" onClick={() => { setEnterpriseMenuOpen(false); onNavigate({ name: 'skills' }); }}>技能管理</button>
+            <button type="button" role="menuitem" onClick={() => { setEnterpriseMenuOpen(false); onNavigate({ name: 'skills' }); }}>技能库</button>
           </div>
         ) : null}
       </div>

@@ -19,6 +19,7 @@ import type { AttachmentImportSession, AttachmentView } from '../../shared/attac
 import { ConversationSessionsContext, createConversationSessions } from '../../features/enterprise/conversation-sessions';
 import { generalAssistant, GENERAL_ASSISTANT_ID } from '../../features/enterprise/general-assistant';
 import { KnowledgeSelector } from './KnowledgeSelector';
+import { StandaloneSkillSelector } from './StandaloneSkillSelector';
 import { noKnowledgeSelection } from '../../shared/knowledge-selection';
 import { useConversationQueue } from '../../features/enterprise/use-conversation-queue';
 import { ConversationQueueDock, type ConversationQueueItemView } from './ConversationQueueDock';
@@ -202,6 +203,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
   const attachmentOps = useRef<AttachmentComposerOperations>(null);
   const knowledge = savedSession.knowledge ?? work.knowledge ?? noKnowledgeSelection();
   const setKnowledge = savedSession.setKnowledge;
+  const standaloneSkillIds = savedSession.standaloneSkillIds;
   useEffect(() => {
     let active = true;
     if (savedSession.knowledge === undefined) {
@@ -383,13 +385,13 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
       return;
     }
     const text = withComposerConnector(mention.submissionText, connector);
-    const fingerprint = JSON.stringify([text, attachmentSession?.sessionId, mention.attachments.map(item => item.attachmentId), knowledge]);
+    const fingerprint = JSON.stringify([text, attachmentSession?.sessionId, mention.attachments.map(item => item.attachmentId), knowledge, standaloneSkillIds ?? []]);
     const messageId = savedSession.beginSend(fingerprint);
     if (!messageId) return;
     followsLatest.current = true;
     setHasNewContent(false);
     try {
-      const sent = await workspace.sendMessage(work.id, text, mention.attachments, attachmentSession?.sessionId, knowledge, messageId);
+      const sent = await workspace.sendMessage(work.id, text, mention.attachments, attachmentSession?.sessionId, knowledge, messageId, undefined, standaloneSkillIds ?? []);
       if (!sent) return;
       savedSession.acceptSend(draft);
       setAttachments([]);
@@ -537,6 +539,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
                     />
                   ) : null}
                   <KnowledgeSelector value={knowledge} onChange={setKnowledge} disabled={workspace.busy || sending} scopeKey={workspace.attachmentScopeKey} />
+                  <StandaloneSkillSelector value={standaloneSkillIds} onChange={savedSession.setStandaloneSkillIds} disabled={workspace.busy || sending} scopeKey={workspace.attachmentScopeKey} />
                   {work.kind === 'conversation' ? <ModelSelector models={models} value={work.modelId ?? ''} title={configurationLocked ? '请等待当前回复和排队消息处理完毕后切换模型' : switchingEmployee ? '选择新员工的模型，员工切换完成后生效' : work.modelId || '选择模型'} allowEmpty={false} showCompactIcon disabled={configurationLocked || switchingModel} onChange={modelId => { if (switchingEmployee || modelId !== work.modelId) void workspace.switchModel(work.id, modelId); }} /> : null}
                 </div>
                 <div className="ent-ask-actions">
