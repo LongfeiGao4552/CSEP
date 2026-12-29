@@ -1,8 +1,10 @@
 import { attachmentRefSchema, type AttachmentRef } from '../../src/shared/attachment-contracts'
 import { attachmentSpreadsheetFormat, fileExtension } from '../../src/shared/document-formats'
-import { clientPrivacySettings, notifyClientPrivacyAttachment } from '../pi/sdk/client-privacy'
-import type { ClientPrivacyCategory } from '../../src/shared/ipc'
-import { redactKnowledgeText, tokenPattern } from '../pi/sdk/gateway-egress-privacy'
+import { clientPrivacySettings } from '../pi/sdk/client-privacy'
+import type { ConversationPrivacyStatus } from '../../src/shared/conversation-privacy'
+import { columnKey, compatiblePrivacyColumnValue, inferPrivacyColumnKind, isPrivacyBusinessField, redactKnowledgeText, tokenPattern } from '../pi/sdk/gateway-egress-privacy'
+import { groupPrivacyColumns, privacyTextRecordViews, samplePrivacyColumn, spansInPrivacyRange } from '../domain/privacy-fields'
+import { DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD } from '../../src/shared/ipc'
 import type { Kind } from '../pi/sdk/gateway-privacy-cache'
 import { randomBytes } from 'node:crypto'
 import { privacyAliasFactory } from '../data/client-privacy-records'
@@ -36,19 +38,14 @@ export function createAttachmentAliasRegistry() {
 
 export function createConversationAttachmentPrivacy(
   signal: AbortSignal,
-  loadSettings = clientPrivacySettings,
+  loadSettings: () => Promise<Pick<Awaited<ReturnType<typeof clientPrivacySettings>>, 'enabled' | 'nerEnabled' | 'types'> & Partial<Pick<Awaited<ReturnType<typeof clientPrivacySettings>>, 'columnThreshold'>>> = clientPrivacySettings,
   scan = scanDocumentPrivacyText,
   aliases = createAttachmentAliasRegistry(),
+  report?: (status: Partial<ConversationPrivacyStatus>) => void,
 ) {
   const drafts = new Map<string, Promise<{ text: string; nerIncomplete: boolean } | undefined>>()
-  const notifyDraft = (text: string) => {
-    const kinds = new Map<string, string>()
-    for (const match of text.matchAll(tokenPattern)) if (aliases.lookup(match[0]) !== undefined) {
-      const kind = match[1].toLowerCase()
-      kinds.set(match[0], ({ phone: '手机号', identity: '身份证号', bank: '金融账号', address: '详细住址', email: '邮箱',
-        account: '个人账号', ip_address: '个人 IP', url: '私人链接', credential: '凭证', private_date: '个人日期时间', person: '姓名' } as const)[kind as Kind])
-    }
-    if (kinds.size) notifyClientPrivacyAttachment(kinds.size, [...new Set(kinds.values())] as ClientPrivacyCategory[])
+  const reportUnsent = (attachmentId: string) => {
+    try { report?.({ unsentAttachmentIds: [attachmentId] }) } catch { /* Presentation never interrupts attachment handling. */ }
   }
   let initialSettings: ReturnType<typeof loadSettings> | undefined
   const turnSettings = () => initialSettings ??= loadSettings()
@@ -72,15 +69,27 @@ export function createConversationAttachmentPrivacy(
     if (!settings.enabled) {
       const current = await loadSettings()
       requestSignal.throwIfAborted()
-      return current.enabled ? { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' } as const
-        : { protected: false, text: item.extractedText ?? '' } as const
+      if (current.enabled) {
+        reportUnsent(item.attachmentId)
+        return { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' } as const
+      }
+      return { protected: false, text: item.extractedText ?? '' } as const
     }
     const text = item.extractedText
-    if (item.extractionStatus !== 'ready' || !text?.trim() || unsafeTextData.test(text))
+    if (item.extractionStatus !== 'ready' || !text?.trim() || unsafeTextData.test(text)) {
+      reportUnsent(item.attachmentId)
       return { protected: true, status: 'TEXT_ATTACHMENT_UNAVAILABLE' } as const
+    }
     if (inline && text.length > inlineTextLimit) return { protected: true, status: 'TEXT_ATTACHMENT_READ_ON_DEMAND' } as const
-    if (!settings.types.length) return { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' } as const
-    const key = JSON.stringify([item.attachmentId, item.sha256, settings.nerEnabled, settings.types])
+    if (!settings.types.length) {
+      reportUnsent(item.attachmentId)
+      return { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' } as const
+    }
+    const threshold = settings.columnThreshold ?? DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD
+    const key = JSON.stringify([item.attachmentId, item.sha256, settings.nerEnabled, settings.types, threshold])
+    const stillCurrent = (current: Awaited<ReturnType<typeof loadSettings>>) => current.enabled &&
+      current.nerEnabled === settings.nerEnabled && current.types.join() === settings.types.join() &&
+      (current.columnThreshold ?? DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD) === threshold
     let pending = drafts.get(key)
     if (!pending) {
       pending = (async () => {
@@ -88,11 +97,65 @@ export function createConversationAttachmentPrivacy(
           const deadline = AbortSignal.any([requestSignal, AbortSignal.timeout(45_000)])
           let nerIncomplete = false
           let spans: Awaited<ReturnType<typeof scanDocumentPrivacyText>> = []
-          try { spans = await scan(text, deadline, undefined, settings.nerEnabled, () => { nerIncomplete = true }) }
+          try {
+            const ranges = item.privacyScanRanges?.length ? item.privacyScanRanges : [{ start: 0, end: text.length }]
+            for (const { start, end, context } of ranges) {
+              if (start >= end || end > text.length) continue
+              const prefix = (context ?? []).filter(range => range.start < range.end && range.end <= start)
+                .map(range => text.slice(range.start, range.end)).join('')
+              const found = await scan(prefix + text.slice(start, end), deadline, undefined, settings.nerEnabled, () => { nerIncomplete = true })
+              for (const [a, b, kind] of found) {
+                if (b > prefix.length) spans.push([start + Math.max(0, a - prefix.length), start + b - prefix.length, kind])
+              }
+            }
+            if (settings.nerEnabled) {
+              const records = [...privacyTextRecordViews(text, columnKey)]
+              const business = records.flatMap(record => record.targets.filter(cell => isPrivacyBusinessField(cell.field)))
+              spans = spans.filter(([start, end, kind]) => !/^(?:phone|bank|identity|account|private_date)$/.test(kind) ||
+                !business.some(cell => start < cell.sourceEnd && cell.sourceStart < end))
+              for (let i = 0; i < records.length; i += 32) {
+                let scanText = ''
+                const cells = records.slice(i, i + 32).flatMap(record => {
+                  if (scanText) scanText += '\n\n'
+                  const offset = scanText.length
+                  scanText += record.text
+                  return record.targets.flatMap(cell => isPrivacyBusinessField(cell.field) ? [] : [{ ...cell, start: offset + cell.start, end: offset + cell.end }])
+                })
+                if (!cells.length) continue
+                const found = await scan(scanText, deadline, undefined, true, () => { nerIncomplete = true })
+                for (const cell of cells) for (const [start, end, kind] of spansInPrivacyRange(found, cell.start, cell.end)) {
+                  spans.push([cell.sourceStart + start, cell.sourceStart + end, kind])
+                }
+              }
+              if (threshold < 1 && !nerIncomplete && attachmentSpreadsheetFormat(item)) {
+                const columns = groupPrivacyColumns(records.flatMap(record => record.targets.map(cell => ({ ...cell, source: record.text }))))
+                const evidence = [...columns.values()].map(samplePrivacyColumn).filter(cells => cells.length >= 12)
+                const hits = new Map<string, typeof spans>()
+                for (const cells of evidence) for (const cell of cells) {
+                  if (isPrivacyBusinessField(cell.field) || hits.has(cell.source)) continue
+                  hits.set(cell.source, await scan(cell.source, deadline, undefined, true, () => { nerIncomplete = true }))
+                }
+                if (!nerIncomplete) for (const cells of evidence) {
+                  const kind = inferPrivacyColumnKind(cells, threshold, settings.types, source => hits.get(source))
+                  if (!kind) continue
+                  const column = columns.get(cells[0].column)!
+                  const existing = [...spans].sort((a, b) => a[0] - b[0])
+                  let i = 0
+                  for (const cell of column) {
+                    if (!compatiblePrivacyColumnValue(kind, cell.value)) continue
+                    const start = cell.sourceStart + cell.value.length - cell.value.trimStart().length
+                    const end = cell.sourceStart + cell.value.trimEnd().length
+                    while (i < existing.length && existing[i][1] <= start) i++
+                    if (!(i < existing.length && existing[i][0] < end)) spans.push([start, end, kind])
+                  }
+                }
+              }
+            }
+          }
           catch { requestSignal.throwIfAborted(); nerIncomplete = settings.nerEnabled }
           const current = await loadSettings()
           requestSignal.throwIfAborted()
-          if (!current.enabled || current.nerEnabled !== settings.nerEnabled || current.types.join() !== settings.types.join()) return undefined
+          if (!stillCurrent(current)) return undefined
           return { text: redactKnowledgeText(text, spans, settings.types, aliases.replace, item.privacyFields).markdown, nerIncomplete }
         } catch {
           requestSignal.throwIfAborted()
@@ -108,9 +171,10 @@ export function createConversationAttachmentPrivacy(
     requestSignal.throwIfAborted()
     const current = await loadSettings()
     requestSignal.throwIfAborted()
-    if (safe === undefined || !current.enabled || current.nerEnabled !== settings.nerEnabled || current.types.join() !== settings.types.join())
+    if (safe === undefined || !stillCurrent(current)) {
+      reportUnsent(item.attachmentId)
       return { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' } as const
-    notifyDraft(safe.text)
+    }
     return { protected: true, text: safe.text, nerIncomplete: safe.nerIncomplete } as const
   }
   async function inlineContext(items: readonly ResolvedAttachmentInput[]) {
@@ -118,7 +182,7 @@ export function createConversationAttachmentPrivacy(
     let inlineUnits = inlineTextLimit
     for (const item of items) {
       const { enabled } = await turnSettings()
-      if (!protects(item, enabled) && !item.extractedText) continue
+      if (!preparesCopy(item, enabled) && !item.extractedText) continue
       const name = displayName(item, enabled)
       if (preparesCopy(item, enabled) && (item.extractedText?.length ?? 0) > inlineUnits) {
         entries.push(`附件 ${name}（ID: ${item.attachmentId}）：正文请使用 conversation_attachment 按需读取。`)

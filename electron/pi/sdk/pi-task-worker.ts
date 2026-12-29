@@ -26,6 +26,8 @@ export interface PiTaskWorkerContext {
   taskTitle?: string
   tracePhase?: string
   conversationProgress?: boolean
+  reportConversationPrivacy?: PiAgentSessionConfig['reportConversationPrivacy']
+  privacyFeedback?: NonNullable<Parameters<PiAgentSession['prompt']>[1]>['privacyFeedback']
   nodeTitle?: string
   taskId: string
   runId: string
@@ -201,6 +203,7 @@ export class PiTaskWorker {
         taskTitle: this.context.taskTitle,
         tracePhase: this.context.tracePhase,
         conversationProgress: this.context.conversationProgress,
+        reportConversationPrivacy: this.context.reportConversationPrivacy,
         nodeTitle: this.context.nodeTitle,
         runId: this.context.runId,
         enterpriseId: this.context.enterpriseId ?? this.context.subscriptionId,
@@ -324,7 +327,8 @@ export class PiTaskWorker {
     const timing = { taskId: this.context.taskId, modelRequests: 0, modelMs: 0, validationMs: 0, validations: 0,
       browserCalls: 0, connectMs: 0, connections: 0, reuses: 0, actionMs: 0, downloadMs: 0, publishMs: 0, steps: 0 }
     session.setDiagnostics?.({ timing, runId: this.context.runId, taskTitle: this.context.taskTitle, tracePhase: this.context.tracePhase,
-      nodeTitle: this.context.nodeTitle, modelTrace: this.context.modelTrace, conversationProgress: this.context.conversationProgress })
+      nodeTitle: this.context.nodeTitle, modelTrace: this.context.modelTrace, conversationProgress: this.context.conversationProgress,
+      reportConversationPrivacy: this.context.reportConversationPrivacy })
     void this.context.modelTrace?.({ phase: '', kind: 'status', text: `Pi 会话：${session.sessionId}\n会话文件：${session.sessionFile ?? '未提供'}\n运行标识：${this.context.runId}` }).catch(() => undefined)
     const subscribe = this.sessionAdapter
       ? (listener: (event: import('./pi-agent-runtime').PiAgentEvent) => void) => this.sessionAdapter!.subscribe(listener)
@@ -401,8 +405,9 @@ export class PiTaskWorker {
           const images = this.context.inputImages
             ? this.context.inputImages.map(image => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType }))
             : undefined
+          const privacyFeedback = this.context.privacyFeedback
           await session.prompt(nextPrompt, this.context.scriptSummary ? { scriptSummary: this.context.scriptSummary }
-            : images?.length || turnContext ? { images, turnContext } : undefined)
+            : images?.length || turnContext || privacyFeedback ? { images, turnContext, privacyFeedback } : undefined)
         } catch (error) {
           const intentionalAbort = yielded && error instanceof Error && isHandoffAbort(error.message) &&
             (session.getSettledResponse?.().stopReason === 'aborted' || error.name === 'AbortError' && error.message === 'Gateway retry cancelled.')

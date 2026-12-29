@@ -2,13 +2,12 @@ import { ATTACHMENT_DOCUMENT_PARSE_MAX_BYTES } from '../domain/attachment-extrac
 import { XLSX_RESULT_BYTES, type XlsxFailure, type XlsxQuery, type XlsxResult, type XlsxSample, type XlsxScalar } from '../domain/xlsx-analysis'
 import type { SpreadsheetFormat } from '../../src/shared/document-formats'
 import { readSpreadsheet, SpreadsheetReadError, type SpreadsheetCell, type SpreadsheetSheet } from './spreadsheet-reader'
-import { privacyHeaders, type PrivacyFieldLocations } from '../domain/privacy-fields'
-import { columnKey } from '../pi/sdk/gateway-egress-privacy'
+import type { PrivacyFieldLocations } from '../domain/privacy-fields'
+import { sheetPrivacyFields, spreadsheetToolPrivacyBlocks } from './spreadsheet-privacy-view'
 
-function sheetPrivacyFields(sheet: SpreadsheetSheet) {
-  return privacyHeaders((function* () {
-    for (const [row, cells] of sheet.rows) yield [row, [...cells].map(([col, cell]) => [col, cell.formula ? '0' : cell.text] as const)] as const
-  })(), columnKey)
+function samplePrivacyTargets(items: XlsxSample[], path: (string | number)[]) {
+  return items.flatMap((item, index) => item.state === 'value' && typeof item.value === 'string'
+    ? [{ address: item.address, value: item.value, path: [...path, index, 'value'] }] : [])
 }
 
 function samplePrivacyFields(items: XlsxSample[], fieldAt: ReturnType<typeof sheetPrivacyFields>, path: (string | number)[]): PrivacyFieldLocations {
@@ -112,7 +111,8 @@ function inspect(sheets: SpreadsheetSheet[]): XlsxResult {
   }
   const privacyFields = result.sheets.flatMap((info, index) => info.samples.length
     ? samplePrivacyFields(info.samples, sheetPrivacyFields(sheets[index]), ['sheets', index, 'samples']) : [])
-  return privacyFields.length ? { ...result, privacyFields } : result
+  const privacyScanBlocks = result.sheets.flatMap((info, index) => spreadsheetToolPrivacyBlocks(sheets[index], samplePrivacyTargets(info.samples, ['sheets', index, 'samples'])))
+  return { ...result, ...(privacyFields.length ? { privacyFields } : {}), ...(privacyScanBlocks.length ? { privacyScanBlocks } : {}) }
 }
 
 function matches(cell: Extract<ReadCell, { state: 'value' }>, expected: XlsxScalar, op: typeof import('../domain/xlsx-analysis').xlsxComparisons[number]): boolean {
@@ -174,7 +174,7 @@ function analyze(sheet: SpreadsheetSheet, range: ReturnType<typeof parseRange>, 
     hiddenRows: 0, skippedHiddenRows: 0, filledMergedKeyRows: 0,
   }
   const missing = columns.map(column => ({ column, blank: 0, error: 0, uncachedFormula: 0 }))
-  const groups = new Map<string, { key: XlsxScalar[]; count: number; sum: number; fields: (string | undefined)[] }>()
+  const groups = new Map<string, { key: XlsxScalar[]; count: number; sum: number; fields: (string | undefined)[]; origins: number[] }>()
   const fieldAt = sheetPrivacyFields(sheet)
   let groupKeySize = 0, total = 0, missingRows = 0
   for (let r = range.r1; r <= range.r2; r++) {
@@ -218,7 +218,8 @@ function analyze(sheet: SpreadsheetSheet, range: ReturnType<typeof parseRange>, 
       let group = groups.get(encoded)
       if (!group) {
         if (groups.size >= 20_000 || (groupKeySize += Buffer.byteLength(encoded)) > 4_000_000) fail('XLSX_BUDGET_EXCEEDED')
-        group = { key, count: 0, sum: 0, fields: keys.map(col => fieldAt(r, col)) }
+        const origins = keys.map(col => get(col).state === 'blank' ? anchors?.get(col)?.get(r) ?? r : r)
+        group = { key, count: 0, sum: 0, fields: keys.map((col, i) => fieldAt(origins[i], col)), origins }
         groups.set(encoded, group)
       } else {
         for (const [index, col] of keys.entries()) {
@@ -250,7 +251,9 @@ function analyze(sheet: SpreadsheetSheet, range: ReturnType<typeof parseRange>, 
   result.omittedGroups = eligible.length - result.groups.length
   const privacyFields = result.groups.flatMap((_, index) => eligible[index].fields.flatMap((field, key) =>
     field ? [{ path: ['groups', index, 'key', key], field }] : []))
-  return privacyFields.length ? { ...result, privacyFields } : result
+  const privacyScanBlocks = spreadsheetToolPrivacyBlocks(sheet, result.groups.flatMap((group, index) => group.key.flatMap((value, i) =>
+    typeof value === 'string' ? [{ address: `${columns[i]}${eligible[index].origins[i]}`, value, path: ['groups', index, 'key', i] }] : [])))
+  return { ...result, ...(privacyFields.length ? { privacyFields } : {}), ...(privacyScanBlocks.length ? { privacyScanBlocks } : {}) }
 }
 
 function visibleSheets(bytes: Uint8Array, format: SpreadsheetFormat) {
@@ -275,7 +278,8 @@ export async function queryXlsx(bytes: Uint8Array, query: XlsxQuery, format: Spr
   const result: XlsxResult = { operation: query.operation, sheet: query.sheet, range: query.range, cells }
   if (size(result) > XLSX_RESULT_BYTES) fail('XLSX_BUDGET_EXCEEDED')
   const privacyFields = samplePrivacyFields(cells, sheetPrivacyFields(sheet), ['cells'])
-  return privacyFields.length ? { ...result, privacyFields } : result
+  const privacyScanBlocks = spreadsheetToolPrivacyBlocks(sheet, samplePrivacyTargets(cells, ['cells']))
+  return { ...result, ...(privacyFields.length ? { privacyFields } : {}), ...(privacyScanBlocks.length ? { privacyScanBlocks } : {}) }
 }
 
 export async function readXlsxHeadings(bytes: Uint8Array, requestedSheets: readonly (string | undefined)[], format: SpreadsheetFormat = 'xlsx') {

@@ -21,6 +21,7 @@ export interface ResolvedAttachmentInput {
   extractedText?: string
   /** Local offsets into extractedText, not a model-facing contract. */
   privacyFields?: readonly import('./privacy-fields').PrivacyFieldSpan[]
+  privacyScanRanges?: readonly import('./privacy-fields').PrivacyTextRange[]
   extractionStatus: string
   extractionWarnings?: readonly string[]
 }

@@ -10,8 +10,134 @@ export type PrivacyFieldLocations = z.infer<typeof privacyFieldLocationsSchema>
 export type PrivacyFieldSpan = { start: number; end: number; field: string }
 export type PrivacyFieldLookup = (resultText: string, callId: string) => PrivacyFieldLocations | undefined
 
+const privacyPath = privacyFieldLocationsSchema.element.shape.path
+// Scan context is host-only. Targets point back to values that were actually requested.
+const columnScanCell = z.object({ start: z.number().int().min(0).max(100_000), end: z.number().int().min(1).max(100_000), field: z.string().max(80).optional(), column: z.string().max(64).optional() }).strict()
+export const privacyScanBlocksSchema = z.array(z.object({
+  text: z.string().min(1).max(100_000),
+  targets: z.array(columnScanCell.extend({ path: privacyPath })).max(400),
+  samples: z.array(columnScanCell.required({ column: true })).max(256).optional(),
+}).strict()).max(400)
+export type PrivacyScanBlocks = z.infer<typeof privacyScanBlocksSchema>
+export type PrivacyScanLookup = (resultText: string, callId: string) => PrivacyScanBlocks | undefined
+export type PrivacyScanCapture = (callId: string, resultText: string, blocks: PrivacyScanBlocks) => void
+const textRange = z.object({ start: z.number().int().min(0).max(100_000), end: z.number().int().min(1).max(100_000) }).strict()
+export const privacyTextRangesSchema = z.array(textRange.extend({ context: z.array(textRange).max(2).optional() }).strict()).max(50_000)
+export type PrivacyTextRange = z.infer<typeof privacyTextRangesSchema>[number]
+
+/** Intersect source-coordinate hits with a single target; no surrounding text is projected. */
+export function spansInPrivacyRange<K extends string>(spans: readonly (readonly [number, number, K])[], start: number, end: number): [number, number, K][] {
+  return spans.flatMap(([left, right, kind]) => left < end && right > start
+    ? [[Math.max(left, start) - start, Math.min(right, end) - start, kind] as [number, number, K]] : [])
+}
+
+type ScanCell = { field: string; value: string }
+/** Stable, source-neutral NER text. Map only the values, never the injected labels. */
+export function privacyRecordView<T extends ScanCell>(cells: readonly T[]) {
+  let text = ''
+  const targets = cells.flatMap(cell => {
+    const field = cell.field.trim()
+    if (!field || !cell.value.trim()) return []
+    if (text) text += '\n'
+    text += `${field}: `
+    const start = text.length
+    text += cell.value
+    return [{ ...cell, start, end: text.length }]
+  })
+  return { text, targets }
+}
+
+type TextCell = ScanCell & { sourceStart: number; sourceEnd: number; column: string; address?: string }
+
+const absentColumnValue = /^(?:n\/?a|n\/d|null|undefined|none|无|暂无|不适用|[-—–]+|\[\[SEP_[^\r\n]*\]\]|\[FORMULA_RESULT_NOT_CACHED\])$/iu
+export function columnSampleKey(value: string): string | undefined {
+  const key = value.normalize('NFKC').trim()
+  return key && !absentColumnValue.test(key) ? key : undefined
+}
+
+export type PrivacyColumnCell = { column: string; field?: string; value: string }
+export function groupPrivacyColumns<T extends PrivacyColumnCell>(cells: Iterable<T>): Map<string, T[]> {
+  const columns = new Map<string, T[]>()
+  for (const cell of cells) {
+    if (!columnSampleKey(cell.value)) continue
+    const column = columns.get(cell.column)
+    if (column) column.push(cell)
+    else columns.set(cell.column, [cell])
+  }
+  return columns
+}
+
+/** Fixed, evenly spaced evidence from the same decoded result, not from each requested slice. */
+export function samplePrivacyColumn<T extends { value: string }>(cells: readonly T[]): readonly T[] {
+  const byValue = new Map<string, T>()
+  for (const cell of cells) {
+    const key = columnSampleKey(cell.value)
+    if (key && !byValue.has(key)) byValue.set(key, cell)
+  }
+  const distinct = [...byValue.values()]
+  if (distinct.length <= 32) return distinct
+  return Array.from({ length: 32 }, (_, index) => distinct[Math.floor(index * (distinct.length - 1) / 31)]!)
+}
+const labelCell = /^[\p{L}_][\p{L}\p{N} _./（）()-]{0,63}$/u
+
+/** Recognize a bounded table section; never infer columns from arbitrary one-column prose. */
+export function* privacyTextRecordViews(text: string, classify: (field: string) => string | undefined) {
+  const lines = [...text.matchAll(/[^\r\n]+/g)].map(match => ({ text: match[0], start: match.index! }))
+  const wrapped = /^\s*Results:\s*$/iu.test(lines[0]?.text ?? '') && /^\s*Total rows:\s*\d+\s*$/iu.test(lines.at(-1)?.text ?? '')
+  const addressed = /^\s*\[[^\r\n\]]+\][ \t]*[\r\n][\s\S]*?^[A-Z]{1,3}\d+: /m.test(text)
+  const separator = (line: string) => /^[\s=+|-]+$/.test(line)
+  if (addressed) {
+    let fields = new Map<string, string>(), section = 0
+    for (const line of lines) {
+      if (/^\[[^\]]+\]$/.test(line.text.trim())) { fields = new Map(); section = line.start; continue }
+      const entries = [...line.text.matchAll(/(?:^|\t)(([A-Z]{1,3})\d+): (.*?)(?=\t[A-Z]{1,3}\d+: |$)/g)].map(match => {
+        const value = match[3], sourceEnd = line.start + match.index! + match[0].length
+        return { address: match[1], col: match[2], value, sourceStart: sourceEnd - value.length, sourceEnd }
+      })
+      if (!entries.length) continue
+      if (!fields.size || (entries.every(cell => labelCell.test(cell.value.trim())) && entries.some(cell => classify(cell.value)))) {
+        if (entries.every(cell => labelCell.test(cell.value.trim()))) {
+          fields = new Map(entries.map(cell => [cell.col, cell.value])); section = line.start
+        }
+        continue
+      }
+      const cells = entries.flatMap(cell => { const field = fields.get(cell.col); return field ? [{ ...cell, field, column: `${section}:${cell.col}` }] : [] })
+      if (cells.length) yield privacyRecordView(cells)
+    }
+    return
+  }
+  const hasDivider = wrapped && lines.length > 3 && separator(lines[2].text)
+  const body = wrapped ? lines.slice(1, -1).filter((_, index) => !hasDivider || index !== 1) : lines
+  const head = body[0]
+  if (!head || body.length < 2) return
+  const delimiter = ['\t', ',', ';'].find(value => head.text.includes(value))
+  if (!delimiter && !wrapped) return
+  const split = (line: typeof head): { value: string; sourceStart: number; sourceEnd: number }[] => {
+    const cells = delimiter ? line.text.split(delimiter) : [line.text]
+    let at = line.start
+    return cells.map(value => {
+      const sourceStart = at
+      at += value.length + 1
+      return { value, sourceStart, sourceEnd: at - 1 }
+    })
+  }
+  const headers = split(head).map(cell => cell.value.trim())
+  if (!headers.every(field => labelCell.test(field)) || new Set(headers).size !== headers.length) return
+  // Quoted or multiline CSV is handled by the existing raw-text/rule path until it can be mapped losslessly here.
+  if (body.some(line => line.text.includes('"') || split(line).length !== headers.length)) return
+  for (const line of body.slice(1)) {
+    const cells: TextCell[] = split(line).map((cell, i) => ({ ...cell, field: headers[i], column: String(i) }))
+    yield privacyRecordView(cells)
+  }
+}
+
 // Preserve the original text and offsets, including quoted CSV fields.
 export function delimitedPrivacyFields(text: string, classify: (field: string) => string | undefined): PrivacyFieldSpan[] {
+  if (/^\s*Results:[ \t]*\r?\n/iu.test(text)) {
+    const wrapped = [...privacyTextRecordViews(text, classify)].flatMap(view => view.targets.flatMap(cell =>
+      classify(cell.field) ? [{ start: cell.sourceStart, end: cell.sourceEnd, field: cell.field }] : []))
+    if (wrapped.length) return wrapped
+  }
   if (!/[,\t;]/.test(text) || /^(?:\s*```|\s*~~~)/.test(text)) return []
   const directive = /^\ufeff?sep=([,\t;])(?:\r\n|\r|\n)/i.exec(text)
   const sourceStart = directive?.[0].length ?? (text.startsWith('\ufeff') ? 1 : 0)

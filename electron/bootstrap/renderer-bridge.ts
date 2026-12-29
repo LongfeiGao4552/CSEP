@@ -111,10 +111,6 @@ export class RendererBridge implements RendererPort {
     this.send(EVENT_CHANNELS.UPDATE_STATE_CHANGED, state)
   }
 
-  clientPrivacyNotice(notice: import('../../src/shared/ipc').ClientPrivacyNotice): void {
-    this.send(EVENT_CHANNELS.CLIENT_PRIVACY_NOTICE, notice)
-  }
-
   windowCloseRequested(requestId: number): void {
     this.send(EVENT_CHANNELS.WINDOW_CLOSE_REQUESTED, requestId)
   }

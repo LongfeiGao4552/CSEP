@@ -127,9 +127,7 @@ if (deepLinks.primary) app.whenReady().then(async () => {
     configureClientPrivacyModel(app.isPackaged
       ? join(process.resourcesPath, 'privacy-ner')
       : join(app.getAppPath(), 'resources', 'privacy-ner', 'staged', `${process.platform}-${process.arch}`), app.isPackaged);
-    installClientPrivacy(app.getPath('userData'), notice => {
-      if (bridge.currentWindow()?.isVisible()) bridge.clientPrivacyNotice(notice);
-    }, () => {
+    installClientPrivacy(app.getPath('userData'), () => undefined, () => {
       const owner = backend.currentScope();
       return owner ? { ...owner, revision: backend.authSession.getSessionRevision() } : undefined;
     }, {

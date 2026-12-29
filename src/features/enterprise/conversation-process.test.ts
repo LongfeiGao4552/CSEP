@@ -21,6 +21,8 @@ import { ResultFileCard } from '../../components/workspace/ResultFileCard'
 import { DocumentPreviewButton } from '../../components/workspace/DocumentPreviewButton'
 import { SaveWordCopyButton } from '../../components/workspace/SaveWordCopyButton'
 import { FeedbackProvider } from '../../components/feedback/FeedbackProvider'
+import { ConversationPrivacyToast, MessagePrivacyStatus } from '../../components/feedback/ClientPrivacyDialog'
+import { CONVERSATION_PRIVACY_EVENT, claimConversationPrivacyToast } from '../../shared/conversation-privacy'
 import * as fileMenuActions from '../../components/workspace/file-menu-actions'
 import * as scheduledCreation from '../../shared/scheduled-creation'
 import * as runtimeFeedback from '../../shared/runtime-feedback'
@@ -39,6 +41,7 @@ const dependencies: Record<string, unknown> = {
   '../../features/enterprise/use-arrangement-transcript': {},
   '../../features/enterprise/conversation-transcript': transcript,
   './ConversationProcess': { ConversationProcessView },
+  '../feedback/ClientPrivacyDialog': { MessagePrivacyStatus },
   './scheduled/CreationProgress': { CreationProgress },
   './DiagnosticExport': { DiagnosticExport },
   './EmployeeFace': { EmployeeFace: ({ employee }: { employee?: { id: string } }) => employee
@@ -70,6 +73,68 @@ compileFunction(ts.transpileModule(readFileSync(filename, 'utf8'), { compilerOpt
   return dependencies[id]
 }, componentModule.exports, componentModule)
 const { ConversationMessagesView } = componentModule.exports as typeof import('../../components/enterprise/ConversationMessages')
+
+test('shows a plain masking badge for actual replacements even when a tool fails, and never for an incomplete scan alone', () => {
+  const work = { id: 'task', updatedAt: 10, messages: [
+    { id: 'first', role: 'user', content: '第一条消息', runId: 'run-a', createdAt: 1 },
+    { id: 'second', role: 'user', content: '第二条消息', runId: 'run-b', createdAt: 2 },
+  ] } as WorkItem
+  const event = (sequence: number, data: unknown, runId = 'run-a'): TaskExecutionEvent => ({
+    taskId: 'task', runId, subscriptionId: 'sub', sequence, type: CONVERSATION_PRIVACY_EVENT, occurredAt: sequence, data,
+  })
+  const first = { attachment: ['手机号'], text: [], tool: [], incomplete: false, attachmentUnavailable: false }
+  const runs = buildConversationTranscript([event(1, first), event(2, { masked: true, unsentAttachmentIds: [] }),
+    { ...event(3, { toolId: 'sheet-1', toolName: 'xlsx_file', success: false }), type: 'tool_execution_end' },
+    event(4, { ...first, attachment: [], incomplete: true }, 'run-b')])
+  const html = renderWithFeedback(React.createElement(ConversationMessagesView, {
+    work, employees: [], preparing: false, loading: false, error: null, onReload() {}, runs,
+  }))
+  assert.equal([...html.matchAll(/<span class="ent-message-privacy"/g)].length, 1)
+  assert.match(html, /第一条消息[\s\S]*已脱敏[\s\S]*第二条消息/)
+  assert.doesNotMatch(html, /脱敏识别不完整|手机号|client-privacy-toast|ent-message-privacy-details/)
+  assert.equal(runs[0]?.entries.length, 1)
+  assert.equal(runs[0]?.entries[0]?.state, 'failed')
+  assert.equal(runs[1]?.privacyStatus?.masked, false)
+})
+
+test('renders the A-01 toast as a two-line status without a dismiss or focusable control', () => {
+  const render = (visible: boolean) => renderWithFeedback(React.createElement(ConversationPrivacyToast, { noticeKey: visible ? 'run-a' : null }))
+  assert.match(render(false), /role="status" aria-live="polite"/)
+  assert.doesNotMatch(render(false), /已脱敏|原件不变/)
+  const html = render(true)
+  assert.match(html, /<strong>已脱敏<\/strong><span>仅对发给模型的副本脱敏，原件不变。<\/span>/)
+  assert.doesNotMatch(html, /<button|tabindex|role="dialog"/i)
+})
+
+test('offers one live notice per matching turn, including consecutive turns in the same conversation', () => {
+  const seen = new Set<string>()
+  const claim = (runId: string, masked: boolean, taskId = 'same-task') =>
+    claimConversationPrivacyToast(seen, { taskId, runId, data: { masked, unsentAttachmentIds: [] } })
+  assert.equal(claim('run-a', false), undefined)
+  const first = claim('run-a', true)
+  assert.ok(first)
+  assert.equal(claim('run-a', true), undefined)
+  const second = claim('run-b', true)
+  assert.ok(second && second !== first)
+  assert.equal(claim('run-a', true), undefined)
+  assert.equal(claim('run-b', true), undefined)
+  assert.equal(claim('run-c', false), undefined)
+  assert.equal(claim('', true), undefined)
+  assert.ok(claim('run-b', true, 'another-task'))
+})
+
+test('keeps a withheld attachment note on its own card without a masking badge', () => {
+  const file = { byteLength: 10, sha256: 'a'.repeat(64), importSource: 'picker' as const, extractionStatus: 'ready' as const, warnings: [], mediaType: 'text/plain' }
+  const work = { id: 'task', updatedAt: 10, messages: [{ id: 'first', role: 'user', content: '', runId: 'run-a', createdAt: 1,
+    attachments: [{ ...file, attachmentId: 'omitted', displayName: 'omitted.txt' }, { ...file, attachmentId: 'other', displayName: 'other.txt' }] }] } as unknown as WorkItem
+  const html = renderWithFeedback(React.createElement(ConversationMessagesView, {
+    work, employees: [], preparing: false, loading: false, error: null, onReload() {},
+    runs: [{ runId: 'run-a', entries: [], privacyStatus: { masked: false, unsentAttachmentIds: ['omitted'] } }],
+  }))
+  assert.match(html, /omitted\.txt[\s\S]*本次附件读取未提供正文[\s\S]*other\.txt/)
+  assert.equal([...html.matchAll(/本次附件读取未提供正文/g)].length, 1)
+  assert.doesNotMatch(html, /已脱敏/)
+})
 
 test('renders historical reply headers with their own names and avatars after the composer changes employee', () => {
   const work = { id: 'task', currentEmployeeId: 'next', currentEmployeeName: '新员工', updatedAt: 4, messages: [

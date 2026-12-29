@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createClientPrivacySession, type ClientRestore } from './client-privacy'
 import type { PrivacyAliasLookup } from './gateway-egress-privacy'
 import { tokenPattern } from './gateway-egress-privacy'
-import { privacyFieldLocationsSchema, type PrivacyFieldLocations } from '../../domain/privacy-fields'
+import { privacyFieldLocationsSchema, privacyScanBlocksSchema, type PrivacyFieldLocations, type PrivacyScanBlocks, type PrivacyScanCapture } from '../../domain/privacy-fields'
 import { isContextOverflow, lazyStream, type Api, type AssistantMessage, type AssistantMessageEvent, type Context, type Message, type Model, type SimpleStreamOptions, type StreamFunction } from '@earendil-works/pi-ai'
 import {
   buildContextEntries, buildSessionContext, estimateTokens, migrateSessionEntries, parseSessionEntries,
@@ -993,7 +993,7 @@ export function normalizeEvent(event: AgentSessionEvent, progressBlockPrefix?: s
 
 export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, pythonExecutable?: string,
   scheduledSkills?: { resolve: ReturnType<typeof bindScheduledSkills>['resolve'] },
-  skillDirectoryAlias?: ReturnType<typeof bindScheduledSkills>['resolveDirectory']): ExtensionFactory[] {
+  skillDirectoryAlias?: ReturnType<typeof bindScheduledSkills>['resolveDirectory'], capturePrivacyScan?: PrivacyScanCapture): ExtensionFactory[] {
   // Browser owners may outlive the task. Keep collected inputs with this run's Python tool.
   const tableInputs = new Map<string, Buffer>()
   const collectionInputs = (name: string, active: string[]) => name === BROWSER_COLLECT_TABLE &&
@@ -1013,8 +1013,8 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
         tool.name === SPREADSHEET_CONVERT_TOOL && spreadsheetConvertEnabled(config)) pi.registerTool(tool)
     }
     if (selected.includes(CURRENT_TIME_TOOL_NAME)) pi.registerTool(currentTimeToolDefinition())
-    if (conversationAttachmentsEnabled(config) && config.conversationAttachments) pi.registerTool(conversationAttachmentTool(config.conversationAttachments))
-    if (workspaceXlsxEnabled(config)) pi.registerTool(workspaceXlsxTool(config))
+    if (conversationAttachmentsEnabled(config) && config.conversationAttachments) pi.registerTool(conversationAttachmentTool(config.conversationAttachments, capturePrivacyScan))
+    if (workspaceXlsxEnabled(config)) pi.registerTool(workspaceXlsxTool(config, capturePrivacyScan))
     if (!config.disableTools && config.localMedia) pi.registerTool(localMediaTool(config.localMedia))
     if (!config.disableTools && config.sendWechatFile) pi.registerTool(wechatSendFileTool(config.sendWechatFile))
     if (!config.disableTools && config.sendWechat) pi.registerTool(wechatSendTool(config.sendWechat))
@@ -1446,7 +1446,7 @@ class PiCodingAgentSession implements PiAgentSession {
       update: (config: PiSessionDiagnostics) => void
       purpose: (purpose: string) => void
       observe: (event: AgentSessionEvent) => void
-      startPrompt: (turnContext?: string) => void
+      startPrompt: (turnContext?: string, feedback?: NonNullable<Parameters<PiAgentSession['prompt']>[1]>['privacyFeedback']) => void
       endPrompt: () => void
       contextOverhead: (timestamp: number) => ReturnType<typeof estimateRequestOverhead>
       describeSkill?: ReturnType<typeof bindScheduledSkills>['describe']
@@ -1763,7 +1763,7 @@ class PiCodingAgentSession implements PiAgentSession {
     if (this.diagnostics?.current().vision === false && options?.images?.length) {
       throw new AppError('MODEL_NOT_ALLOWED', { message: RUNTIME_FAILURE_MESSAGES.MODEL_VISION_UNSUPPORTED })
     }
-    this.diagnostics?.startPrompt(options?.turnContext)
+    this.diagnostics?.startPrompt(options?.turnContext, options?.privacyFeedback)
     this.toolProgress.reset()
     this.settledResponse = { text: '' }
     this.requestTracker?.startPrompt()
@@ -1900,8 +1900,28 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
     let requestNumber = 0
     const traceSessionId = randomUUID()
     const preparePrivacy = config.prepareClientPrivacy ?? createClientPrivacySession(traceSessionId)
+    // Never put unread workbook cells in SDK details, traces, or session files.
+    const scanContexts = new Map<string, { text: string; blocks: PrivacyScanBlocks }>()
+    let retainedScanUnits = 0
+    const capturePrivacyScan: PrivacyScanCapture = (id, text, blocks) => {
+      const parsed = privacyScanBlocksSchema.safeParse(blocks)
+      if (!parsed.success) return
+      const key = id.split('|')[0]
+      const previous = scanContexts.get(key)
+      if (previous) retainedScanUnits -= previous.blocks.reduce((sum, block) => sum + block.text.length, 0)
+      scanContexts.delete(key)
+      scanContexts.set(key, { text, blocks: parsed.data })
+      retainedScanUnits += parsed.data.reduce((sum, block) => sum + block.text.length, 0)
+      while (scanContexts.size > 64 || retainedScanUnits > 4_000_000 && scanContexts.size > 1) {
+        const first = scanContexts.keys().next().value!
+        retainedScanUnits -= scanContexts.get(first)!.blocks.reduce((sum, block) => sum + block.text.length, 0)
+        scanContexts.delete(first)
+      }
+    }
     let requestsInPrompt = 0
     let turnContext: string | undefined
+    let privacyFeedback: NonNullable<Parameters<PiAgentSession['prompt']>[1]>['privacyFeedback']
+    let promptedUser: Extract<Message, { role: 'user' }> | undefined
     let requestPurpose = config.resumeSessionFile ? '恢复执行' : '首次执行'
     let observedKind = 'execution'
     log.trace('createSession started', {
@@ -2065,6 +2085,18 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
               const number = ++requestNumber
               const purpose = recovery ? '历史上下文恢复' : promptTurnIndex === 0 ? requestPurpose : '工具执行后续轮'
               const requestKind = snapshot?.kind ?? (recovery ? 'recovery' : observedKind)
+              let userIndex = requestContext.messages.length - 1
+              while (userIndex >= 0 && requestContext.messages[userIndex]?.role !== 'user') userIndex--
+              const reportPrivacy = promptedUser && requestKind !== 'compaction' &&
+                requestContext.messages[userIndex]?.timestamp === promptedUser.timestamp ? config.reportConversationPrivacy : undefined
+              const toolResultIds = new Set<string>(), attachmentResultIds = new Set<string>()
+              if (reportPrivacy) for (const message of requestContext.messages.slice(userIndex + 1)) {
+                if (message.role !== 'toolResult') continue
+                const id = message.toolCallId.split('|')[0]!
+                toolResultIds.add(id)
+                if (message.toolName === CONVERSATION_ATTACHMENT_TOOL) attachmentResultIds.add(id)
+              }
+              const feedbackScope = { ...privacyFeedback, turnContext: currentTurnContext, toolResultIds, attachmentResultIds }
               const requestId = `${config.runId}-${traceSessionId}-${number}`
               let startedAt = Date.now()
               let headersMs: number | undefined
@@ -2151,7 +2183,10 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                     const checked = await preparePrivacy(wire, options?.signal, protocol, staticPrivacyPromptSections, config.conversationAttachmentAliasLookup, (text, id) => {
                       const entry = resultFields.get(id.split('|')[0])
                       return entry?.text === text ? entry.fields : undefined
-                    })
+                    }, reportPrivacy, (text, id) => {
+                      const entry = scanContexts.get(id.split('|')[0])
+                      return entry?.text === text ? entry.blocks : undefined
+                    }, feedbackScope)
                     if (checked.coverageIncomplete) void requestRecord({ phase: '', kind: 'status', text: '本机隐私保护：部分内容结构未能完整识别，已保留可用的脱敏结果。' })
                     if (checked.nerIncomplete) void requestRecord({ phase: '', kind: 'status', text: '本机隐私保护：本次智能识别未完整覆盖，已保留规则脱敏和已有识别结果。' })
                     clientRestore = checked.restore
@@ -2521,7 +2556,7 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
       const resourceLoader = new DefaultResourceLoader({
         cwd: config.workspaceDir,
         agentDir: config.agentDir,
-        extensionFactories: buildExtensions(config, mcp, pythonExecutable, scheduledSkills, skillDirectoryAlias),
+        extensionFactories: buildExtensions(config, mcp, pythonExecutable, scheduledSkills, skillDirectoryAlias, capturePrivacyScan),
         noExtensions: !!config.isolatedWorkspace,
         ...skillLoader,
         ...(skillPolicy && (scheduledPolicy || scriptSkillDirectories) ? { skillsOverride: (base: ReturnType<PiLoadSkills>) => {
@@ -2591,10 +2626,13 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
         },
         update: next => { originalRecorder = next.modelTrace; config = { ...config, ...next, modelTrace: next.modelTrace ? record : undefined } },
         purpose: value => { requestPurpose = value },
-        startPrompt: context => { requestsInPrompt = 0; observedKind = 'execution'; turnContext = context },
-        endPrompt: () => { turnContext = undefined },
+        startPrompt: (context, feedback) => {
+          requestsInPrompt = 0; observedKind = 'execution'; turnContext = context; privacyFeedback = feedback; promptedUser = undefined
+        },
+        endPrompt: () => { turnContext = undefined; privacyFeedback = undefined; promptedUser = undefined },
         contextOverhead: timestamp => latestOverhead?.timestamp === timestamp ? latestOverhead?.value : undefined,
         observe: event => {
+          if (event.type === 'message_start' && event.message.role === 'user') promptedUser = event.message
           if (event.type === 'compaction_start') observedKind = 'compaction'
           else if (event.type === 'auto_retry_start') observedKind = 'retry'
           else if (event.type === 'compaction_end' || event.type === 'auto_retry_end') observedKind = 'execution'

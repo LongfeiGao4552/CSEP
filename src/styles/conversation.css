@@ -12,6 +12,11 @@
 .ent-reply-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ent-brand-solid); }
 .ent-new-content { display: flex; margin: 0 auto 8px; }
 .ent-message-time { color: var(--ent-ink-3); font-size: var(--ent-fs-note); }
+.ent-message-meta { display: flex; align-items: center; gap: 8px; max-inline-size: 100%; }
+.ent-message-privacy { display: inline-flex; align-items: center; gap: 4px; color: var(--ent-ink-2); font-size: var(--ent-fs-note); line-height: 1.4; white-space: nowrap; }
+.ent-message-privacy svg { flex: none; }
+.ent-message-attachment-with-note { display: grid; justify-items: end; gap: 4px; min-inline-size: 0; max-inline-size: 100%; }
+.ent-message-attachments .ent-attachment-privacy-omission { color: var(--ent-ink-2); font-size: var(--ent-fs-note); line-height: 1.4; text-align: end; white-space: normal; }
 .ent-conversation-results { width: 100%; margin: 8px 0; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
 .ent-conversation-results .result-file-card { border-color: var(--ent-line); background: var(--ent-panel); }
 .ent-conversation-results .result-file-preview { background: var(--ent-panel-subtle); }

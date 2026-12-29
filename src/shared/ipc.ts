@@ -20,9 +20,12 @@ export type ClientPrivacyNotice = { kind: 'masked'; count: number; categories: C
 export const CLIENT_PRIVACY_TYPES = ['bank', 'identity', 'phone', 'address', 'email', 'account', 'ip_address', 'url', 'credential', 'private_date', 'person'] as const
 export type ClientPrivacyType = typeof CLIENT_PRIVACY_TYPES[number]
 export const DEFAULT_CLIENT_PRIVACY_TYPES = CLIENT_PRIVACY_TYPES.filter(type => type !== 'person' && type !== 'private_date')
-export type ClientPrivacyPreferences = { enabled: boolean; nerEnabled: boolean; types: ClientPrivacyType[]; modelConfigured: boolean; nerStatus: 'missing' | 'standby' | 'ready' | 'failed'; mappingAvailable: boolean }
+export const CLIENT_PRIVACY_COLUMN_THRESHOLDS = [0.35, 0.65, 1] as const
+export type ClientPrivacyColumnThreshold = typeof CLIENT_PRIVACY_COLUMN_THRESHOLDS[number]
+export const DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD: ClientPrivacyColumnThreshold = 0.35
+export type ClientPrivacyPreferences = { enabled: boolean; nerEnabled: boolean; columnThreshold: ClientPrivacyColumnThreshold; types: ClientPrivacyType[]; modelConfigured: boolean; nerStatus: 'missing' | 'standby' | 'ready' | 'failed'; mappingAvailable: boolean }
 export type ClientPrivacyMapping = { alias: string; category: ClientPrivacyCategory; at: number }
-export type ClientPrivacyCommand = { type: 'get' } | { type: 'set'; enabled: boolean } | { type: 'ner'; nerEnabled: boolean } | { type: 'scope'; types: ClientPrivacyType[] } | { type: 'list-mappings' } | { type: 'reveal'; alias: string; theme: 'light' | 'dark' } | { type: 'close-preview'; previewId: string } | { type: 'delete-mapping'; alias: string } | { type: 'delete-mappings'; aliases: string[] }
+export type ClientPrivacyCommand = { type: 'get' } | { type: 'set'; enabled: boolean } | { type: 'ner'; nerEnabled: boolean } | { type: 'column-threshold'; columnThreshold: ClientPrivacyColumnThreshold } | { type: 'scope'; types: ClientPrivacyType[] } | { type: 'list-mappings' } | { type: 'reveal'; alias: string; theme: 'light' | 'dark' } | { type: 'close-preview'; previewId: string } | { type: 'delete-mapping'; alias: string } | { type: 'delete-mappings'; aliases: string[] }
 export type ClientPrivacyRevealStatus = 'shown-locally' | 'missing' | 'storage-unavailable'
 export type ClientPrivacyResult = { preferences?: ClientPrivacyPreferences; mappings?: ClientPrivacyMapping[]; previewId?: string; revealStatus?: ClientPrivacyRevealStatus }
 import type { SpeechAudio, SpeechPermission, SpeechResult, SpeechStart } from './speech-contracts'
@@ -455,7 +458,6 @@ export interface ElectronAPI {
   setWindowTheme: (theme: WindowTheme) => Promise<IpcCommandResult>
   reportRenderFailure?: (kind: 'TypeError' | 'RangeError' | 'ReferenceError' | 'Error') => Promise<IpcCommandResult>
   windowClose: (command: WindowCloseCommand) => Promise<IpcCommandResult & { data?: WindowCloseBehavior }>
-  onClientPrivacyNotice: (callback: (notice: ClientPrivacyNotice) => void) => () => void
   clientPrivacy: (command: ClientPrivacyCommand) => Promise<IpcCommandResult & { data?: ClientPrivacyResult }>
   pasteIntoFocusedEditor: () => Promise<IpcCommandResult>
   onWindowCloseRequested: (callback: (requestId: number) => void) => () => void

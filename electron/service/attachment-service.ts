@@ -729,7 +729,7 @@ export class AttachmentService {
           guard()
           const file = { ...ref, displayName: item.displayName, mediaType: item.mediaType, byteLength: item.byteLength,
             extractionStatus: item.extractionStatus, extractionWarnings: item.warnings, extractedText: texts.get(item.attachmentId)?.text,
-            privacyFields: texts.get(item.attachmentId)?.privacyFields,
+            privacyFields: texts.get(item.attachmentId)?.privacyFields, privacyScanRanges: texts.get(item.attachmentId)?.privacyScanRanges,
             readPath: files.path(item.attachmentId) }
           attachments.push(file)
           if (item.mediaType.startsWith('image/')) images.push({ ...file, bytes })
@@ -817,7 +817,7 @@ export class AttachmentService {
     const paths = await this.store.pool?.describe(scope, taskId, refs, true)
     const attachments = (await this.describeInputs(scope, taskId, refs, metadata.items, paths, true))
       .map(item => ({ ...item, extractedText: metadata.extractionTextById[item.attachmentId],
-        privacyFields: metadata.privacyFieldsById?.[item.attachmentId] }))
+        privacyFields: metadata.privacyFieldsById?.[item.attachmentId], privacyScanRanges: metadata.privacyScanRangesById?.[item.attachmentId] }))
     if (attachments.length !== refs.length) throw new Error('ATTACHMENT_REFERENCE_INVALID')
     const images: Array<ResolvedAttachmentInput & { bytes: Uint8Array }> = []
     let remaining = attachmentImportLimits.maxTotalBytes

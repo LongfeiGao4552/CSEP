@@ -247,7 +247,6 @@ export const EVENT_CHANNELS = {
   BROWSER_WORKSPACE_CHANGED: 'browser-workspace:changed',
   WINDOW_EXPANDED_CHANGED: 'window:expanded-changed',
   WINDOW_CLOSE_REQUESTED: 'window:close-requested',
-  CLIENT_PRIVACY_NOTICE: 'privacy:notice',
   SKILL_IMPORT_STATE_CHANGED: 'skill-import:state-changed',
   WECHAT_SHARE_AVAILABLE: 'wechat-share:available',
   UPDATE_STATE_CHANGED: 'update:state-changed',

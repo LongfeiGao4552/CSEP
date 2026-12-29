@@ -18,7 +18,7 @@ import { fileStorageCommand } from '../../../src/shared/file-storage'
 import { windowsWechatShareStatusSchema } from '../../../src/shared/windows-wechat-share-contracts'
 import { WINDOW_CHROME_HEIGHT, WINDOW_THEME_COLORS } from '../../common/window-layout'
 import { INVOKE_CHANNELS, SEND_CHANNELS } from '../channels'
-import { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_TYPES } from '../../../src/shared/ipc'
+import { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_COLUMN_THRESHOLDS, CLIENT_PRIVACY_TYPES } from '../../../src/shared/ipc'
 import { clientPrivacySettings, deleteClientPrivacyMapping, deleteClientPrivacyMappings, listClientPrivacyMappings, revealClientPrivacyMapping, setClientPrivacySettings } from '../../pi/sdk/client-privacy'
 import { NO_INPUT, listener, route } from '../router'
 
@@ -62,6 +62,7 @@ export const systemRoutes = [
     z.object({ type: z.literal('get') }).strict(),
     z.object({ type: z.literal('set'), enabled: z.boolean() }).strict(),
     z.object({ type: z.literal('ner'), nerEnabled: z.boolean() }).strict(),
+    z.object({ type: z.literal('column-threshold'), columnThreshold: z.literal(CLIENT_PRIVACY_COLUMN_THRESHOLDS) }).strict(),
     z.object({ type: z.literal('scope'), types: z.array(z.enum(CLIENT_PRIVACY_TYPES)).max(CLIENT_PRIVACY_TYPES.length) }).strict(),
     z.object({ type: z.literal('list-mappings') }).strict(),
     z.object({ type: z.literal('reveal'), alias: z.string().max(64).regex(new RegExp(`^(?:${CLIENT_PRIVACY_ALIAS})$`)), theme: windowTheme }).strict(),

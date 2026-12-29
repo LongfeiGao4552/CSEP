@@ -7,6 +7,7 @@ import { resolveUnlinkedChild, resolveUnlinkedDirectory } from './workspace-resu
 import { backupPath, diagnoseJsonWithBackup, readJsonFile, writeJsonAtomic } from './atomic-file'
 import { WriteChain } from './write-chain'
 import { attachmentPrivacyFieldsSchema } from '../domain/attachment-extraction'
+import { privacyTextRangesSchema } from '../domain/privacy-fields'
 
 export const attachmentWrites = new WriteChain()
 
@@ -17,6 +18,7 @@ export const savedManifest = manifest.extend({
   snapshot: savedSnapshot.optional(), snapshots: z.array(savedSnapshot).optional(),
   extractionTextById: z.record(z.string(), z.string()).optional(),
   privacyFieldsById: z.record(z.string(), attachmentPrivacyFieldsSchema).optional(),
+  privacyScanRangesById: z.record(z.string(), privacyTextRangesSchema).optional(),
 }).refine(value => {
   const history = value.snapshots ?? (value.snapshot ? [value.snapshot] : [])
   if (!history.length || (value.snapshot && JSON.stringify(history.at(-1)) !== JSON.stringify(value.snapshot))) return false

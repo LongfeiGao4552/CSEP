@@ -112,6 +112,10 @@
 .ent-privacy-setting-row label { display: flex; align-items: center; gap: 9px; width: fit-content; color: var(--ent-ink); font-size: var(--ent-fs-body); font-weight: 600; }
 :is(.ent-privacy-settings, .ent-privacy-manager) input[type='checkbox'] { flex: none; accent-color: var(--privacy-focus); }
 :is(.ent-privacy-settings, .ent-privacy-scope-dialog) small, .ent-privacy-scope p { color: var(--ent-ink-2); font-size: var(--ent-fs-body); }
+.ent-privacy-column-choice { inline-size: min(100%, 22rem); min-block-size: 44px; margin-block: 4px; }
+.ent-privacy-column-choice:not(:disabled):hover { border-color: var(--privacy-focus); }
+.ent-privacy-column-choice:not(:disabled):active { background-color: var(--ent-brand-softer); }
+.ent-privacy-column-choice:disabled { cursor: not-allowed; opacity: .65; }
 .ent-privacy-settings-entries { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ent-privacy-entry-count { color: var(--ent-ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
 .ent-privacy-scope { display: grid; align-content: start; gap: 14px; }

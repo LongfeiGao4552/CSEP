@@ -4,10 +4,10 @@ import type { AttachmentExtraction } from '../domain/attachment-extraction'
 import { LEGACY_WORD_MIME } from '../common/legacy-word-format'
 import { readLegacyWordText } from './legacy-word-text'
 import { spreadsheetFormatForMediaType } from '../../src/shared/document-formats'
-import { decodeDocumentText, readSpreadsheet, spreadsheetAddress } from './spreadsheet-reader'
+import { decodeDocumentText, readSpreadsheet } from './spreadsheet-reader'
 import { extractPdfText } from './pdf-text-extractor'
-import { delimitedPrivacyFields, privacyHeaders, type PrivacyFieldSpan } from '../domain/privacy-fields'
-import { columnKey } from '../pi/sdk/gateway-egress-privacy'
+import { spreadsheetAttachmentPrivacyView } from './spreadsheet-privacy-view'
+import type { PrivacyFieldSpan, PrivacyTextRange } from '../domain/privacy-fields'
 
 const maxText = 100000
 const parser = new XMLParser({ removeNSPrefix: true, parseTagValue: false, processEntities: false })
@@ -37,14 +37,19 @@ export async function extractAttachment(mediaType: string, bytes: Uint8Array): P
   if (mediaType.startsWith('image/')) return { status: 'not-required', text: '', warnings: [] }
   try {
     let text = ''
-    const privacyFields: PrivacyFieldSpan[] = []
+    let privacyFields: PrivacyFieldSpan[] = [], privacyScanRanges: PrivacyTextRange[] = []
     const spreadsheet = spreadsheetFormatForMediaType(mediaType)
-    if (mediaType.startsWith('text/') || ['application/json', 'application/xml'].includes(mediaType)) {
+    if (spreadsheet) {
+      if (spreadsheet === 'csv' || spreadsheet === 'tsv') {
+        const { encoding } = decodeDocumentText(bytes)
+        if (encoding !== 'UTF8') warnings.push(`ENCODING_${encoding}`)
+      } else warnings.push('FORMULAS_NOT_EXECUTED')
+      ;({ text, privacyFields, privacyScanRanges } = spreadsheetAttachmentPrivacyView(readSpreadsheet(bytes, spreadsheet), maxText))
+    } else if (mediaType.startsWith('text/') || ['application/json', 'application/xml'].includes(mediaType)) {
       const decoded = decodeDocumentText(bytes)
       text = decoded.text
       if (decoded.encoding !== 'UTF8') warnings.push(`ENCODING_${decoded.encoding}`)
       if (text.includes('\u0000')) throw new Error('BINARY_TEXT_INPUT')
-      if (spreadsheet && text.length <= maxText) privacyFields.push(...delimitedPrivacyFields(text, columnKey))
     } else if (mediaType === LEGACY_WORD_MIME) {
       text = await readLegacyWordText(bytes)
       warnings.push('LAYOUT_AND_EMBEDDED_IMAGES_NOT_EXTRACTED')
@@ -57,33 +62,9 @@ export async function extractAttachment(mediaType: string, bytes: Uint8Array): P
         if (text.length > maxText) break
       }
       warnings.push('LAYOUT_AND_EMBEDDED_IMAGES_NOT_EXTRACTED')
-    } else if (spreadsheet) {
-      for (const sheet of readSpreadsheet(bytes, spreadsheet)) {
-        text += `\n[${sheet.name}]\n`
-        const fieldAt = privacyHeaders((function* () {
-          for (const [row, cells] of sheet.rows) yield [row, [...cells].map(([col, cell]) => [col, cell.formula ? '0' : cell.text] as const)] as const
-        })(), columnKey)
-        for (const [row, cells] of sheet.rows) {
-          if (text.length >= maxText) break
-          let separator = ''
-          for (const [column, cell] of cells) {
-            const value = cell.formula && cell.value === undefined ? '[FORMULA_RESULT_NOT_CACHED]' : cell.text
-            const label = `${separator}${spreadsheetAddress(row, column)}: `
-            const start = text.length + label.length, end = start + value.length
-            text += label + value
-            const field = fieldAt(row, column)
-            if (field && end > start && end <= maxText) privacyFields.push({ start, end, field })
-            if (text.length > maxText) break
-            separator = '\t'
-          }
-          text += '\n'
-        }
-        if (text.length > maxText) break
-      }
-      warnings.push('FORMULAS_NOT_EXECUTED')
     } else return { status: 'unsupported', text: '', warnings: ['UNSUPPORTED_ATTACHMENT_TYPE'] }
     if (text.length > maxText) warnings.push('TEXT_TRUNCATED')
     return { status: warnings.includes('TEXT_TRUNCATED') ? 'partial' : 'ready', text: text.slice(0, maxText), warnings,
-      ...(spreadsheet ? { privacyFields } : {}) }
+      ...(spreadsheet ? { privacyFields, privacyScanRanges } : {}) }
   } catch { return { status: 'failed', text: '', warnings: ['EXTRACTION_FAILED'] } }
 }

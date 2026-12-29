@@ -15,7 +15,7 @@ export class XlsxAnalysisRuntime {
       return value && value.operation === query.operation &&
         (value.operation === 'xlsx_inspect' || ('sheet' in query && value.sheet === query.sheet && value.range === query.range)) &&
         (value.operation !== 'xlsx_analyze' || ('kind' in query && value.kind === query.kind)) &&
-        Buffer.byteLength(JSON.stringify({ ...value, privacyFields: undefined })) <= XLSX_RESULT_BYTES ? value : undefined
+        Buffer.byteLength(JSON.stringify({ ...value, privacyFields: undefined, privacyScanBlocks: undefined })) <= XLSX_RESULT_BYTES ? value : undefined
     })
   }
 

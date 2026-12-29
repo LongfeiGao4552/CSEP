@@ -24,7 +24,7 @@ export interface PiAgentSession {
   restoreContextCheckpoint?(checkpoint: string | null): Promise<void>
   preserveInterruptedTurnInContext?(checkpoint: string | null, partialText?: string): Promise<void>
   /** turnContext enriches only the outgoing copy and is never appended to the Pi history. */
-  prompt(text: string, options?: { images?: readonly { type: 'image'; data: string; mimeType: string }[]; scriptSummary?: { jobId: string }; turnContext?: string }): Promise<void>
+  prompt(text: string, options?: { images?: readonly { type: 'image'; data: string; mimeType: string }[]; scriptSummary?: { jobId: string }; turnContext?: string; privacyFeedback?: { historyPrefix?: string; inlineAttachmentContext?: string } }): Promise<void>
   abort(): Promise<void>
   subscribe(listener: (event: PiAgentEvent) => void): () => void
   dispose(): Promise<void>
@@ -43,7 +43,7 @@ export interface McpServerConfig {
   timeoutMs?: number
 }
 
-export type PiSessionDiagnostics = Pick<PiAgentSessionConfig, 'runId' | 'taskTitle' | 'tracePhase' | 'nodeTitle' | 'modelTrace' | 'timing' | 'conversationProgress'>
+export type PiSessionDiagnostics = Pick<PiAgentSessionConfig, 'runId' | 'taskTitle' | 'tracePhase' | 'nodeTitle' | 'modelTrace' | 'timing' | 'conversationProgress' | 'reportConversationPrivacy'>
 
 export interface PiAgentSessionConfig {
   timing?: { taskId: string; modelRequests: number; modelMs: number; validationMs: number; validations: number;
@@ -54,6 +54,7 @@ export interface PiAgentSessionConfig {
   scheduledConnectorCatalog?: import('../../../src/shared/scheduled-tasks').ScheduledConnectorCatalog
   resolveConnectorBindingFor?: (id: import('../../../src/shared/connectors').ConnectorId, signal?: AbortSignal) => Promise<import('../../domain/connectors').ConnectorBinding | undefined>
   modelTrace?: import('../../domain/model-trace').ModelTraceRecorder
+  reportConversationPrivacy?: (status: Partial<import('../../../src/shared/conversation-privacy').ConversationPrivacyStatus>) => void
   taskTitle?: string
   tracePhase?: string
   /** Enable the public progress timeline for interactive desktop conversations. */

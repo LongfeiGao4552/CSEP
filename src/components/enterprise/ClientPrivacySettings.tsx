@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowLeft, ChevronLeft, ChevronRight, LoaderCircle, Lock, LockOpen, RefreshCw, Search, ShieldCheck, Trash2, X } from 'lucide-react'
-import { CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_TYPES, type ClientPrivacyCommand, type ClientPrivacyMapping, type ClientPrivacyPreferences, type ClientPrivacyType } from '../../shared/ipc'
+import { CLIENT_PRIVACY_COLUMN_THRESHOLDS, CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD, DEFAULT_CLIENT_PRIVACY_TYPES, type ClientPrivacyCommand, type ClientPrivacyMapping, type ClientPrivacyPreferences, type ClientPrivacyType } from '../../shared/ipc'
 import { useFeedback } from '../feedback/FeedbackProvider'
 
 const hidePrivacyAliases = 'csep:hide-privacy-aliases'
@@ -269,7 +269,7 @@ export function ClientPrivacySettings() {
     return () => { active = false }
   }, [])
 
-  const save = async (command: Extract<ClientPrivacyCommand, { type: 'set' | 'ner' | 'scope' }>) => {
+  const save = async (command: Extract<ClientPrivacyCommand, { type: 'set' | 'ner' | 'scope' | 'column-threshold' }>) => {
     setBusy(true)
     setError('')
     try {
@@ -298,6 +298,20 @@ export function ClientPrivacySettings() {
       <label><input type="checkbox" role="switch" checked={!!prefs?.enabled && prefs.nerEnabled} disabled={!prefs?.enabled || busy}
         onChange={e => void save({ type: 'ner', nerEnabled: e.target.checked })} /> 本机智能识别（NER）</label>
       <small>{prefs?.enabled ? '和规则一起识别已选类型；关闭 NER 后只使用规则。' : '开启隐私保护后可设置。'}</small>
+    </div>
+    <div className="ent-privacy-setting-row" aria-busy={busy}>
+      <label htmlFor="ent-privacy-column-threshold">表格列级补脱</label>
+      <select id="ent-privacy-column-threshold" className="ent-account-input ent-privacy-column-choice"
+        aria-describedby="ent-privacy-column-help" disabled={!prefs?.enabled || busy}
+        value={prefs?.columnThreshold ?? DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD} onChange={event => {
+          const threshold = CLIENT_PRIVACY_COLUMN_THRESHOLDS.find(value => String(value) === event.target.value)
+          if (threshold !== undefined) void save({ type: 'column-threshold', columnThreshold: threshold })
+        }}>
+        <option value={0.35}>优先减少漏脱敏（35%，默认）</option>
+        <option value={0.65}>优先减少误脱敏（65%）</option>
+        <option value={1}>关闭列级脱敏</option>
+      </select>
+      <small id="ent-privacy-column-help" role="status">{busy ? '正在保存隐私设置…' : '比例越低，越容易补遮同列的相似值。关闭后仍逐格识别。'}</small>
     </div>
     {prefs?.enabled && prefs.nerEnabled && (prefs.nerStatus === 'missing' || prefs.nerStatus === 'failed') &&
       <p role="status" className="ent-privacy-scope-note">本机智能识别不可用。对话仍使用规则；知识库脱敏预览会提示失败，不会自动上传。</p>}

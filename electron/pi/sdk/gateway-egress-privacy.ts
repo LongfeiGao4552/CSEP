@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { delimitedPrivacyFields, privacyHeaders, type PrivacyFieldLookup, type PrivacyFieldSpan } from '../../domain/privacy-fields';
+import { delimitedPrivacyFields, privacyHeaders, privacyRecordView, type PrivacyFieldLookup, type PrivacyFieldSpan } from '../../domain/privacy-fields';
 import { fileExtension, isSpreadsheetFormat } from '../../../src/shared/document-formats';
 const coreKinds = ['bank', 'identity', 'phone', 'address'] as const;
 type ExtraKind = Exclude<Kind, (typeof coreKinds)[number]>;
@@ -275,7 +275,7 @@ function credentialSpans(text: string): SmartSpan[] {
 // Explicit semantic stems. No generic ID/card/account suffix or value-shape-only replacement.
 const exactFields: Record<Kind, RegExp> = {
   ...extraFields,
-  bank: /^(?:(?:personal|individual|payee|beneficiary|recipient|payout|settlement)?bank(?:card|account)(?:no|number)?|(?:credit|debit)card(?:no|number)|(?:personal|individual)(?:payee|payout|beneficiary|settlement)account(?:no|number)?|payeeaccountnumber|beneficiaryaccount(?:number)?|financialaccountnumber|(?:个人|本人|收款|工资|结算|个人收款)?(?:银行卡(?:号|号码)?|银行账[户号](?:号|号码)?)|个人收款(?:账号|账户))$/u,
+  bank: /^(?:(?:personal|individual|payee|beneficiary|recipient|payout|settlement)?bank(?:card|account)(?:no|number)?|(?:credit|debit)card(?:no|number)|(?:personal|individual)(?:payee|payout|beneficiary|settlement)account(?:no|number)?|payeeaccountnumber|beneficiaryaccount(?:number)?|financialaccountnumber|(?:个人|本人|收款|工资|结算|个人收款)?(?:银行卡(?:号|号码)?|银行账[户号](?:号|号码)?)|个人收款(?:账号|账户)|(?:交易对手|对手方|对方|付款方|收款方|付款人|收款人|汇款人|汇款方|收款|付款|汇款|入账|出账)(?:银行)?(?:账号|账户号|帐号)|(?:counterparty|payer|payee|beneficiary|remitter)account(?:no|number))$/u,
   identity: /^(?:(?:personal|resident|customer|employee|holder)?(?:idcard|identitycard|nationalid)(?:no|number)?|personalidnumber|(?:中华人民共和国|居民|个人|本人|客户|员工)?身份证(?:号|号码)?)$/u,
   phone: /^(?:(?:customer|receiver|recipient|contact|personal|employee|consignee|sender|resident)?(?:mobile(?:phone|no|number|phonenumber)?|cellphone|phone(?:no|number)?)|(?:客户|员工|个人|本人|收件人|收货人|收货|联系人|住户)?(?:手机号(?:码)?|手机|移动电话)|联系电话|联系手机)$/u,
   address: /^(?:address(?:line[12])?|(?:(?:private|personal|resident)(?:home|rental)?|shipping|delivery|residential|residence|home|detailed|recipient|consignee)address|(?:个人|私人|本人|家庭|现居|常住|居住|住宅|租住)?住址|居住地址|家庭地址|住宅地址|详细地址|收件(?:详细)?地址|收货(?:详细)?地址)$/u,
@@ -760,45 +760,143 @@ function exemptToolResults(body: ToolObject): WeakSet<ToolObject> {
 // Keep JSON field names, numeric lexemes and untouched payloads; send only eligible text leaves to NER.
 const toolArgumentProse = /^(?:text|message|body|subject|title|description|summary|note|notes|comment|remark|remarks|content|query|备注|正文|主题|说明)$/u;
 const opaqueToolField = /^(?:tools|functions|metadata|file|imageurl|path|paths|.*path|script|code|sql|command|args|argv|patch|diff|oldtext|newtext|pattern|glob|url|href|endpoint|selector)$/u;
-function visitToolText(value: unknown, edit: (text: string) => string, key = '', depth = 0, argumentsOnly = false): unknown {
+function visitToolText(value: unknown, edit: (text: string, path: readonly (string | number)[]) => string, key = '', depth = 0, argumentsOnly = false, path: readonly (string | number)[] = []): unknown {
   if (depth > 12) return value;
   const field = normalizedKey(key);
   if (field && (keep.test(field) || field.endsWith('account') || /^(?:tools|functions|metadata|file|imageurl)$/.test(field) ||
     (argumentsOnly && opaqueToolField.test(field)))) return value;
   if (typeof value === 'string') {
-    if (!/^\s*[\[{]/.test(value) || value.startsWith('[[SEP_')) return !argumentsOnly || toolArgumentProse.test(field) ? edit(value) : value;
+    if (!/^\s*[\[{]/.test(value) || value.startsWith('[[SEP_')) return !argumentsOnly || toolArgumentProse.test(field) ? edit(value, path) : value;
     if (value.length > 2 * 1024 * 1024) return value;
     try {
       const doc = parsePreservingNumbers(value, randomBytes(8).toString('hex'));
-      const next = visitToolText(doc.parsed, text => doc.literals.has(text) ? text : edit(text), '', depth + 1, argumentsOnly);
+      // Bind a JSON leaf only to its actual path. Nested serialized values have their own namespace.
+      const next = visitToolText(doc.parsed, (text, child) => doc.literals.has(text) ? text : edit(text, child), '', depth + 1, argumentsOnly, path.length ? [...path, '$json'] : path);
       return next === doc.parsed ? value : doc.encode(next);
     } catch {
       // A bracketed heading is prose, not a failed machine payload. Retain
       // JSON-shaped fragments verbatim so offsets cannot corrupt their grammar.
       const heading = /^\s*\[[^\r\n\[\]{}"]+\][ \t]*(?:\r?\n|\r)/u.test(value);
       return (heading || !/^\s*(?:\{|\[\s*(?:[\[{"]|-?\d|true\b|false\b|null\b))/u.test(value)) &&
-        (!argumentsOnly || toolArgumentProse.test(field)) ? edit(value) : value;
+        (!argumentsOnly || toolArgumentProse.test(field)) ? edit(value, path) : value;
     }
   }
   if (Array.isArray(value)) {
-    const next = value.map(item => visitToolText(item, edit, key, depth + 1, argumentsOnly));
+    const next = value.map((item, index) => visitToolText(item, edit, key, depth + 1, argumentsOnly, [...path, index]));
     return next.some((item, index) => item !== value[index]) ? next : value;
   }
   const data = asObject(value);
   if (!data || (typeof data.type === 'string' && opaqueToolBlock.test(data.type))) return value;
-  const entries = Object.entries(data).map(([field, old]) => [field, visitToolText(old, edit, field, depth + 1, argumentsOnly), old] as const);
+  const entries = Object.entries(data).map(([field, old]) => [field, visitToolText(old, edit, field, depth + 1, argumentsOnly, [...path, field]), old] as const);
   return entries.some(([, next, old]) => next !== old) ? Object.fromEntries(entries.map(([field, next]) => [field, next])) : value;
 }
 
 // Only transform model-bound copies; tool content is optional for local input-only testing.
-export function visitClientPrivacyText(body: unknown, edit: (text: string, source: 'user' | 'assistant' | 'tool') => string, maskTools = true) {
+type PrivacyResultLeaf = { id: string; resultText: string; path: readonly (string | number)[] };
+
+/** Recover row/field context for any JSON tool result, not just a named connector. */
+export function* structuredPrivacyRecordViews(source: string) {
+  function* records(value: unknown, path: (string | number)[], depth: number, recordSet?: readonly (string | number)[]): Generator<ReturnType<typeof privacyRecordView<{ field: string; value: string; path: (string | number)[]; column?: string }>>> {
+    if (depth > 12) return;
+    if (typeof value === 'string') {
+      if (!/^\s*[\[{]/.test(value) || value.length > 2 * 1024 * 1024) return;
+      let parsed: unknown;
+      try { parsed = JSON.parse(value); } catch { return; }
+      yield* records(parsed, path.length ? [...path, '$json'] : path, depth + 1);
+      return;
+    }
+    if (Array.isArray(value)) {
+      const rowSet = value.length > 0 && value.every(item => !!asObject(item)) ? path : undefined;
+      for (const [i, item] of value.entries()) yield* records(item, [...path, i], depth + 1, rowSet);
+      return;
+    }
+    const object = asObject(value);
+    if (!object || (typeof object.type === 'string' && opaqueToolBlock.test(object.type))) return;
+    const rows = asList(object.rows), columns = asList(object.columns);
+    const labels = columns.map(col => typeof col === 'string' ? col : asObject(col)?.name);
+    const table = labels.length > 0 && labels.length <= 256 && labels.every(label => typeof label === 'string' && !!label.trim() && label.length <= 80) &&
+      new Set(labels.map(label => normalizedKey(String(label)))).size === labels.length && rows.length > 0 &&
+      rows.every(row => Array.isArray(row) && row.length === labels.length && row.every(cell => cell == null || ['string', 'number', 'boolean'].includes(typeof cell)));
+    if (table) for (const [i, row] of rows.entries()) {
+      yield privacyRecordView((row as unknown[]).flatMap((cell, j) => typeof cell === 'string' ? [{ field: labels[j] as string, value: cell, path: [...path, 'rows', i, j], column: JSON.stringify([...path, 'rows', j]) }] : []));
+    }
+    const fields = Object.entries(object).filter(([key]) => !/^(?:tools|functions|metadata|file|imageurl)$/.test(normalizedKey(key)));
+    const cells = fields.flatMap(([field, value]) => field.length <= 80 && !/[\r\n\t]/.test(field) && typeof value === 'string' && !/^\s*[\[{]/.test(value)
+      ? [{ field, value, path: [...path, field], column: recordSet ? JSON.stringify([...recordSet, field]) : undefined }] : []);
+    if (cells.length) yield privacyRecordView(cells);
+    for (const [key, item] of fields) if (!(table && (key === 'rows' || key === 'columns'))) yield* records(item, [...path, key], depth + 1);
+  }
+  yield* records(source, [], 0);
+}
+
+export function columnPrivacyKind(field?: string): Kind | undefined {
+  const key = field === undefined ? undefined : columnKey(field);
+  return key ? kinds.find(kind => exactFields[kind].test(key)) : undefined;
+}
+
+// Shape only checks compatibility with column evidence. It is not evidence by itself.
+export function compatiblePrivacyColumnValue(kind: Kind, value: string): boolean {
+  const clean = fold(value).trim();
+  if (/[\r\n\t]/.test(clean) || clean.length > 512) return false;
+  if (kind === 'person') return !/(?:公司|集团|银行|有限合伙|事务所|委员会|协会|学校|医院|分店|分行|工作室|大学|研究院|中心|队|部)$/u.test(clean) &&
+    /^(?:\p{Script=Han}{2,8}(?:[·•]\p{Script=Han}{1,8}){0,3}|\p{L}{2,}(?:['’ -]\p{L}{1,}){1,4})$/u.test(clean);
+  if (kind === 'phone') return /^(?:(?:\+?86|0086))?1[3-9]\d{9}$/.test(clean.replace(/[ -]/g, ''));
+  if (kind === 'identity') return /^\d{17}[\dXx]$/.test(clean.replace(/[ -]/g, ''));
+  if (kind === 'bank') return /^\d(?:[. -]?\d){7,33}$/.test(clean);
+  if (kind === 'email') return validExtra('email', clean);
+  return false;
+}
+
+type ColumnEvidenceCell = { value: string; field?: string; source: string; start: number; end: number };
+
+/** Whole-value votes use real detector spans, never the inferred replacements. */
+export function inferPrivacyColumnKind(cells: readonly ColumnEvidenceCell[], threshold: number,
+  enabled: readonly Kind[], spans: (source: string) => readonly SmartSpan[] | undefined): Kind | undefined {
+  if (threshold >= 1 || cells.length < 12 || cells.some(cell => cell.field && isPrivacyBusinessField(cell.field))) return;
+  const votes = new Map<Kind, number>();
+  for (const cell of cells) {
+    const declared = columnPrivacyKind(cell.field);
+    const left = cell.start + cell.value.length - cell.value.trimStart().length;
+    const right = cell.start + cell.value.trimEnd().length;
+    const labels = new Set((spans(cell.source) ?? []).flatMap(([a, b, kind]) => a === left && b === right ? [kind] : []));
+    if (declared && compatiblePrivacyColumnValue(declared, cell.value)) labels.add(declared);
+    if (compatiblePrivacyColumnValue('email', cell.value)) labels.add('email');
+    if (labels.size > 1) return;
+    const kind = labels.values().next().value;
+    if (kind) votes.set(kind, (votes.get(kind) ?? 0) + 1);
+  }
+  if (votes.size !== 1) return;
+  const [kind, count] = votes.entries().next().value!;
+  if (count < 8 || count / cells.length < threshold || !enabled.includes(kind)) return;
+  // A run of identifier-shaped numbers is not proof of phone/account semantics.
+  if (kind !== 'person' && kind !== 'email' && !cells.some(cell => columnPrivacyKind(cell.field) === kind)) return;
+  if (cells.some(cell => !compatiblePrivacyColumnValue(kind, cell.value) ||
+    (columnPrivacyKind(cell.field) !== undefined && columnPrivacyKind(cell.field) !== kind))) return;
+  return kind;
+}
+
+export function isPrivacyBusinessField(label: string) {
+  return /^(?:订单(?:号|编号)|(?:交易)?流水(?:号|编号)|交易(?:号|编号|金额|日期|时间)|金额|余额|数量|单价|(?:order|transaction)(?:id|no|number)|(?:transaction)?amount|balance|qty|quantity|price)$/u.test(normalizedKey(label.trim()));
+}
+export function visitClientPrivacyText(body: unknown, edit: (text: string, source: 'user' | 'assistant' | 'tool', leaf?: PrivacyResultLeaf) => string,
+  maskTools = true) {
   const doc = asObject(body);
   const input = doc?.input ?? doc?.messages;
   if (typeof doc?.input === 'string') { doc.input = edit(doc.input, 'user'); return; }
   if (!doc || !Array.isArray(input)) return;
   const exempt = maskTools ? exemptToolResults(doc) : undefined;
   function visitResult(owner: ToolObject, field: string) {
-    if (!exempt?.has(owner)) owner[field] = visitToolText(owner[field], text => edit(text, 'tool'));
+    if (exempt?.has(owner)) return;
+    const id = owner.call_id ?? owner.tool_call_id ?? owner.tool_use_id;
+    const visit = (body: unknown) => visitToolText(body, (text, path) => edit(text, 'tool',
+      typeof body === 'string' && typeof id === 'string' ? { id, resultText: body, path } : undefined));
+    const value = owner[field];
+    owner[field] = Array.isArray(value) ? value.map(part => {
+      const block = asObject(part);
+      if (!block || !textBlockTypes.has(String(block.type)) || typeof block.text !== 'string') return visit(part);
+      const text = visit(block.text);
+      return text === block.text ? part : { ...block, text };
+    }) : visit(value);
   }
   function visitArguments(owner: ToolObject, field: string) {
     if (Object.hasOwn(owner, field)) owner[field] = visitToolText(owner[field], text => edit(text, 'tool'), '', 0, true);
@@ -834,6 +932,117 @@ export function visitClientPrivacyText(body: unknown, edit: (text: string, sourc
       else if (maskTools && source === 'assistant' && block.type === 'tool_use') visitArguments(block, 'input');
     }
   }
+}
+
+export type ConversationPrivacyFeedbackScope = {
+  historyPrefix?: string;
+  turnContext?: string;
+  inlineAttachmentContext?: string;
+  toolResultIds?: ReadonlySet<string>;
+  attachmentResultIds?: ReadonlySet<string>;
+};
+
+// Feedback is scoped separately from projection: historical messages still go through all protection.
+export function hasCurrentTurnPrivacyReplacement(original: unknown, projected: unknown, resolve: PrivacyAliasLookup,
+  attachmentAlias?: PrivacyAliasLookup, options?: ConversationPrivacyFeedbackScope): boolean {
+  const raw = asObject(original), masked = asObject(projected);
+  const before = raw?.input ?? raw?.messages, after = masked?.input ?? masked?.messages;
+  function changed(source: unknown, result: unknown, preMasked = false): boolean {
+    if (typeof result !== 'string') {
+      if (Array.isArray(result)) return result.some((value, i) => changed(asList(source)[i], value, preMasked));
+      const record = asObject(result), prior = asObject(source);
+      return !!record && !(typeof record.type === 'string' && opaqueToolBlock.test(record.type)) &&
+        Object.entries(record).some(([key, value]) => changed(prior?.[key], value, preMasked));
+    }
+    if (!preMasked && source === result) return false;
+    const remaining = new Map<string, number>();
+    if (typeof source === 'string') for (const [alias] of source.matchAll(tokenPattern)) remaining.set(alias, (remaining.get(alias) ?? 0) + 1);
+    for (const [alias] of result.matchAll(tokenPattern)) {
+      const count = remaining.get(alias) ?? 0;
+      if (count) remaining.set(alias, count - 1);
+      if (resolve(alias) !== undefined && (!count || (preMasked && attachmentAlias?.(alias) !== undefined))) return true;
+    }
+    return false;
+  }
+  // Map a source offset into the projected block without classifying any text again.
+  function projectedOffset(source: string, result: string, offset: number): number | undefined {
+    let from = 0, to = 0;
+    for (const match of result.matchAll(tokenPattern)) {
+      const literal = result.slice(to, match.index);
+      if (!source.startsWith(literal, from)) return undefined;
+      if (offset <= from + literal.length) return to + offset - from;
+      from += literal.length;
+      const original = source.startsWith(match[0], from) ? match[0] : resolve(match[0]);
+      if (!original || !source.startsWith(original, from)) return undefined;
+      from += original.length;
+      to = match.index + match[0].length;
+      if (from >= offset) return to;
+    }
+    if (source.startsWith(result.slice(to), from)) return to + offset - from;
+    return undefined;
+  }
+  const historyPrefix = options?.historyPrefix;
+  const turnContext = options?.turnContext;
+  const inline = options?.inlineAttachmentContext;
+  function userChanged(source: unknown, result: unknown, appendedContext = false) {
+    if (typeof source !== 'string' || typeof result !== 'string') return false;
+    if (appendedContext && turnContext && source === turnContext) {
+      // Supplemental context can include old attachment metadata. Only the current inline attachment counts here.
+      if (!inline) return false;
+      const start = source.indexOf(inline), end = start + inline.length;
+      if (start < 0) return false;
+      const a = projectedOffset(source, result, start), b = projectedOffset(source, result, end);
+      return a !== undefined && b !== undefined && changed(inline, result.slice(a, b), true);
+    }
+    if (historyPrefix && source.startsWith(historyPrefix)) {
+      const start = projectedOffset(source, result, historyPrefix.length);
+      return start !== undefined && changed(source.slice(historyPrefix.length), result.slice(start));
+    }
+    return changed(source, result);
+  }
+  if (typeof after === 'string') return userChanged(before, after);
+  if (!Array.isArray(after) || !Array.isArray(before) || after.length !== before.length) return false;
+  const exempt = exemptToolResults(masked!);
+  const resultChanged = (owner: ToolObject, prior: ToolObject | undefined, field: string) => {
+    const id = owner.call_id ?? owner.tool_call_id ?? owner.tool_use_id;
+    const key = typeof id === 'string' ? id.split('|')[0]! : undefined;
+    if (exempt.has(owner) || (options?.toolResultIds && (key === undefined || !options.toolResultIds.has(key)))) return false;
+    return changed(prior?.[field], owner[field], key !== undefined && options?.attachmentResultIds?.has(key) === true);
+  };
+  for (let i = after.length - 1; i >= 0; i--) {
+    const item = asObject(after[i]), prior = asObject(before[i]);
+    if (!item) continue;
+    if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
+      if (resultChanged(item, prior, 'output')) return true;
+      continue;
+    }
+    if (item.role === 'tool' || item.role === 'function') {
+      if (resultChanged(item, prior, 'content')) return true;
+      continue;
+    }
+    if (item.role !== 'user' || (item.type && item.type !== 'message')) continue;
+    if (typeof item.content === 'string') return userChanged(prior?.content, item.content);
+    const blocks = asList(item.content), previous = asList(prior?.content);
+    const toolEnvelope = blocks.some(value => asObject(value)?.type === 'tool_result');
+    // The SDK can serialize a tool-result image as its own user-role message.
+    const toolImage = asObject(blocks[0])?.text === 'Attached image(s) from tool result:' &&
+      blocks.slice(1).some(value => asObject(value)?.type === 'image_url');
+    if (toolImage) continue;
+    if (toolEnvelope) {
+      if (blocks.some((value, index) => {
+        const block = asObject(value);
+        return block?.type === 'tool_result' && resultChanged(block, asObject(previous[index]), 'content');
+      })) return true;
+      continue;
+    }
+    if (!blocks.length) continue;
+    return blocks.some((value, index) => {
+      const block = asObject(value);
+      return !!block && textBlockTypes.has(String(block.type)) &&
+        userChanged(asObject(previous[index])?.text, block.text, index === blocks.length - 1 && blocks.length > 1);
+    });
+  }
+  return false;
 }
 
 // Keep code out of statistical recognition without dropping the surrounding prose.
@@ -942,7 +1151,7 @@ export function redactKnowledgeText(text: string, detected: readonly SmartSpan[]
   } finally { plan.dispose(); }
 }
 
-type SmartLookup = (text: string) => readonly SmartSpan[] | undefined;
+type SmartLookup = (text: string, leaf?: PrivacyResultLeaf) => readonly SmartSpan[] | undefined;
 type AliasFactory = (kind: Kind, raw: string) => string;
 
 export type PrivacyAliasLookup = (alias: string) => string | undefined;
@@ -1304,7 +1513,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
   function prose(source: string, key: string, depth: number) {
     const trimmed = source.trim();
     // An already projected cell is an alias, not a malformed nested array.
-    if (values.has(trimmed)) return source;
+    if (values.has(trimmed) || (normalizedToken.test(trimmed) && lookup?.(trimmed) !== undefined)) return source;
     if (/^(?:\{\s*(?:"|\})|\[\s*(?:\[|\{|"|\]|-?\d))/.test(trimmed)) {
       if (depth >= 4 || source.length > 2 * 1024 * 1024) {
         incompleteCount++;
@@ -1825,9 +2034,9 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
         return [key, value];
       }),
     );
-    if (smart) visitClientPrivacyText(projected, text => {
+    if (smart) visitClientPrivacyText(projected, (text, _source, leaf) => {
       const { input, rules } = originalForMerge(text, alias => values.get(alias));
-      const candidates = smart(input)?.filter(([, , kind]) => enabled.has(kind));
+      const candidates = smart(input, leaf)?.filter(([, , kind]) => enabled.has(kind));
       if (!candidates?.length) return text;
       const edits = [...rules];
       function addSmartEdit(start: number, end: number, kind: Kind) {

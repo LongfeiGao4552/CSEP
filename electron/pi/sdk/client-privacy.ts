@@ -1,18 +1,21 @@
 import { createHmac, randomBytes } from 'node:crypto'
-import type { PrivacyFieldLookup } from '../../domain/privacy-fields'
+import { groupPrivacyColumns, privacyTextRecordViews, samplePrivacyColumn, spansInPrivacyRange, type PrivacyFieldLookup, type PrivacyScanLookup } from '../../domain/privacy-fields'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias, type ClientPrivacyCategory, type ClientPrivacyNotice, type ClientPrivacyPreferences, type ClientPrivacyResult } from '../../../src/shared/ipc'
-import { clientPrivacyNerInput, prepareGatewayPrivacyBody, smartTextEligible, tokenPattern, visitClientPrivacyText } from './gateway-egress-privacy'
+import { CLIENT_PRIVACY_COLUMN_THRESHOLDS, CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD, DEFAULT_CLIENT_PRIVACY_TYPES, type ClientPrivacyColumnThreshold, isClientPrivacyCredentialAlias, type ClientPrivacyCategory, type ClientPrivacyNotice, type ClientPrivacyPreferences, type ClientPrivacyResult } from '../../../src/shared/ipc'
+import { clientPrivacyNerInput, columnKey, compatiblePrivacyColumnValue, hasCurrentTurnPrivacyReplacement, inferPrivacyColumnKind, isPrivacyBusinessField, prepareGatewayPrivacyBody, smartTextEligible, structuredPrivacyRecordViews, tokenPattern, visitClientPrivacyText, type ConversationPrivacyFeedbackScope } from './gateway-egress-privacy'
 import { PrivacyProjectionCache, type Kind } from './gateway-privacy-cache'
 import { writeJsonAtomic } from '../../data/atomic-file'
 import { ClientPrivacyMappingStore, privacyAliasFactory, type PrivacyAliasFactory, type PrivacyVaultCipher } from '../../data/client-privacy-records'
 import type { TaskOwnerScope } from '../../data/scope-path'
 import { WriteChain } from '../../data/write-chain'
 import { logger } from '../../common/logger'
+import type { ConversationPrivacyStatus } from '../../../src/shared/conversation-privacy'
 import { scanClientPrivacy, privacyNerStatus, stopClientPrivacyModel, privacyNerContextSegments, privacyNerMaxBatchTexts, privacyNerIpcBatchWindowBudget, privacyNerWindowCost as nerCost, type ModelSpan } from './client-privacy-model'
 
-export type ClientPrivacySettings = Pick<ClientPrivacyPreferences, 'enabled' | 'nerEnabled' | 'types'>
+export type ClientPrivacySettings = Pick<ClientPrivacyPreferences, 'enabled' | 'nerEnabled' | 'types' | 'columnThreshold'>
+const isColumnThreshold = (value: unknown): value is ClientPrivacyColumnThreshold =>
+  CLIENT_PRIVACY_COLUMN_THRESHOLDS.some(threshold => threshold === value)
 export const notifyClientPrivacyAttachment = (count: number, categories: readonly ClientPrivacyCategory[]) => {
   const active = config
   if (!active || count < 1) return
@@ -51,18 +54,23 @@ type Prepared = { payload: unknown; omitTrace: boolean; restore?: ClientRestore;
 
 
 export function installClientPrivacy(dir: string, notify: NonNullable<typeof config>['notify'], currentOwner?: () => PrivacyOwner | undefined, cipher?: PrivacyVaultCipher) {
-  config = { file: join(dir, 'client-privacy.json'), notify, currentOwner, store: cipher && new ClientPrivacyMappingStore(dir, cipher) }
+  const previous = config
+  const installed = { file: join(dir, 'client-privacy.json'), notify, currentOwner, store: cipher && new ClientPrivacyMappingStore(dir, cipher) }
+  config = installed
+  return () => { if (config === installed) config = previous }
 }
 export async function clientPrivacySettings(): Promise<ClientPrivacyPreferences> {
   let enabled = true, nerEnabled = true, types = selectedTypes(undefined)
+  let columnThreshold: ClientPrivacyColumnThreshold = DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD
   if (config) try {
     const value = JSON.parse(await readFile(config.file, 'utf8'))
     if (typeof value.enabled === 'boolean') enabled = value.enabled
     if (typeof value.nerEnabled === 'boolean') nerEnabled = value.nerEnabled
+    if (isColumnThreshold(value.columnThreshold)) columnThreshold = value.columnThreshold
     types = selectedTypes(value.types)
   } catch { /* Missing or invalid preferences default to protection. */ }
   const nerStatus = privacyNerStatus()
-  return { enabled, nerEnabled, types, nerStatus, modelConfigured: nerStatus !== 'missing', mappingAvailable: config?.store?.available() ?? false }
+  return { enabled, nerEnabled, columnThreshold, types, nerStatus, modelConfigured: nerStatus !== 'missing', mappingAvailable: config?.store?.available() ?? false }
 }
 export async function setClientPrivacySettings(prefs: Partial<ClientPrivacySettings>) {
   const active = config
@@ -72,8 +80,9 @@ export async function setClientPrivacySettings(prefs: Partial<ClientPrivacySetti
     const enabled = prefs.enabled ?? previous.enabled
     const nerEnabled = enabled ? prefs.nerEnabled ?? previous.nerEnabled : previous.nerEnabled
     const types = selectedTypes(prefs.types ?? previous.types)
-    await writeJsonAtomic(active.file, { enabled, nerEnabled, types }, { backup: false })
-    if (enabled !== previous.enabled || nerEnabled !== previous.nerEnabled || types.join() !== previous.types.join()) {
+    const columnThreshold = isColumnThreshold(prefs.columnThreshold) ? prefs.columnThreshold : previous.columnThreshold
+    await writeJsonAtomic(active.file, { enabled, nerEnabled, types, columnThreshold }, { backup: false })
+    if (enabled !== previous.enabled || nerEnabled !== previous.nerEnabled || columnThreshold !== previous.columnThreshold || types.join() !== previous.types.join()) {
       preferenceVersion++
       if (!enabled || !nerEnabled) stopClientPrivacyModel()
     }
@@ -120,7 +129,8 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
   const scope = { enterpriseId: 'local', userId: 'local', memberId: 'local', loginId: 'local', employeeId: 'local', subscriptionId: 'local', taskRef }
   return async (payload: unknown, signal?: AbortSignal, protocol: 'responses' | 'messages' | 'chat/completions' = 'responses',
     staticPromptSections?: readonly string[], attachmentAlias?: import('./gateway-egress-privacy').PrivacyAliasLookup,
-    fieldLookup?: PrivacyFieldLookup): Promise<Prepared> => {
+    fieldLookup?: PrivacyFieldLookup, report?: (status: Partial<ConversationPrivacyStatus>) => void,
+    scanLookup?: PrivacyScanLookup, feedbackScope?: ConversationPrivacyFeedbackScope): Promise<Prepared> => {
     signal?.throwIfAborted()
     const active = config
     if (!active) return { payload, omitTrace: false }
@@ -158,9 +168,91 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
     try {
       let nerIncomplete = false
       const relevant = new Map<string, ModelSpan[]>()
+      type Target = { value: string; source: string; start: number; end: number; offset: number; business?: boolean; field?: string; column?: string }
+      const contextual = new Map<string, Map<string, Target[]>>()
+      const bound = new Map<string, Map<string, Map<string, Target[]>>>()
+      const columnSamples = new Map<string, readonly Target[]>()
+      const columnKinds = new Map<string, Kind>()
+      const columnMode = prefs.columnThreshold < 1
+      const leafKey = (leaf: { id: string; path: readonly (string | number)[] }) => JSON.stringify([leaf.id, leaf.path])
       if (prefs.nerEnabled) {
         const candidates = new Map<string, { text: string; scanText: string; priority: number }>()
-        visitClientPrivacyText(JSON.parse(original), (text, source) => {
+        const addCandidate = (text: string, priority: number) => {
+          const scanText = clientPrivacyNerInput(text)
+          if (!smartTextEligible(scanText)) return
+          const previous = candidates.get(text)
+          if (!previous || priority < previous.priority) candidates.set(text, { text, scanText, priority })
+        }
+        visitClientPrivacyText(JSON.parse(original), (text, source, leaf) => {
+          if (leaf) {
+            let results = bound.get(leaf.id)
+            if (!results) bound.set(leaf.id, results = new Map())
+            let paths = results.get(leaf.resultText)
+            if (!paths) {
+              paths = new Map()
+              results.set(leaf.resultText, paths)
+              const add = (path: readonly (string | number)[], target: Target) => {
+                const key = JSON.stringify(path)
+                const items = paths!.get(key) ?? []
+                items.push(target)
+                paths!.set(key, items)
+              }
+              const namespace = JSON.stringify([leaf.id, results.size])
+              const bind = (source: string, cell: { start: number; end: number; field?: string; column?: string }) => ({
+                ...cell, source, value: source.slice(cell.start, cell.end), offset: 0,
+                column: cell.column === undefined ? undefined : `${namespace}:${cell.column}`,
+                business: cell.field !== undefined && isPrivacyBusinessField(cell.field),
+              })
+              const supplied = scanLookup?.(leaf.resultText, leaf.id)
+              const evidence: Array<Target & { column: string }> = []
+              const collect = (target: Target) => { if (columnMode && target.column !== undefined) evidence.push({ ...target, column: target.column }) }
+              if (supplied?.length) for (const block of supplied) {
+                if (!columnMode && block.samples !== undefined) continue
+                for (const target of block.targets) {
+                  if (target.start >= target.end || target.end > block.text.length) continue
+                  add(target.path, bind(block.text, target))
+                }
+                if (columnMode) for (const sample of block.samples ?? []) {
+                  if (sample.start < sample.end && sample.end <= block.text.length) collect(bind(block.text, sample))
+                }
+              }
+              else for (const view of structuredPrivacyRecordViews(leaf.resultText)) for (const cell of view.targets) {
+                const target = bind(view.text, cell)
+                add(cell.path, target)
+                collect(target)
+              }
+              for (const [column, cells] of groupPrivacyColumns(evidence)) {
+                const samples = samplePrivacyColumn(cells)
+                if (samples.length < 12) continue
+                columnSamples.set(column, samples)
+                for (const sample of samples) if (!sample.business) addCandidate(sample.source, 1)
+              }
+            }
+            const path = JSON.stringify(leaf.path)
+            const targets = paths.get(path)?.filter(target => target.value === text) ?? []
+            const textEvidence: Array<Target & { column: string }> = []
+            let textNamespace: string | undefined
+            for (const view of privacyTextRecordViews(text, columnKey)) for (const cell of view.targets) {
+              if (text.slice(cell.sourceStart, cell.sourceEnd) !== cell.value) continue
+              textNamespace ??= JSON.stringify(['text', leafKey(leaf), fingerprint(leaf.resultText)])
+              const target = { ...cell, column: `${textNamespace}:${cell.column}`, source: view.text, offset: cell.sourceStart, business: isPrivacyBusinessField(cell.field) }
+              targets.push(target)
+              if (columnMode) textEvidence.push(target)
+            }
+            for (const [column, cells] of groupPrivacyColumns(textEvidence)) {
+              const samples = samplePrivacyColumn(cells)
+              if (samples.length >= 12) columnSamples.set(column, samples)
+            }
+            if (targets.length) {
+              const key = leafKey(leaf)
+              let inputs = contextual.get(key)
+              if (!inputs) contextual.set(key, inputs = new Map())
+              inputs.set(text, targets)
+              for (const target of targets) if (!target.business) addCandidate(target.source, 1)
+              // Native whole-leaf bindings supply the preferred view; text spans are supplemental.
+              if (targets.every(target => target.offset === 0 && target.value === text)) return text
+            }
+          }
           const scanText = clientPrivacyNerInput(text)
           if (smartTextEligible(scanText)) {
             const priority = source === 'user' ? 0 : source === 'tool' ? 1 : 2
@@ -229,8 +321,29 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
           offset = end
         }
         while (spansByText.size > 2048) spansByText.delete(spansByText.keys().next().value!)
+        if (!nerIncomplete) for (const [column, samples] of columnSamples) {
+          const kind = inferPrivacyColumnKind(samples, prefs.columnThreshold, prefs.types, source => relevant.get(source))
+          if (kind) columnKinds.set(column, kind)
+        }
       }
-      const smart = relevant.size ? (text: string) => relevant.get(text) : undefined
+      const smart = relevant.size || contextual.size ? (text: string, leaf?: { id: string; path: readonly (string | number)[] }) => {
+        const targets = leaf && contextual.get(leafKey(leaf))?.get(text)
+        if (!targets?.length) return relevant.get(text)
+        const business = targets.filter(target => target.business)
+        const raw = (relevant.get(text) ?? []).filter(([start, end, kind]) => !business.some(target =>
+          /^(?:phone|bank|identity|account|private_date)$/.test(kind) && start < target.offset + target.value.length && target.offset < end))
+        const direct = [...raw, ...targets.flatMap(target => target.business ? [] : spansInPrivacyRange(relevant.get(target.source) ?? [], target.start, target.end)
+          .map(([start, end, kind]): ModelSpan => [target.offset + start, target.offset + end, kind]))]
+        const supplemental: ModelSpan[] = []
+        for (const target of targets) {
+          const kind = target.column === undefined ? undefined : columnKinds.get(target.column)
+          const start = target.offset + target.value.length - target.value.trimStart().length
+          const end = target.offset + target.value.trimEnd().length
+          if (kind && !target.business && compatiblePrivacyColumnValue(kind, target.value) &&
+            !direct.some(([a, b]) => a < end && start < b)) supplemental.push([start, end, kind])
+        }
+        return [...direct, ...supplemental]
+      } : undefined
       plan = prepareGatewayPrivacyBody(original, scope, options, smart, aliasFor, attachmentAlias, fieldLookup)
       if (plan.fallback && smart) {
         plan.dispose()
@@ -271,6 +384,13 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
           })
           await active.store.remember(owner, entries, () => active === config && sameOwner(owner, active.currentOwner?.()))
             .catch(() => log.warn('could not store local privacy mappings'))
+        }
+        if (report && projected && aliases.size) {
+          try {
+            if (hasCurrentTurnPrivacyReplacement(payload, JSON.parse(finalPlan.body), finalPlan.auditValue, attachmentAlias, feedbackScope)) {
+              report({ masked: true })
+            }
+          } catch { /* Presentation never interrupts sending. */ }
         }
         const fresh = [...aliases].filter(([alias]) => !sentAliases.has(alias))
         for (const alias of aliases.keys()) sentAliases.add(alias)

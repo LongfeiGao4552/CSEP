@@ -48,7 +48,7 @@ export function workspaceXlsxEnabled(config: PiAgentSessionConfig): boolean {
   return !!config.workspaceXlsx && !config.disableTools && !!policy?.fileAccess && policy.allowedTools.includes('read')
 }
 
-export function workspaceXlsxTool(config: PiAgentSessionConfig): PiToolDefinition {
+export function workspaceXlsxTool(config: PiAgentSessionConfig, capture?: import('../../domain/privacy-fields').PrivacyScanCapture): PiToolDefinition {
   return {
     name: XLSX_FILE_TOOL,
     label: '分析电子表格',
@@ -83,8 +83,10 @@ export function workspaceXlsxTool(config: PiAgentSessionConfig): PiToolDefinitio
       const result = await config.workspaceXlsx!(bytes, query, signal, format)
       signal?.throwIfAborted()
       config.assertToolCurrent?.()
-      const { privacyFields, ...output } = result
-      return { content: [{ type: 'text', text: JSON.stringify(output) }], details: { privacyFields } }
+      const { privacyFields, privacyScanBlocks, ...output } = result
+      const text = JSON.stringify(output)
+      if (privacyScanBlocks?.length) capture?.(_id, text, privacyScanBlocks)
+      return { content: [{ type: 'text', text }], details: { privacyFields } }
     },
   }
 }

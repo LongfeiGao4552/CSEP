@@ -8,6 +8,9 @@ import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { clientPrivacySettings, createClientPrivacySession, deleteClientPrivacyMapping, installClientPrivacy, listClientPrivacyMappings, revealClientPrivacyMapping, setClientPrivacySettings } from './client-privacy'
 import { queryXlsx } from '../../runtime/xlsx-analyzer'
+import { createAttachmentAliasRegistry, createConversationAttachmentPrivacy } from '../../runtime/conversation-attachments'
+import { extractAttachment } from '../../runtime/attachment-extractor'
+import type { ConversationPrivacyStatus } from '../../../src/shared/conversation-privacy'
 import { PiCodingAgentAdapter } from './pi-coding-agent-adapter'
 import { guardGatewayResponse } from './gateway-response'
 import { restoreGatewayCompletion } from './gateway-privacy-restore'
@@ -20,6 +23,65 @@ const nameEnabledTypes = [...CLIENT_PRIVACY_TYPES.filter(type => type !== 'priva
 const fixturePhone = '13900001234'
 const pattern = /\[\[SEP_PHONE_[a-f0-9]{16}_[a-f0-9]{12}\]\]/
 const payload = { instructions: '固定配置，不显示在对照中', input: [{ role: 'user', content: [{ type: 'input_text', text: `手机号：${fixturePhone}；订单号：A-001` }] }] }
+
+test('reports actual replacement in the current turn, including pre-masked attachment data, but not historical hits or unchecked fragments', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sep-privacy-status-'))
+  installClientPrivacy(dir, () => {})
+  try {
+    await setClientPrivacySettings({ nerEnabled: false })
+    const attachment = createAttachmentAliasRegistry()
+    const alias = attachment.replace('phone', fixturePhone)!
+    const id = '110105199001010010'
+    const body = { messages: [
+      { role: 'user', content: '旧消息：手机号：13900009876' },
+      { role: 'assistant', content: '已收到' },
+      { role: 'user', content: `邮箱：alice@example.com\n附件：${alias}` },
+      { role: 'assistant', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'call_1', content: JSON.stringify({ cells: [{ 身份证号: id }], text: alias }) },
+    ] }
+    const updates: Partial<ConversationPrivacyStatus>[] = []
+    const prepare = createClientPrivacySession('privacy-status')
+    const result = await prepare(body, undefined, 'chat/completions', undefined, attachment.lookup, undefined, status => updates.push(status))
+    try {
+      assert.equal(updates.length, 0)
+      assert.ok(!JSON.stringify(result.payload).includes(id))
+      assert.ok(JSON.stringify(result.payload).includes(alias))
+      await result.onDispatch?.()
+      await result.onDispatch?.()
+      assert.deepEqual(updates.slice(), [{ masked: true }])
+      assert.ok(JSON.stringify(body).includes(id))
+      const run = async (messages: unknown[], scope?: Parameters<typeof prepare>[8]) => {
+        updates.length = 0
+        const checked = await prepare({ messages }, undefined, 'chat/completions', undefined, attachment.lookup, undefined, status => updates.push(status), undefined, scope)
+        try { await checked.onDispatch?.(); return JSON.stringify(checked.payload) } finally { checked.restore?.dispose() }
+      }
+      const inline = `附件：${alias}`
+      const context = `历史附件名称：alice@example.com\n\n${inline}`
+      await run([{ role: 'user', content: [{ type: 'text', text: '核对附件' }, { type: 'text', text: context }] }],
+        { turnContext: context, inlineAttachmentContext: inline })
+      assert.deepEqual(updates, [{ masked: true }])
+      const pastContext = '历史附件信息：手机号：13900003333'
+      const wire = await run([...body.messages, { role: 'user', content: [{ type: 'text', text: '继续' }, { type: 'text', text: pastContext }] }], { turnContext: pastContext })
+      assert.doesNotMatch(wire, /alice@example\.com|13900009876|13900003333/)
+      assert.deepEqual(updates, [])
+      await run([...body.messages, { role: 'user', content: '手机号：13900009876' }])
+      assert.deepEqual(updates, [{ masked: true }])
+      const historyPrefix = '历史记录：手机号：13900009876\n\n新的用户消息：\n'
+      await run([{ role: 'user', content: historyPrefix + '继续' }], { historyPrefix })
+      assert.deepEqual(updates, [])
+      await run([{ role: 'user', content: historyPrefix + '手机号：13900009876' }], { historyPrefix })
+      assert.deepEqual(updates, [{ masked: true }])
+      await run([{ role: 'user', content: `引用旧占位符：${alias}` }])
+      assert.deepEqual(updates, [])
+      await run([{ role: 'user', content: '读附件' }, body.messages[3], { role: 'tool', tool_call_id: 'call_1', content: JSON.stringify({ text: alias }) }],
+        { toolResultIds: new Set(['call_1']), attachmentResultIds: new Set(['call_1']) })
+      assert.deepEqual(updates, [{ masked: true }])
+      await run([body.messages[0], body.messages[1], { role: 'user', content: '继续' }, body.messages[3],
+        { role: 'tool', tool_call_id: 'call_1', content: '{"text":"unfinished' }])
+      assert.deepEqual(updates, [])
+    } finally { result.restore?.dispose() }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
 
 test('carries equal field semantics across labeled text, CSV, TSV and arbitrary tool JSON', () => {
   const id = '110105199001010010', bank = '6225880000000012', order = '13900009999'
@@ -72,7 +134,8 @@ test('xlsx source fields survive data-only ranges and grouped results without ch
   const sheet = 'Sheet1'
   for (const query of [{ operation: 'xlsx_read_range', sheet, range: 'A4:D4' },
     { operation: 'xlsx_analyze', sheet, range: 'A4:D4', kind: 'group_sum', columns: ['A', 'B', 'C'], valueColumn: 'D' }] as const) {
-    const { privacyFields, ...result } = await queryXlsx(data, { ...query, ...(query.columns ? { columns: [...query.columns] } : {}) } as Parameters<typeof queryXlsx>[1], 'csv')
+    const { privacyFields, privacyScanBlocks, ...result } = await queryXlsx(data, { ...query, ...(query.columns ? { columns: [...query.columns] } : {}) } as Parameters<typeof queryXlsx>[1], 'csv')
+    assert.ok(!privacyScanBlocks || privacyScanBlocks.every(block => block.targets.length > 0))
     assert.equal(privacyFields?.length, 3)
     const output = JSON.stringify(result)
     const body = JSON.stringify({ input: [{ type: 'function_call', call_id: 'fixture', name: 'xlsx_file', arguments: JSON.stringify({ path: 'contacts.csv', ...query }) },
@@ -86,6 +149,157 @@ test('xlsx source fields survive data-only ranges and grouped results without ch
       assert.deepEqual([...wire.matchAll(tokenPattern)].map(match => match[1]), ['PHONE', 'IDENTITY', 'BANK'])
     } finally { projected.dispose() }
   }
+})
+
+test('shares source-anchored scan context across CSV attachments and paged results without exporting extra cells', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sep-sheet-context-'))
+  installClientPrivacy(dir, () => {})
+  const name = '林小禾', privateNeighbor = '本机上下文勿出站'
+  const bytes = Buffer.from(['联系人,业务备注', ...Array.from({ length: 35 }, (_, i) => `${i === 32 ? name : '甲乙'},${i === 32 ? privateNeighbor : '记录'}`)].join('\n'))
+  const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => {
+    const at = text.indexOf(name)
+    return at >= 0 && text.includes('联系人') && text.includes(privateNeighbor) ? [[at, at + name.length, 'person']] : []
+  })
+  try {
+    await setClientPrivacySettings({ types: ['person'], nerEnabled: true })
+    const extraction = await extractAttachment('text/csv', bytes)
+    assert.equal(extraction.status, 'ready')
+    const signal = new AbortController().signal
+    const attachment = createConversationAttachmentPrivacy(signal, clientPrivacySettings,
+      async text => (await scan([text]))[0])
+    const draft = await attachment.draft({ attachmentId: 'fixture', sha256: 'fixture', displayName: 'test.csv', mediaType: 'text/csv',
+      byteLength: bytes.length, extractionStatus: extraction.status, extractedText: extraction.text,
+      privacyFields: extraction.privacyFields, privacyScanRanges: extraction.privacyScanRanges })
+    assert.ok(draft.text && !draft.text.includes(name))
+    const prepare = createClientPrivacySession('sheet-context', scan)
+    for (const range of ['A34:A34', 'A32:A36']) {
+      const query = { operation: 'xlsx_read_range', sheet: 'Sheet1', range } as const
+      const { privacyFields, privacyScanBlocks, ...result } = await queryXlsx(bytes, query, 'csv')
+      assert.ok(privacyScanBlocks?.some(block => block.text.includes(name) && block.text.includes('联系人')))
+      const output = JSON.stringify(result)
+      for (const protocol of ['responses', 'chat/completions', 'messages'] as const) {
+        const args = { path: 'test.csv', ...query }, id = 'call_sheet'
+        const messages = protocol === 'responses' ? { input: [{ type: 'function_call', name: 'xlsx_file', call_id: id, arguments: JSON.stringify(args) }, { type: 'function_call_output', call_id: id, output }] }
+          : protocol === 'chat/completions' ? { messages: [{ role: 'assistant', tool_calls: [{ id, type: 'function', function: { name: 'xlsx_file', arguments: JSON.stringify(args) } }] }, { role: 'tool', tool_call_id: id, content: output }] }
+            : { messages: [{ role: 'assistant', content: [{ type: 'tool_use', id, name: 'xlsx_file', input: args }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: output }] }] }] }
+        const plan = await prepare(messages, undefined, protocol, undefined, undefined, text => text === output ? privacyFields : undefined,
+          undefined, (text, call) => text === output && call === id ? privacyScanBlocks : undefined)
+        try {
+          const wire = JSON.stringify(plan.payload)
+          assert.ok(!wire.includes(name) && !wire.includes(privateNeighbor) && !wire.includes('privacyScanBlocks'))
+          const alias = [...wire.matchAll(tokenPattern)].find(match => match[1] === 'PERSON')?.[0]
+          assert.ok(alias)
+          assert.equal(plan.restore?.restoreText(alias), name)
+        } finally { plan.restore?.dispose() }
+      }
+    }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('uses the configured column threshold across attachment, paged workbook, JSON and single-column tool text', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sep-column-mode-'))
+  const uninstall = installClientPrivacy(dir, () => {})
+  const signal = new AbortController().signal
+  const names = '林小禾 沈云舟 白沐 许知遥 周沐辰 顾安宁 陈洛 江宁 袁小雨 夏朝阳 赵子昂 梁书言 程一诺 韩见秋 唐清 和雨 苏行 宁夕'.split(' ')
+  const later = names.slice(8)
+  const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => names.slice(0, 8).flatMap(name => {
+    const at = text.indexOf(name)
+    return at < 0 ? [] : [[at, at + name.length, 'person']]
+  }))
+  const bytes = Buffer.from(['经办,事项', ...names.map(name => `${name},采购`)].join('\n'))
+  const extract = await extractAttachment('text/csv', bytes)
+  const file = { attachmentId: 'fixture', sha256: 'fixture', displayName: 'fixture.csv', mediaType: 'text/csv', byteLength: bytes.length,
+    extractionStatus: extract.status, extractedText: extract.text, privacyFields: extract.privacyFields, privacyScanRanges: extract.privacyScanRanges }
+  const sheets = await queryXlsx(bytes, { operation: 'xlsx_read_range', sheet: 'Sheet1', range: 'A10:A19' }, 'csv')
+  const { privacyFields, privacyScanBlocks, ...page } = sheets
+  const id = 'column_test'
+  const run = async (output: string, native = false) => {
+    const request = { input: [{ type: 'function_call', call_id: id, name: 'fixture_reader', arguments: '{}' }, { type: 'function_call_output', call_id: id, output }] }
+    const prepared = await createClientPrivacySession(id, scan)(request, signal, 'responses', undefined, undefined,
+      native ? () => privacyFields : undefined, undefined, native ? () => privacyScanBlocks : undefined)
+    try {
+      const value = (prepared.payload as typeof request).input[1].output!
+      assert.equal(prepared.restore?.restoreText(value) ?? value, output)
+      return value
+    } finally { prepared.restore?.dispose() }
+  }
+  const wrap = (values: string[]) => ['Results:', '经办', '-----', ...values, `Total rows: ${values.length}`].join('\n')
+  try {
+    assert.equal((await clientPrivacySettings()).columnThreshold, 0.35)
+    await setClientPrivacySettings({ types: ['person'], nerEnabled: true })
+    for (const threshold of [0.35, 0.65, 1] as const) {
+      await setClientPrivacySettings({ columnThreshold: threshold })
+      assert.equal((await clientPrivacySettings()).columnThreshold, threshold)
+      const privacy = createConversationAttachmentPrivacy(signal, clientPrivacySettings, async text => (await scan([text]))[0])
+      const draft = await privacy.draft(file)
+      assert.ok('text' in draft && draft.text)
+      const fromPage = await run(JSON.stringify(page), true)
+      for (const name of names.slice(0, 8)) assert.ok(!fromPage.includes(name))
+      for (const output of [draft.text, fromPage, await run(wrap(names)),
+        await run(JSON.stringify({ columns: ['经办'], rows: names.map(name => [name]) })),
+        await run(JSON.stringify({ rows: names.map(name => ({ 经办: name })) }))]) {
+        for (const name of later) assert.equal(output.includes(name), threshold !== 0.35)
+      }
+      assert.ok(!draft.text.includes(names[0])) // Disabling supplementation keeps direct NER hits.
+    }
+    await setClientPrivacySettings({ columnThreshold: 0.35 })
+    const mixed = await run(wrap([...names.slice(0, -1), '某某有限公司']))
+    assert.ok(mixed.includes('某某有限公司') && mixed.includes(later[0]) && !mixed.includes(names[0]))
+    const few = await run(wrap([...names.slice(0, 3), ...Array<string>(20).fill(names[3]), later[0]]))
+    assert.ok(few.includes(later[0]) && !few.includes(names[0]))
+    await setClientPrivacySettings({ nerEnabled: false })
+    assert.equal(await run(wrap(names)), wrap(names))
+  } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('uses shared row context for bank-like records across workbooks, JSON and wrapped text', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sep-record-context-'))
+  const restoreSettings = installClientPrivacy(dir, () => {})
+  const bank = '0012345678901234567', sameDigits = '13900006789', name = '林小禾'
+  const fields = ['经办', '对方账号', '交易流水号', '摘要']
+  const row = [name, bank, sameDigits, '采购']
+  const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => {
+    if (!text.includes('经办: ') || !text.includes('摘要: 采购')) return []
+    return [[text.indexOf(name), text.indexOf(name) + name.length, 'person'],
+      [text.indexOf(sameDigits), text.indexOf(sameDigits) + sameDigits.length, 'phone']]
+  })
+  const bytes = Buffer.from([fields.join('\t'), row.join('\t')].join('\n'))
+  const wrapped = `Results:\r\n${fields.join('\t')}\r\n--------\r\n${row.join('\t')}\r\nTotal rows: 1\r\n`
+  const single = `Results:\n对方账号\n--------\n${bank}\nTotal rows: 1\n`
+  const req = (output: string) => ({ input: [{ type: 'function_call', name: 'arbitrary_reader', call_id: 'record_test', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'record_test', output }] })
+  try {
+    await setClientPrivacySettings({ types: ['bank', 'person', 'phone'], nerEnabled: false })
+    const prepare = createClientPrivacySession('record-context', scan)
+    const singlePlan = await prepare(req(single))
+    try {
+      const text = (singlePlan.payload as ReturnType<typeof req>).input[1].output!
+      assert.ok(!text.includes(bank) && text.includes('Total rows: 1'))
+      assert.equal(singlePlan.restore?.restoreText(text), single)
+    } finally { singlePlan.restore?.dispose() }
+    await setClientPrivacySettings({ nerEnabled: true })
+    const extraction = await extractAttachment('text/tab-separated-values', bytes)
+    assert.equal(extraction.status, 'ready')
+    const attachment = createConversationAttachmentPrivacy(new AbortController().signal, clientPrivacySettings, async text => (await scan([text]))[0])
+    const draft = await attachment.draft({ attachmentId: 'record', sha256: 'record', displayName: 'record.tsv', mediaType: 'text/tab-separated-values',
+      byteLength: bytes.length, extractionStatus: extraction.status, extractedText: extraction.text, privacyFields: extraction.privacyFields, privacyScanRanges: extraction.privacyScanRanges })
+    const verify = (text: string) => {
+      assert.ok(!text.includes(bank) && !text.includes(name))
+      assert.ok(text.includes(sameDigits) && text.includes('采购'))
+      assert.deepEqual([...text.matchAll(tokenPattern)].map(match => match[1]).sort(), ['BANK', 'PERSON'])
+    }
+    verify(draft.text!)
+    for (const output of [wrapped, JSON.stringify({ columns: fields, rows: [row] }), JSON.stringify({ data: [Object.fromEntries(fields.map((field, i) => [field, row[i]]))] })]) {
+      const plan = await prepare(req(output))
+      try { verify((plan.payload as ReturnType<typeof req>).input[1].output!) } finally { plan.restore?.dispose() }
+    }
+    const { privacyFields, privacyScanBlocks, ...result } = await queryXlsx(bytes, { operation: 'xlsx_read_range', sheet: 'Sheet1', range: 'A2:D2' }, 'tsv')
+    const output = JSON.stringify(result), args = { path: 'record.tsv', operation: 'xlsx_read_range', sheet: 'Sheet1', range: 'A2:D2' }
+    const request = req(output)
+    request.input[0] = { type: 'function_call', name: 'xlsx_file', call_id: 'record_test', arguments: JSON.stringify(args) }
+    const tool = await prepare(request, undefined, 'responses', undefined, undefined, () => privacyFields, undefined, () => privacyScanBlocks)
+    try { verify((tool.payload as ReturnType<typeof req>).input[1].output!) } finally { tool.restore?.dispose() }
+  } finally { restoreSettings(); await rm(dir, { recursive: true, force: true }) }
 })
 
 test('uses the original text for NER and merges rule-only, NER-only and duplicate matches across entrances', async () => {
@@ -507,7 +721,9 @@ test('real Chat Completions HTTP request masks names in a multi-paragraph intera
     await setClientPrivacySettings({ types: ['person', 'credential'], nerEnabled: true })
     const address = server.address()
     assert.ok(address && typeof address !== 'string')
+    const updates: Partial<ConversationPrivacyStatus>[] = []
     const session = await new PiCodingAgentAdapter().createSession({ runId: 'privacy-chat-http', modelId: 'deepseek-v4-flash',
+      reportConversationPrivacy: update => updates.push(update),
       gatewayProtocols: ['chat/completions'], gatewayUrl: `http://127.0.0.1:${address.port}/api/gateway/v1`,
       workspaceDir: dir, agentDir: join(dir, 'agent'), sessionDir: join(dir, 'sessions'), getAccessToken: async () => 'fixture-token',
       authorizeTool: async () => false, disableTools: true, disableSkills: true, mcpServers: [], conversationProgress: true })
@@ -520,6 +736,7 @@ test('real Chat Completions HTTP request masks names in a multi-paragraph intera
       const alias = [...wire.matchAll(tokenPattern)].find(match => match[1] === 'PERSON')?.[0]
       assert.ok(alias)
       assert.equal(session.getSettledResponse?.().text, alias)
+      assert.deepEqual(updates, [{ masked: true }])
     } finally { await session.dispose() }
   } finally {
     configureClientPrivacyModel(join(dir, 'absent'), false)

@@ -2,8 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { LoginPage } from './pages/LoginPage';
 import { ClientAppPage } from './pages/ClientAppPage';
 import { ToolApprovalDialog } from './components/ToolApprovalDialog';
-import { ClientPrivacyToast } from './components/feedback/ClientPrivacyDialog';
-import type { ClientPrivacyNotice } from './shared/ipc';
 import { InlineFileApprovals, isInlineFileApproval } from './components/enterprise/InlineFileApproval';
 import type { RememberedAccount, ToolAuthorizationRequest } from './shared/types';
 import { useWorkspaceEmployees } from './features/enterprise/use-workspace-employees';
@@ -16,6 +14,8 @@ import { useUpdate } from './features/update/use-update';
 import { useSkillImport } from './features/skill-import/use-skill-import';
 import { useWindowClosePrompt } from './features/enterprise/window-close';
 import { SkillImportPage } from './pages/SkillImportPage';
+import { ConversationPrivacyToast } from './components/feedback/ClientPrivacyDialog';
+import { CONVERSATION_PRIVACY_EVENT, claimConversationPrivacyToast } from './shared/conversation-privacy';
 import './styles/skill-import.css';
 
 interface AuthState {
@@ -47,16 +47,14 @@ function AppContent() {
   const logoutPending = useRef(false);
   const employees = useWorkspaceEmployees(authState);
   const [toolApprovalRequests, setToolApprovalRequests] = useState<ToolAuthorizationRequest[]>([]);
-  const [privacyNotice, setPrivacyNotice] = useState<ClientPrivacyNotice | null>(null);
-  useEffect(() => window.electronAPI.onClientPrivacyNotice?.(notice => {
-    if (currentAuth.current && !logoutPending.current) setPrivacyNotice(notice);
-  }), []);
-  useEffect(() => {
-    if (!privacyNotice) return;
-    const timer = window.setTimeout(() => setPrivacyNotice(null), 4200);
-    return () => window.clearTimeout(timer);
-  }, [privacyNotice]);
   const sessionStartedAt = useRef(Infinity);
+  const privacyReminders = useRef(new Set<string>());
+  const [privacyToastKey, setPrivacyToastKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (!privacyToastKey) return;
+    const timer = window.setTimeout(() => setPrivacyToastKey(current => current === privacyToastKey ? null : current), 3800);
+    return () => window.clearTimeout(timer);
+  }, [privacyToastKey]);
   const [restoringAuth, setRestoringAuth] = useState(true);
   const [rememberedAccounts, setRememberedAccounts] = useState<RememberedAccount[]>([]);
   const [encryptionAvailable, setEncryptionAvailable] = useState(true);
@@ -85,7 +83,15 @@ function AppContent() {
     setToolApprovalRequests(current => current.some(item => item.requestId === request.requestId) ? current : [...current, request]);
   }), []);
   useEffect(() => window.electronAPI.onPiEvent(event => {
-    if (event.type !== 'approval_resolved' || !currentAuth.current || event.occurredAt < sessionStartedAt.current) return;
+    const auth = currentAuth.current;
+    if (!auth || event.occurredAt < sessionStartedAt.current) return;
+    if (event.type === CONVERSATION_PRIVACY_EVENT) {
+      if (logoutPending.current) return;
+      const key = claimConversationPrivacyToast(privacyReminders.current, event);
+      if (key) setPrivacyToastKey(key);
+      return;
+    }
+    if (event.type !== 'approval_resolved') return;
     setToolApprovalRequests(current => removeResolvedMediaQuote(removeResolvedFileApproval(
       removeResolvedNativeFixtureApproval(removeResolvedBrowserHandoff(current, event), event), event), event));
   }), []);
@@ -96,8 +102,8 @@ function AppContent() {
 
   useEffect(() => window.electronAPI.onAuthenticationRequired(() => {
     if (!currentAuth.current) return;
-    setPrivacyNotice(null);
     currentAuth.current = null;
+    setPrivacyToastKey(null);
     feedback.clear();
     setAuthState(null);
     setToolApprovalRequests([]);
@@ -114,7 +120,6 @@ function AppContent() {
   const handleLogout = async () => {
     if (logoutPending.current) return;
     logoutPending.current = true;
-    setPrivacyNotice(null);
     const session = currentAuth.current;
     try {
       const result = await window.electronAPI.logout();
@@ -124,6 +129,7 @@ function AppContent() {
         return;
       }
       currentAuth.current = null;
+      setPrivacyToastKey(null);
       feedback.clear();
       setAuthState(null);
       setToolApprovalRequests([]);
@@ -142,6 +148,7 @@ function AppContent() {
 
   return <>
     <div className="electron-window-chrome electron-drag-region" aria-hidden="true" />
+    <ConversationPrivacyToast noticeKey={authState ? privacyToastKey : null} />
     <InlineFileApprovals.Provider value={{ requests: toolApprovalRequests.filter(request => isInlineFileApproval(request.toolName)), resolve: resolveApproval }}>
       <BrowserHandoffs.Provider value={{ requests: toolApprovalRequests.filter(isEmbeddedBrowserHandoff), resolve: resolveApproval }}>
         <ScheduledLoginHost hidden={!authState || skillImport.state.visible || toolApprovalRequests.length > 0}>
@@ -155,7 +162,6 @@ function AppContent() {
       onRemoveRoot={id => { void skillImport.removeRoot(id); }} onCancel={() => { void skillImport.cancel(); }}
       onRevoke={(id, instanceId) => { void skillImport.revoke(id, instanceId); }} onCheckForUpdate={() => { void update.check(); }} />}
     {toolApprovalRequests.filter(request => !isInlineFileApproval(request.toolName) && !isEmbeddedBrowserHandoff(request)).map(request => <Approval key={request.requestId} request={request} onResolve={resolveApproval} />)}
-    {authState && <ClientPrivacyToast notice={privacyNotice} />}
   </>;
 }
 

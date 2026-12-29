@@ -34,6 +34,11 @@ import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../../src/shared/python
 import { CAD_BUILD_TOOL_NAME } from '../../../src/shared/tool-approval'
 import { PDF_EXPORT_TOOL } from './pi-managed-file-tools'
 import { queryXlsx } from '../../runtime/xlsx-analyzer'
+import { extractAttachment } from '../../runtime/attachment-extractor'
+import { createConversationAttachmentPrivacy } from '../../runtime/conversation-attachments'
+import { clientPrivacySettings, createClientPrivacySession, installClientPrivacy, setClientPrivacySettings } from './client-privacy'
+import { configureClientPrivacyModel, scanClientPrivacy, stopClientPrivacyModel, type ModelSpan } from './client-privacy-model'
+import { tokenPattern } from './gateway-egress-privacy'
 import { summarizeResponsesInput } from './responses-call-id'
 import { ToolBatch } from './pi-tool-batch'
 
@@ -1042,6 +1047,164 @@ describe('conversation attachments through the real Pi SDK', () => {
     assert.match(text, /^\{/, text)
     assert.equal(JSON.parse(text).includedRows, 8000)
     assert.equal(approvals, 0)
+  })
+
+  it('uses identical workbook context for attachment and paged tool results on the local HTTP wire', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sep-sheet-wire-'))
+    const fixture = process.env.SEP_TEST_PRIVATE_CONTACT_FIXTURE
+    const modelDir = process.env.SEP_TEST_BUNDLED_NER_DIR
+    const privateCase = Boolean(fixture && modelDir)
+    const workbook = createRequire(import.meta.url)('xlsx') as typeof import('xlsx')
+    const synthetic = workbook.utils.book_new()
+    const name = '林小禾', neighbor = 'LOCAL_CONTEXT_ONLY_54'
+    workbook.utils.book_append_sheet(synthetic, workbook.utils.aoa_to_sheet([['联系人', '备注'], [name, neighbor]]), 'Contacts')
+    const bytes = privateCase ? await readFile(fixture!) : Buffer.from(workbook.write(synthetic, { type: 'buffer', bookType: 'xlsx' }))
+    const sheet = privateCase ? '客户名单' : 'Contacts'
+    const rangeParts = privateCase ? ['C2:C19', 'C2:C9', 'C10:C19'] : ['A2:A2']
+    const scan = privateCase ? scanClientPrivacy : async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => {
+      const at = text.indexOf(name)
+      return at >= 0 && text.includes(neighbor) && text.includes('联系人') ? [[at, at + name.length, 'person']] : []
+    })
+    const restorePrivacy = installClientPrivacy(dir, () => {})
+    try {
+      if (privateCase) configureClientPrivacyModel(modelDir!, true)
+      await setClientPrivacySettings({ types: ['person'], nerEnabled: true })
+      const mediaType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      const extraction = await extractAttachment(mediaType, bytes)
+      const attachment = createConversationAttachmentPrivacy(new AbortController().signal, clientPrivacySettings, undefined)
+      const fakeAttachment = privateCase ? await attachment.draft({ attachmentId: 'fixture', sha256: 'fixture', displayName: 'contacts.xlsx', mediaType,
+        byteLength: bytes.length, extractionStatus: extraction.status, extractedText: extraction.text,
+        privacyFields: extraction.privacyFields, privacyScanRanges: extraction.privacyScanRanges }) : undefined
+      const calls = rangeParts.map(range => ({ name: 'xlsx_file', input: { path: 'contacts.xlsx', operation: 'xlsx_read_range', sheet, range } }))
+      const toolDispatches: number[] = []
+      let requests = 0
+      const { bodies } = await mediaSession({ disableSkills: true,
+        prepareClientPrivacy: createClientPrivacySession('sheet-wire', scan),
+        reportConversationPrivacy: () => toolDispatches.push(requests),
+        toolPolicy: { ...readOnlyPolicy, fileAccess: 'workspace' }, mediaTools: undefined,
+        workspaceXlsx: async (contents, input) => queryXlsx(contents, input),
+      }, step => { requests = step; return calls[step - 1] }, undefined, root => writeFile(join(root, 'contacts.xlsx'), bytes))
+      const expectedCounts = privateCase ? [18, 8, 10] : [1]
+      assert.equal(bodies.length, calls.length + 1)
+      assert.equal(toolDispatches.length, calls.length)
+      for (const [index, body] of bodies.slice(1).entries()) {
+        const result = messageText(body.messages.filter(message => message.role === 'tool').at(-1)!.content)
+        const parsed = JSON.parse(result) as { cells: { address: string; value: string }[] }
+        const addresses = parsed.cells.filter(cell => /\[\[SEP_PERSON_/.test(cell.value)).map(cell => cell.address)
+        assert.equal(addresses.length, expectedCounts[index])
+        assert.ok(!result.includes(neighbor) && !result.includes('privacyScanBlocks'))
+        if (fakeAttachment?.text) for (const address of addresses) assert.ok(new RegExp(`(?:^|\\t)${address}: \\[\\[SEP_PERSON_`, 'm').test(fakeAttachment.text))
+      }
+      if (privateCase) assert.equal([...fakeAttachment!.text!.matchAll(tokenPattern)].filter(match => match[1] === 'PERSON').length, 18)
+    } finally {
+      restorePrivacy()
+      if (privateCase) {
+        stopClientPrivacyModel()
+        configureClientPrivacyModel(join(dir, 'not-configured'), false)
+      }
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('uses one workbook column sample even when a local HTTP tool page contains only missed values', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sep-column-wire-'))
+    const uninstall = installClientPrivacy(dir, () => {})
+    const workbook = createRequire(import.meta.url)('xlsx') as typeof import('xlsx')
+    const book = workbook.utils.book_new()
+    const names = '林小禾 沈云舟 白沐 许知遥 周沐辰 顾安宁 陈洛 江宁 袁小雨 夏朝阳 赵子昂 梁书言 程一诺 韩见秋 唐清 和雨 苏行 宁夕'.split(' ')
+    const neighbor = 'LOCAL_COLUMN_CONTEXT_ONLY'
+    workbook.utils.book_append_sheet(book, workbook.utils.aoa_to_sheet([['经办', '事项'], ...names.map(name => [name, neighbor])]), 'Records')
+    const bytes = Buffer.from(workbook.write(book, { type: 'buffer', bookType: 'xlsx' }))
+    const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => names.slice(0, 8).flatMap(name => {
+      const start = text.indexOf(name)
+      return start >= 0 ? [[start, start + name.length, 'person']] : []
+    }))
+    try {
+      await setClientPrivacySettings({ types: ['person'], nerEnabled: true })
+      const calls = ['A10:A19', 'A2:A9'].map(range => ({ name: 'xlsx_file', input: { path: 'records.xlsx', operation: 'xlsx_read_range', sheet: 'Records', range } }))
+      const { bodies } = await mediaSession({ disableSkills: true, mediaTools: undefined,
+        prepareClientPrivacy: createClientPrivacySession('column-wire', scan),
+        toolPolicy: { ...readOnlyPolicy, fileAccess: 'workspace' }, workspaceXlsx: async (input, query) => queryXlsx(input, query),
+      }, calls, undefined, root => writeFile(join(root, 'records.xlsx'), bytes))
+      assert.equal(bodies.length, 3)
+      for (const [index, body] of bodies.slice(1).entries()) {
+        const output = messageText(body.messages.filter(message => message.role === 'tool').at(-1)?.content)
+        const cells = (JSON.parse(output) as { cells: { value: string }[] }).cells
+        assert.equal(cells.length, index === 0 ? 10 : 8)
+        assert.ok(cells.every(cell => /^\[\[SEP_PERSON_/.test(cell.value)))
+        assert.ok(!output.includes(neighbor) && !output.includes('privacyScanBlocks') && !output.includes('samples'))
+      }
+    } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
+  })
+
+  it('masks financial accounts from the bank statement fixture on attachment and paged HTTP paths', { skip: !process.env.SEP_TEST_PRIVATE_BANK_FIXTURE }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sep-bank-wire-'))
+    const restorePrivacy = installClientPrivacy(dir, () => {})
+    const modelDir = process.env.SEP_TEST_BUNDLED_NER_DIR
+    try {
+      if (modelDir) configureClientPrivacyModel(modelDir, true)
+      await setClientPrivacySettings({ types: ['bank', 'person'], nerEnabled: !!modelDir })
+      const bytes = await readFile(process.env.SEP_TEST_PRIVATE_BANK_FIXTURE!)
+      const mediaType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      const sheet = '流水明细'
+      const extraction = await extractAttachment(mediaType, bytes)
+      assert.equal(extraction.status, 'ready')
+      const attachment = createConversationAttachmentPrivacy(new AbortController().signal, clientPrivacySettings)
+      const draft = await attachment.draft({ attachmentId: 'bank-fixture', sha256: 'bank-fixture', displayName: 'bank.xlsx', mediaType,
+        byteLength: bytes.length, extractionStatus: extraction.status, extractedText: extraction.text,
+        privacyFields: extraction.privacyFields, privacyScanRanges: extraction.privacyScanRanges })
+      const matched = new Set<number>()
+      for (let row = 2; row <= 41; row++) if (new RegExp(`(?:^|\\t)D${row}: \\[\\[SEP_BANK_`, 'm').test(draft.text ?? '')) matched.add(row)
+      assert.equal(matched.size, 40)
+      assert.equal((draft.text?.match(/(?:^|\t)I\d+: [A-Za-z]{2}\d{12}(?=\r?$|\t)/gm) ?? []).length, 40)
+      const calls = ['D2:D41', 'D2:D21', 'D22:D41'].map(range => ({ name: 'xlsx_file', input: { path: 'bank.xlsx', operation: 'xlsx_read_range', sheet, range } }))
+      const { bodies } = await mediaSession({ disableSkills: true, mediaTools: undefined,
+        toolPolicy: { ...readOnlyPolicy, fileAccess: 'workspace' }, workspaceXlsx: async (input, query) => queryXlsx(input, query),
+      }, calls, undefined, root => writeFile(join(root, 'bank.xlsx'), bytes))
+      assert.equal(bodies.length, 4)
+      for (const [i, body] of bodies.slice(1).entries()) {
+        const output = messageText(body.messages.filter(message => message.role === 'tool').at(-1)?.content)
+        const cells = (JSON.parse(output) as { cells: { address: string; value: string }[] }).cells
+        assert.equal(cells.length, i === 0 ? 40 : 20)
+        assert.ok(cells.every(cell => matched.has(Number(cell.address.slice(1))) && /^\[\[SEP_BANK_/.test(cell.value)))
+        assert.ok(!output.includes('privacyScanBlocks'))
+      }
+    } finally {
+      restorePrivacy()
+      if (modelDir) configureClientPrivacyModel(join(dir, 'not-configured'), false)
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reports live masking in each new prompt but not for replayed history on the local HTTP wire', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sep-privacy-turn-wire-'))
+    const restorePrivacy = installClientPrivacy(dir, () => {})
+    const notices: string[] = []
+    const phone = '13900001234'
+    const prompt = `请核对手机号：${phone}`
+    try {
+      await setClientPrivacySettings({ types: ['phone'], nerEnabled: false })
+      const { bodies } = await mediaSession({ disableSkills: true, reportConversationPrivacy: () => notices.push('first') },
+        undefined, undefined, undefined, async session => {
+          session.setDiagnostics?.({ runId: 'run-b', reportConversationPrivacy: () => notices.push('followup') })
+          const history = '历史附件信息：手机号：13900003333'
+          await session.prompt('继续核对，不提供新信息。', { turnContext: history })
+          session.setDiagnostics?.({ runId: 'run-c', reportConversationPrivacy: () => notices.push('repeat') })
+          await session.prompt(prompt)
+          session.setDiagnostics?.({ runId: 'run-d', reportConversationPrivacy: () => notices.push('next') })
+          await session.prompt(prompt)
+        }, false, prompt)
+      assert.deepEqual(notices, ['first', 'repeat', 'next'])
+      assert.equal(bodies.length, 4)
+      for (const body of bodies) {
+        const wire = JSON.stringify(body)
+        assert.match(wire, /\[\[SEP_PHONE_/)
+        assert.ok(!wire.includes(phone) && !wire.includes('13900003333'))
+      }
+    } finally {
+      restorePrivacy()
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('advertises scheduled XLSX analysis and sums authorized workbooks', async t => {

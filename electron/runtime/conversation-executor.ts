@@ -13,6 +13,7 @@ import { readFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { assertWechatWorkspace } from '../data/wechat-workspace'
 import { TaskStatus, type TaskExecutionEvent } from '../../src/shared/types'
+import { CONVERSATION_PRIVACY_EVENT, type ConversationPrivacyStatus } from '../../src/shared/conversation-privacy'
 import { scheduleApprovalTime, scheduleRecurrenceLabel } from '../../src/shared/schedule-approval-message'
 import { RUNTIME_FAILURE_MESSAGES } from '../../src/shared/runtime-feedback'
 import { runtimeFeedback, runtimeFailureEvent } from '../errors/runtime-feedback'
@@ -388,7 +389,24 @@ export class ConversationExecutor {
         attachmentAlias = createAttachmentAliasRegistry()
         this.attachmentAliases.set(attachmentKey, attachmentAlias)
       }
-      const attachmentPrivacy = createConversationAttachmentPrivacy(mediaSignal, undefined, undefined, attachmentAlias)
+      let privacyStatus: ConversationPrivacyStatus = { masked: false, unsentAttachmentIds: [] }
+      let publishedPrivacyStatus: ConversationPrivacyStatus | undefined
+      const publishPrivacyStatus = () => {
+        if (!runCreated || !isActiveTurn() || mediaSignal.aborted || publishedPrivacyStatus === privacyStatus ||
+            !(privacyStatus.masked || privacyStatus.unsentAttachmentIds.length)) return
+        publishedPrivacyStatus = privacyStatus
+        void this.options.events.enqueue({ taskId, runId, subscriptionId: queued.subscriptionId, sequence: 0,
+          type: CONVERSATION_PRIVACY_EVENT, occurredAt: Date.now(), data: privacyStatus }).catch(() => undefined)
+      }
+      const trackPrivacy = (status: Partial<ConversationPrivacyStatus>) => {
+        const masked = privacyStatus.masked || status.masked === true
+        const unsentAttachmentIds = [...new Set([...privacyStatus.unsentAttachmentIds, ...(status.unsentAttachmentIds ?? [])])]
+        if (masked === privacyStatus.masked && unsentAttachmentIds.length === privacyStatus.unsentAttachmentIds.length) return
+        privacyStatus = { masked, unsentAttachmentIds }
+        publishPrivacyStatus()
+      }
+      const reportConversationPrivacy = interactiveConversation && !queued.scriptSummary ? trackPrivacy : undefined
+      const attachmentPrivacy = createConversationAttachmentPrivacy(mediaSignal, undefined, undefined, attachmentAlias, reportConversationPrivacy)
       let resolvedAttachments: readonly ResolvedAttachmentInput[] = []
       // Register before async host preparation so pause/shutdown can stop setup too.
       active = {
@@ -807,6 +825,11 @@ export class ConversationExecutor {
           modelTrace: modelEvidence?.record,
           conversationAttachments: attachmentContext?.reader,
           conversationAttachmentAliasLookup: attachmentAlias?.lookup,
+          reportConversationPrivacy,
+          privacyFeedback: reportConversationPrivacy ? {
+            historyPrefix: queued.workerPrompt?.slice(0, queued.workerPrompt.length - queued.prompt.length),
+            inlineAttachmentContext: attachmentText ? `【已授权附件内容】\n${attachmentText}` : undefined,
+          } : undefined,
           workspaceXlsx: interactiveConversation || task.scheduledOrigin ? this.options.workspaceXlsx : undefined,
           convertSpreadsheet: interactiveConversation || task.scheduledOrigin ? this.options.convertSpreadsheet : undefined,
           conversationSchedule,
@@ -914,6 +937,7 @@ export class ConversationExecutor {
       diagnosticPhase = 'run-persistence'
       if (scope && this.options.taskRunStore) {
         await persistRun(attachmentMetadata)
+        publishPrivacyStatus()
         if (queued.degradedRecovery) {
           await this.options.events.enqueue({
             taskId,

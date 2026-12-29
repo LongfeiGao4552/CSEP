@@ -34,7 +34,7 @@ const attachmentQuery = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('read'), attachmentId, offset }).strict(),
 ])
 const pdfPageQuery = z.object({ operation: z.literal('pdf_view_page'), attachmentId, page: pdfPageNumberSchema }).strict()
-export function conversationAttachmentTool(reader: ConversationAttachmentReader): PiToolDefinition {
+export function conversationAttachmentTool(reader: ConversationAttachmentReader, capture?: import('../../domain/privacy-fields').PrivacyScanCapture): PiToolDefinition {
   return {
     name: CONVERSATION_ATTACHMENT_TOOL,
     label: '查看会话附件',
@@ -68,8 +68,10 @@ export function conversationAttachmentTool(reader: ConversationAttachmentReader)
         if (!ref.success) throw new Error('Invalid attachment request. Use a listed attachmentId.')
         const result = await reader.xlsx(ref.data, parseXlsxToolQuery(args), signal)
         signal?.throwIfAborted()
-        const { privacyFields, ...output } = result
-        return { content: [{ type: 'text', text: JSON.stringify({ attachmentId: ref.data, ...output }) }], details: { privacyFields } }
+        const { privacyFields, privacyScanBlocks, ...output } = result
+        const text = JSON.stringify({ attachmentId: ref.data, ...output })
+        if (privacyScanBlocks?.length) capture?.(_id, text, privacyScanBlocks)
+        return { content: [{ type: 'text', text }], details: { privacyFields } }
       }
       if (data.operation === 'list') {
         const page = reader.list(data.offset, signal)
