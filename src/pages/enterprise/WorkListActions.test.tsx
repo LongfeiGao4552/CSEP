@@ -19,7 +19,8 @@ const compiled = ts.transpileModule(readFileSync(filename, 'utf8'), { compilerOp
 const work = { id: 'a', title: '季度报告', status: 'completed', pinnedAt: null, kind: 'flow', workType: { state: 'resolved', kind: 'arrangement' } } as WorkItem
 const tick = () => new Promise<void>(resolve => setImmediate(resolve))
 
-function mount(overrides: Partial<Props> = {}, writeText: (text: string) => Promise<void> = async () => {}) {
+function mount(overrides: Partial<Props> = {}, writeText: (text: string) => Promise<void> = async () => {},
+  onCancelPlanning: (draft: WorkItem['planningDraft']) => void = () => {}) {
   const oldWindow = Reflect.get(globalThis, 'window')
   const oldDocument = Reflect.get(globalThis, 'document')
   const oldNode = Reflect.get(globalThis, 'Node')
@@ -75,6 +76,11 @@ function mount(overrides: Partial<Props> = {}, writeText: (text: string) => Prom
   const loaded = { exports: {} }
   compileFunction(compiled, ['require', 'exports', 'module'], { filename: filename.pathname })((id: string) => {
     if (id === 'react') return hooks
+    if (id === '../../features/enterprise/auto-planning-scope') return {
+      usePlanningCancellation: (draft: WorkItem['planningDraft']) => ({
+        cancellable: !!draft?.lastPlanning, cancelling: null, cancel: () => onCancelPlanning(draft),
+      }),
+    }
     if (id === '../../components/feedback/use-operation-feedback') return { useOperationFeedback: () => ({ capture: () => ({
       show(message: string, tone: FeedbackNotice['tone'] = 'error') { if (feedbackActive) notices.push({ message, tone }) },
     }) }) }
@@ -198,6 +204,23 @@ test('stop is disabled without an active execution or while the workspace is bus
       assert.equal(stop.props.disabled, true)
     } finally { ui.cleanup() }
   }
+})
+
+test('cancel planning is offered only for a planning draft and targets the menu row', () => {
+  const draft = { id: work.id, status: 'planning', lastPlanning: { planningId: 'plan-a', status: 'planning', message: null } } as NonNullable<WorkItem['planningDraft']>
+  const calls: Array<WorkItem['planningDraft']> = []
+  const ui = mount({ works: [{ ...work, planningDraft: draft }] }, undefined, selected => calls.push(selected))
+  try {
+    assert.deepEqual(ui.menuLabels(), ['加入定时任务', '取消编排', '删除'])
+    ui.click('取消编排')
+    assert.deepEqual(calls, [draft])
+    assert.equal(ui.props.request, null)
+    assert.equal(ui.doc.activeElement, ui.trigger)
+    ui.props.works = [{ ...work, planningDraft: { ...draft, status: 'ready' } }]
+    ui.props.request = { workId: work.id, x: 20, y: 20, trigger: ui.trigger }
+    ui.render()
+    assert.deepEqual(ui.menuLabels(), ['加入定时任务', '删除'])
+  } finally { ui.cleanup() }
 })
 
 test('retry is disabled while the workspace is busy or the work is active', () => {
