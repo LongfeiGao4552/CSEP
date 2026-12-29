@@ -1,4 +1,7 @@
 import { describe, it } from 'node:test'
+import { EventEmitter } from 'node:events'
+import { randomUUID } from 'node:crypto'
+import { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias } from '../../src/shared/ipc'
 import * as assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
@@ -25,7 +28,7 @@ interface TestRoute {
 
 // Run the actual route with the native dialog replaced; Node cannot load Electron UI APIs.
 function harness(result = { canceled: false, filePaths: [join(process.cwd(), 'selected')] }, platform = 'win32',
-  saveResult: { canceled: boolean; filePath?: string } = { canceled: true }) {
+  saveResult: { canceled: boolean; filePath?: string } = { canceled: true }, overrides: Record<string, unknown> = {}) {
   const calls: Array<{ defaultPath?: string; properties: string[] }> = []
   const saveCalls: string[] = []
   const exports: { systemRoutes?: TestRoute[]; systemListeners?: Listener[] } = {}
@@ -47,6 +50,9 @@ function harness(result = { canceled: false, filePaths: [join(process.cwd(), 'se
     '../../../src/shared/file-storage': { fileStorageCommand },
     '../../../src/shared/windows-wechat-share-contracts': { windowsWechatShareStatusSchema },
     '../../common/window-layout': windowLayout,
+    '../../../src/shared/ipc': { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_TYPES, isClientPrivacyCredentialAlias },
+    '../../pi/sdk/client-privacy': {},
+    '../privacy-preview-protocol': {},
     '../channels': { INVOKE_CHANNELS, SEND_CHANNELS },
     '../router': {
       NO_INPUT: z.undefined(),
@@ -54,7 +60,8 @@ function harness(result = { canceled: false, filePaths: [join(process.cwd(), 'se
       listener: (channel: string, schema: z.ZodType, handle: Listener['handle'], options: { trustedMainFrame?: boolean }) => ({ channel, schema, handle, ...options }),
     },
   }
-  runInNewContext(compiled, { exports, process: { platform }, require: (name: string) => {
+  Object.assign(imports, overrides)
+  runInNewContext(compiled, { exports, process: { platform }, AbortController, setTimeout, clearTimeout, require: (name: string) => {
     assert.ok(name in imports, 'unexpected route dependency: ' + name)
     return imports[name]
   } })
@@ -152,6 +159,63 @@ describe('native window theme IPC', () => {
       assert.equal(background, windowLayout.WINDOW_THEME_COLORS.dark.background)
     }
   })
+})
+
+it('uses one inline preview contract for credentials and names without returning originals', async () => {
+  const fixture = 'synthetic-original <script> & text'
+  const compiled = ts.transpileModule(readFileSync(new URL('./privacy-preview-protocol.ts', import.meta.url), 'utf8'),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
+  const preview: typeof import('./privacy-preview-protocol') = {} as never
+  let handler!: (request: Request) => Response
+  runInNewContext(compiled, { exports: preview, URL, Response, setTimeout, clearTimeout, require: (name: string) => {
+    if (name === 'node:crypto') return { randomUUID }
+    assert.equal(name, 'electron')
+    return { protocol: { handle: (_scheme: string, fn: typeof handler) => { handler = fn }, unhandle() {} } }
+  } })
+  const dispose = preview.installPrivacyPreviewProtocol()
+  let active = true, loginChanged = () => {}
+  const { routes } = harness(undefined, 'linux', undefined, {
+    '../privacy-preview-protocol': preview,
+    '../../pi/sdk/client-privacy': {
+      async revealClientPrivacyMapping(_alias: string, show: (value: string, current: () => boolean) => Promise<void>) {
+        await show(fixture, () => active)
+        return { revealStatus: 'shown-locally' }
+      },
+    },
+  })
+  const window = Object.assign(new EventEmitter(), { isDestroyed: () => false, isFocused: () => true })
+  const ctx = { window: () => window, backend: { currentScope: () => ({}), authSession: {
+    subscribeAccessToken(callback: () => void) { loginChanged = callback; return () => {} },
+  } } }
+  const route = routes.find(entry => entry.channel === INVOKE_CHANNELS.CLIENT_PRIVACY)!
+  const open = async (kind: string) => {
+    const alias = `[[SEP_${kind}_0123456789abcdef_0123456789ab]]`
+    assert.equal(route.schema.safeParse({ type: 'reveal', alias, theme: 'dark', inline: {} }).success, false)
+    const response = await route.handle(ctx, route.schema.parse({ type: 'reveal', alias, theme: 'dark' }))
+    const data = (response as unknown as { data: { revealStatus: string; previewId: string } }).data
+    assert.equal(data.revealStatus, 'shown-locally')
+    assert.ok(data.previewId && !JSON.stringify(response).includes(fixture))
+    return data.previewId
+  }
+  const read = (id: string, dest = 'iframe') => handler(new Request(`sep-privacy-preview://local/${id}`, { headers: { 'sec-fetch-dest': dest, accept: 'text/html' } }))
+  try {
+    for (const kind of ['CREDENTIAL', 'PERSON']) {
+      const id = await open(kind)
+      assert.equal(read(id, 'empty').status, 404)
+      const page = read(id)
+      assert.equal(page.status, 200)
+      assert.match(page.headers.get('Content-Security-Policy')!, /sandbox; default-src 'none'/)
+      assert.match(await page.text(), /synthetic-original &lt;script&gt; &amp; text/)
+      assert.equal(read(id).status, 404)
+    }
+    const closed = await open('CREDENTIAL')
+    await route.handle(ctx, route.schema.parse({ type: 'close-preview', previewId: closed }))
+    assert.equal(read(closed).status, 404)
+    const stale = await open('PERSON')
+    active = false
+    loginChanged()
+    assert.equal(read(stale).status, 404)
+  } finally { dispose() }
 })
 
 describe('directory selection IPC', () => {

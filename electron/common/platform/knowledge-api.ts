@@ -29,6 +29,13 @@ export class KnowledgeApiError extends Error {
   get isUnauthorized(): boolean { return this.statusCode === 401 && this.diagnostic?.source !== 'upstream' }
 }
 export function knowledgeErrorMessage(status: number, code?: string): string {
+  if (code === 'LOCAL_DOCUMENT_ONLY') return '请先在本机生成并确认 Markdown 副本，原文件未上传。'
+  if (code === 'DOCUMENT_NO_TEXT') return '没有可入库的文字。本功能不支持 OCR，原文件未上传。'
+  if (code === 'DOCUMENT_EXTRACTION_INCOMPLETE') return '本机提取失败或内容超出提取上限，请拆分文件或另存为文本后重试。原文件未上传。'
+  if (code === 'DOCUMENT_PRIVACY_DISABLED') return '隐私保护已关闭，本次未上传文件。开启后可继续脱敏，或明确选择上传原件。'
+  if (code === 'DOCUMENT_REDACTION_INCOMPLETE') return '本机智能识别未完成，请稍后重试。原文件未上传。'
+  if (code === 'DOCUMENT_EMBEDDED_DATA') return '文本含内嵌数据，请移除后再试。原文件未上传。'
+  if (code === 'DOCUMENT_DRAFT_EXPIRED') return '本机副本已失效，请重新选取文件并确认。'
   if (code === 'SOURCE_REJECTED') return '平台拒绝了请求来源，请联系管理员检查客户端来源配置。'
   if (code === 'WAIT_LIMIT_EXCEEDED') return '平台要求的等待时间超过 5 分钟，请稍后重试。'
   if (code === 'INVALID_RESPONSE') return '平台返回的数据格式与知识库契约不一致，请联系管理员核查。'
@@ -103,7 +110,7 @@ export function contentDispositionFilename(header: string | null, fallback: stri
 }
 function definition(r: KnowledgeRequest): Definition {
   const kb = 'kbId' in r ? '/knowledge-bases/' + encodeURIComponent(r.kbId) : '/knowledge-bases'
-  const doc = 'docId' in r ? kb + '/documents/' + encodeURIComponent(r.docId) : kb + '/documents'
+  const doc = 'docId' in r && r.docId !== undefined ? kb + '/documents/' + encodeURIComponent(r.docId) : kb + '/documents'
   const query = (values: Record<string, string | number | undefined>): string => {
     const params = new URLSearchParams()
     for (const [key, value] of Object.entries(values)) if (value !== undefined && value !== '') params.set(key, String(value))
@@ -118,6 +125,8 @@ function definition(r: KnowledgeRequest): Definition {
     case 'deleteBase': return { path: kb, method: 'DELETE' }
     case 'documents': return { path: doc, method: 'GET' }
     case 'getDocument': return { path: doc, method: 'GET' }
+    case 'prepareDocument': case 'uploadPreparedDocument': case 'replacePreparedDocument':
+      throw new KnowledgeApiError(400, 'LOCAL_DOCUMENT_ONLY')
     case 'uploadDocument': return { path: doc + '/upload', method: 'POST', file: r.file, key: r.idempotencyKey }
     case 'replaceDocument': return { path: doc + '/versions', method: 'POST', file: r.file, key: r.idempotencyKey, etag: r.etag }
     case 'retryDocument': return { path: doc + '/reprocess', method: 'POST', body: {}, key: r.idempotencyKey, etag: r.etag }

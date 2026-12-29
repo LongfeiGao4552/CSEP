@@ -1,12 +1,13 @@
 import { createContext } from 'react'
 import type { RetainedAttachmentState } from './use-attachment-composer'
 import type { KnowledgeSelection } from '../../shared/knowledge-selection'
-import type { ConnectorId } from '../../shared/connectors'
+import type { ComposerConnectorSelection } from './composer-connectors'
 
 export interface ConversationSessionState {
   draft: string
   knowledge?: KnowledgeSelection
-  connectorId?: ConnectorId
+  standaloneSkillIds?: string[]
+  connectorId?: ComposerConnectorSelection
   attachment: RetainedAttachmentState
   scrollTop: number
   followsLatest: boolean
@@ -17,7 +18,8 @@ export interface ConversationSessionState {
   subscribe: (listener: () => void) => () => void
   setDraft: (draft: string) => void
   setKnowledge: (knowledge: KnowledgeSelection) => void
-  setConnector: (connectorId?: ConnectorId) => void
+  setStandaloneSkillIds: (ids: string[]) => void
+  setConnector: (connectorId?: ComposerConnectorSelection) => void
   acceptSend: (sentDraft: string) => void
   beginSend: (fingerprint: string) => string | null
   finishSend: () => void
@@ -50,6 +52,7 @@ export function createConversationSessions(cancelSession: (sessionId: string) =>
           subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
           setDraft(draft) { if (current.draft === draft) return; current.draft = draft; notify() },
           setKnowledge(knowledge) { current.knowledge = knowledge; notify() },
+          setStandaloneSkillIds(ids) { current.standaloneSkillIds = ids; notify() },
           setConnector(connectorId) { current.connectorId = connectorId; notify() },
           beginSend(fingerprint) {
             if (current.sending) return null
@@ -63,6 +66,7 @@ export function createConversationSessions(cancelSession: (sessionId: string) =>
             current.pendingSend = null
             if (current.draft === sentDraft) current.draft = ''
             current.connectorId = undefined
+            current.standaloneSkillIds = undefined
             current.attachment.session = null
             current.attachment.attachments = []
             current.attachment.fileMentions = {}

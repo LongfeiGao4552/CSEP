@@ -154,6 +154,11 @@ export function toEnvelope(error: unknown, context: { authenticated?: boolean; f
     : error instanceof AppError || error instanceof KnowledgeApiError ? error.diagnostic : undefined)
   if (diagnostic) {
     result.diagnostic = diagnostic
+    if (diagnostic.operation === 'standalone-skill') {
+      if (diagnostic.httpStatus) result.statusCode = diagnostic.httpStatus
+      const platformCode = diagnostic.code
+      if (platformCode !== undefined) result.platformCode = String(platformCode)
+    }
     if (diagnostic.sepRequestId) result.requestId = diagnostic.sepRequestId
     if (diagnostic.retryable !== undefined) result.retryable = diagnostic.retryable
   }

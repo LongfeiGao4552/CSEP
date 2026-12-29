@@ -177,6 +177,14 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
           FFMPEG_BUILD_JOBS: 3
         run: bash scripts/build-local-media-mac.sh "$TARGET_ARCH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+      - name: Build bundled offline privacy NER
+        env:
+          SEP_NER_BUILD_PYTHON: python
+        run: npm run privacy:ner:prepare
       - run: npm run package:ci:stable:mac -- dmg zip --${{ matrix.arch }}
       - name: Export and read back a PDF from the packaged application
         shell: bash
@@ -216,6 +224,9 @@ jobs:
           paths=(dist/local/stable/mac*/"$product.app"/Contents/Resources)
           test "${#paths[@]}" = 1
           codesign --verify --strict "${paths[0]}/python-runtime/wasmtime"
+          codesign --verify --strict "${paths[0]}/privacy-ner/runtime/privacy-ner"
+          npm run privacy:ner:verify -- "${paths[0]}/privacy-ner"
+          SEP_TEST_BUNDLED_NER_DIR="$PWD/${paths[0]}/privacy-ner" npx --no-install tsx --test --test-name-pattern 'bundled NER' electron/pi/sdk/client-privacy.test.ts
           export SEP_PYTHON_DEV_RESOURCES="$PWD/${paths[0]}"
           node scripts/python-runtime-packaging.mjs --smoke "$SEP_PYTHON_DEV_RESOURCES"
           npx --no-install tsx --test --test-name-pattern 'Python' electron/runtime/python-runtime.test.ts electron/pi/sdk/pi-coding-agent-adapter.test.ts
@@ -337,7 +348,18 @@ jobs:
         run: npx --no-install tsx --test electron/runtime/local-media-runtime.test.ts
       - name: Check bundled Bash corresponding sources
         run: node scripts/bash-runtime-packaging.mjs --check-sources
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build bundled offline privacy NER
+        run: npm run privacy:ner:prepare
       - run: npm run package:ci:stable:win
+      - run: npm run privacy:ner:verify -- dist/local/stable/win-unpacked/resources/privacy-ner
+      - name: Verify Windows NER masking and restoration
+        env:
+          SEP_TEST_BUNDLED_NER_DIR: ${{ github.workspace }}/dist/local/stable/win-unpacked/resources/privacy-ner
+        run: npx --no-install tsx --test --test-name-pattern 'bundled NER' electron/pi/sdk/client-privacy.test.ts
       - name: Export and read back a PDF from the packaged application
         env:
           SEP_TEST_PDF_APP_ASAR: ${{ github.workspace }}/dist/local/stable/win-unpacked/resources/app.asar
@@ -375,6 +397,52 @@ jobs:
             dist/local/stable/*.blockmap
             dist/local/stable/latest.yml
             dist/local/stable/connector-assets/**
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    needs: validate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: npm ci
+      - run: npm run speech:prepare
+      - run: npm run office:prepare -- linux x64
+      - name: Build bundled offline privacy NER
+        env:
+          SEP_NER_BUILD_PYTHON: python
+        run: npm run privacy:ner:prepare
+      - run: npm run package:ci:stable:linux
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+      - name: Verify bundled NER inside the final AppImage
+        shell: bash
+        run: |
+          shopt -s nullglob
+          images=(dist/local/stable/*.AppImage)
+          test "${#images[@]}" = 1
+          image="$PWD/${images[0]}"
+          tmp_dir=$(mktemp -d)
+          cd "$tmp_dir"
+          "$image" --appimage-extract >/dev/null
+          export SEP_TEST_BUNDLED_NER_DIR="$tmp_dir/squashfs-root/resources/privacy-ner"
+          node "$GITHUB_WORKSPACE/scripts/privacy-ner-packaging.mjs" --verify "$SEP_TEST_BUNDLED_NER_DIR"
+          cd "$GITHUB_WORKSPACE"
+          npx --no-install tsx --test electron/pi/sdk/client-privacy.test.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sep-client-linux
+          path: dist/local/stable/*.AppImage
           compression-level: 0
           if-no-files-found: error
           retention-days: 14

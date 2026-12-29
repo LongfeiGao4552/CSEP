@@ -55,8 +55,19 @@ function chatHarness() {
     '../scheduled/ScheduledFollowupPrompts': { ScheduledFollowupPrompts: 'prompts', scheduledRerunMessage },
     '../attachments/AttachmentComposer': { AttachmentComposer: 'attachments' },
     '../attachments/AttachmentDropZone': { AttachmentDropZone: 'dropzone' },
+    '../StandaloneSkillSelector': { StandaloneSkillSelector: 'skill-selector' },
   })
 }
+
+test('the skill selector is only shown for conversations that forward standalone skill selections', () => {
+  const draw = (followup?: { scheduled?: boolean }) => chatHarness()('ChatArrange', {
+    employees: [{ id: 'a' }], employeeId: 'a', settings: { modelId: 'm' }, models: ['m'], followup,
+    resultFiles: followup ? [] : undefined,
+  })
+  assert.ok(findElement(draw(), 'skill-selector'))
+  assert.ok(findElement(draw({ scheduled: true }), 'skill-selector'))
+  assert.throws(() => findElement(draw({}), 'skill-selector'), /Missing skill-selector/)
+})
 
 test('scheduled follow-up prompts show the permission of the linked execution', () => {
   const render = (filePermission?: React.ComponentProps<typeof ScheduledFollowupPrompts>['filePermission']) =>
@@ -95,6 +106,7 @@ test('workspace follow-up imports results, while quick rerun bypasses pending im
     followup: { scheduled: true, filePermission: 'workspace-edit' }, resultFiles: [{ name: 'report', file: { id: 'report' } }],
     onStart: (...args: unknown[]) => { calls.push(args); return false } })
   assert.equal(find<{ filePermission: string }>(draw(), 'prompts').filePermission, 'workspace-edit')
+  assert.equal(typeof find<{ onSelectCustomMcp?: unknown }>(draw(), 'attachments').onSelectCustomMcp, 'function')
   const session = { sessionId: 'one' }
   const items = [{ attachmentId: 'report' }]
   const attachments = find<{ onChange(items: unknown[]): void; onSessionChange(value: unknown): void
@@ -108,6 +120,7 @@ test('workspace follow-up imports results, while quick rerun bypasses pending im
   choose('总结成果')
   assert.equal(button().disabled, true)
   choose(scheduledRerunMessage)
+  assert.equal(find<{ onSelectCustomMcp?: unknown }>(draw(), 'attachments').onSelectCustomMcp, undefined)
   assert.equal(button().disabled, false)
   button().onClick()
   assert.deepEqual(calls[0]?.slice(2), [[], null])
@@ -115,6 +128,7 @@ test('workspace follow-up imports results, while quick rerun bypasses pending im
   finish(items)
   await new Promise(resolve => setImmediate(resolve))
   choose('修改本次产物')
+  assert.equal(typeof find<{ onSelectCustomMcp?: unknown }>(draw(), 'attachments').onSelectCustomMcp, 'function')
   assert.equal(button().disabled, false)
   button().onClick()
   assert.deepEqual(calls[1]?.slice(2), [items, session])

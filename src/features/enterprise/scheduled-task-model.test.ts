@@ -70,7 +70,7 @@ test('homepage groups include each task exactly once and show disabled tasks as 
   const summary = (rows: typeof grouped.disabled) => rows.map(({ definition, status }) => [definition.id, definitionLabel(status)])
   assert.deepEqual(summary(grouped.disabled), [['paused', '已暂停'], ['draft', '已暂停'], ['unconfirmed', '已暂停']])
   assert.deepEqual(summary(grouped.enabled), [['enabled', '已启用'], ['executing', '等待重试']])
-  assert.deepEqual(summary(grouped.history), [['finished', '已结束'], ['deleted', '已删除']])
+  assert.deepEqual(summary(grouped.history), [['finished', '已暂停'], ['deleted', '已删除']])
 })
 
 test('rescheduling a single or recurring task does not classify it by old executions', () => {

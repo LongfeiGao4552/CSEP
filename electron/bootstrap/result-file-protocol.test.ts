@@ -19,7 +19,10 @@ test('registers a secure streaming scheme and delegates protocol requests with d
     } }
   }, module.exports, module)
   module.exports.registerResultFileScheme()
-  assert.deepEqual(registrations, [[{ scheme: 'sep-result', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } }]])
+  assert.deepEqual(registrations, [[
+    { scheme: 'sep-result', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } },
+    { scheme: 'sep-privacy-preview', privileges: { standard: true, secure: true } },
+  ]])
   const request = new Request(`sep-result://preview/${'a'.repeat(64)}`)
   const dispose = module.exports.installResultFileProtocol({ async handle(value) { assert.equal(value, request); return new Response('test') } })
   assert.equal(await (await handler!(request)).text(), 'test')

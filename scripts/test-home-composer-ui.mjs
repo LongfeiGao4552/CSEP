@@ -24,10 +24,19 @@ try {
     import { useHomeDraftOwner } from '/features/enterprise/home-draft.ts';
     import { homePreviewEmployees } from '/preview/home-fixtures.ts';
     const attachment = { attachmentId: 'file-1', displayName: '季度报告.pdf', sha256: 'a'.repeat(64), mediaType: 'application/pdf', byteLength: 120, importSource: 'picker', extractionStatus: 'ready', warnings: [] };
-    window.homeCalls = { begins: [], selects: [], cancels: [], submits: [], removes: [], failSelect: false };
+    window.homeCalls = { begins: [], selects: [], cancels: [], submits: [], removes: [], failSelect: false, failMcpList: true, failMcpEnable: true };
+    let customMcp = { id: 'team-search', name: '团队检索', enabled: false, origin: 'https://example.com', tools: [] };
     const items = new Map();
     window.electronAPI = {
       getConnectorState: async id => ({ success: true, data: { id, status: id === 'cad-toolbox' ? 'connected' : 'disconnected' } }),
+      manageCustomMcp: async action => {
+        if (action.action === 'list' && window.homeCalls.failMcpList) return { success: false, error: { message: '测试加载失败' } };
+        if (action.action === 'toggle') {
+          if (window.homeCalls.failMcpEnable) return { success: false, error: { message: '测试启用失败' } };
+          customMcp = { ...customMcp, enabled: action.enabled };
+        }
+        return { success: true, data: [customMcp] };
+      },
       beginAttachmentImport: async ({ target }) => { const id = 'session-' + (window.homeCalls.begins.length + 1); window.homeCalls.begins.push(id); items.set(id, []); return { success: true, data: { sessionId: id, status: 'open', target, attachments: [] } } },
       selectAttachments: async ({ sessionId }) => { window.homeCalls.selects.push(sessionId); if (window.homeCalls.failSelect) return { success: false, error: { message: '测试选择附件失败' } }; items.set(sessionId, [attachment]); return { success: true, data: [attachment] } },
       listAttachments: async ({ sessionId }) => ({ success: true, data: items.get(sessionId) || [] }),
@@ -54,7 +63,23 @@ try {
   await page.getByRole('menuitem', { name: '连接器', exact: true }).click()
   await page.getByRole('menuitem', { name: 'CAD 建模工具箱，已连接', exact: true })
     .locator('svg.lucide-box').waitFor({ state: 'visible' })
-  await page.keyboard.press('Escape')
+  await page.getByRole('alert').filter({ hasText: '测试加载失败' }).waitFor()
+  await page.evaluate(() => { window.homeCalls.failMcpList = false })
+  await page.getByRole('menuitem', { name: '重试加载自定义 MCP' }).click()
+  const disabledMcp = page.getByRole('menuitem', { name: '团队检索，自定义 MCP，点击启用' })
+  await disabledMcp.click()
+  await page.getByRole('alert').filter({ hasText: '测试启用失败' }).waitFor()
+  assert.equal(await page.getByRole('button', { name: '移除团队检索连接器' }).count(), 0)
+  await page.evaluate(() => { window.homeCalls.failMcpEnable = false })
+  await disabledMcp.press('Enter')
+  const enabledMcp = page.getByRole('menuitem', { name: '团队检索，自定义 MCP，已启用' })
+  await enabledMcp.press('Enter')
+  const removeMcp = page.getByRole('button', { name: '移除团队检索连接器' })
+  await removeMcp.click()
+  assert.equal(await removeMcp.count(), 0)
+  await page.getByRole('button', { name: '添加文件或连接器', exact: true }).click()
+  await page.getByRole('menuitem', { name: '连接器', exact: true }).click()
+  await enabledMcp.click()
   await input.fill('整理本季度经营数据')
   await page.getByRole('button', { name: '添加文件或连接器', exact: true }).click()
   await page.getByRole('menuitem', { name: '添加文件', exact: true }).click()
@@ -99,7 +124,7 @@ try {
   await page.waitForFunction(() => window.homeCalls.submits.length === 1)
   const first = await page.evaluate(() => window.homeCalls.submits[0])
   assert.equal(first.id, beforeNavigation.snapshot.employeeId)
-  assert.equal(first.text, '请整理本季度经营数据')
+  assert.equal(first.text, '请使用自定义 MCP「团队检索」完成以下需求：\n\n请整理本季度经营数据')
   assert.deepEqual(first.options.attachmentRefs, [{ attachmentId: 'file-1', sha256: 'a'.repeat(64) }])
   assert.equal(first.options.attachmentSessionId, selected[0])
   await page.evaluate(() => window.resolveHomeSubmit(false))
@@ -110,6 +135,7 @@ try {
   assert.equal(await page.evaluate(() => window.homeCalls.submits.length), 2, 'submission lock blocks duplicate clicks')
   await page.evaluate(() => window.resolveHomeSubmit(true))
   await page.waitForFunction(() => window.homeSnapshot().text === '')
+  assert.equal(await removeMcp.count(), 0)
   assert.equal(await input.inputValue(), '')
   assert.equal(await page.getByText('已添加上下文', { exact: true }).count(), 0)
   assert.equal(await page.getByTitle('季度报告.pdf', { exact: true }).count(), 0)
@@ -125,7 +151,7 @@ try {
   await page.waitForFunction(id => window.homeCalls.cancels.includes(id), abandoned)
   assert.equal(await input.inputValue(), '', 'new login scope owns an empty draft')
   assert.deepEqual(pageErrors, [])
-  log('PASS home composer: shared attachments, navigation retention, single upload entry, selected employee, revisioned paste, IME, failure retry, duplicate lock, success reset and owner cleanup')
+  log('PASS home composer: custom MCP retry, enabling, selection and submission; shared attachments, navigation retention, employee selection, paste, IME and owner cleanup')
 } finally {
   await browser?.close()
   await server.close()

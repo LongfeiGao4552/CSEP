@@ -1,0 +1,18 @@
+
+.skill-save-dialog.skill-creation-dialog { width: min(1120px, calc(100vw - 48px)); max-width: none; }
+.skill-creation-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin: 12px 0; }
+.skill-creation-chat, .skill-creation-preview { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.skill-creation-history, .skill-creation-preview pre { min-height: 120px; max-height: 33vh; overflow: auto; margin: 0; padding: 10px; border: 1px solid var(--ent-line, currentColor); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.skill-creation-history article + article { margin-top: 12px; }
+.skill-creation-history strong + p { margin: 4px 0; }
+.skill-creation-chat form { min-width: 0; }
+.skill-creation-chat textarea { width: 100%; resize: vertical; }
+.skill-creation-actions, .skill-creation-files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.skill-creation-files { max-height: 18vh; overflow: auto; padding: 2px; }
+.skill-creation-files button { max-width: 100%; overflow-wrap: anywhere; white-space: normal; text-align: left; }
+.skill-creation-drafts { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 6px; }
+.skill-creation-dialog :is(pre, [tabindex="0"]):focus-visible { outline: 2px solid currentColor !important; outline-offset: -2px; box-shadow: none !important; }
+.skill-verification { padding: 10px; border: 1px solid var(--ent-line, currentColor); border-radius: 6px; }
+.skill-verification p { margin: 6px 0; }
+.skill-verification ul { margin: 6px 0 0; padding-left: 20px; }
+@media (max-width: 740px) { .skill-creation-grid { grid-template-columns: minmax(0, 1fr); } }

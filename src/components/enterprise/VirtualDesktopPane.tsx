@@ -148,6 +148,7 @@ export function useVirtualDesktop(taskId?: string) {
     busy,
     error,
     hasActiveSession,
+    streamActive,
     waiting: Boolean(isSessionOwner && (state?.status === 'handoff' || state?.status === 'auth_required')),
     setStreamActive,
     markInteractiveBurst,
@@ -416,13 +417,15 @@ function useVirtualDesktopSplit(expanded: boolean) {
 }
 
 export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: PanelProps) {
-  const { state, frame, expanded, busy, error, command, markInteractiveBurst, setStreamActive } = desktop
+  const { state, frame, expanded, busy, error, command, markInteractiveBurst, streamActive, setStreamActive } = desktop
   const split = useVirtualDesktopSplit(expanded)
   const panelId = useId()
   const [stopping, setStopping] = useState(false)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
+  const streamActiveRef = useRef(streamActive)
+  streamActiveRef.current = streamActive
   const pressedButtonsRef = useRef<Set<'left' | 'middle' | 'right'>>(new Set())
   const lastPointRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null)
@@ -487,8 +490,19 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
 
     let disposed = false
     let reconnectTimer = 0
+    let stallTimer = 0
     let decoding = false
     let latestPending: { width: number; height: number; blob: Blob } | null = null
+
+    const armStallWatchdog = () => {
+      window.clearTimeout(stallTimer)
+      stallTimer = window.setTimeout(() => {
+        if (!disposed) {
+          streamActiveRef.current = false
+          setStreamActive(false)
+        }
+      }, 3500)
+    }
 
     const paintBlob = (next: { width: number; height: number; blob: Blob }) => {
       if (decoding) {
@@ -573,8 +587,10 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
         const fw = view.getUint32(0, false)
         const fh = view.getUint32(4, false)
         if (fw === 0 || fh === 0) return
-        // Only suppress IPC fallback polling after real binary frames are actively flowing.
+        // Only suppress IPC fallback polling while live binary frames are actively flowing.
+        streamActiveRef.current = true
         setStreamActive(true)
+        armStallWatchdog()
         const blob = new Blob([event.data.slice(8)], { type: 'image/jpeg' })
         paintBlob({ width: fw, height: fh, blob })
       }
@@ -583,6 +599,8 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
       }
       ws.onclose = () => {
         if (wsRef.current === ws) wsRef.current = null
+        window.clearTimeout(stallTimer)
+        streamActiveRef.current = false
         setStreamActive(false)
         if (!disposed) {
           reconnectTimer = window.setTimeout(connect, 600)
@@ -594,6 +612,8 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
     return () => {
       disposed = true
       window.clearTimeout(reconnectTimer)
+      window.clearTimeout(stallTimer)
+      streamActiveRef.current = false
       setStreamActive(false)
       const ws = wsRef.current
       wsRef.current = null
@@ -604,12 +624,13 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
   }, [connected, setStreamActive, streamToken, streamUrl])
 
   // Fallback double-buffered Image decode -> canvas draw when frames arrive over IPC.
+  // Never let a stale IPC frame overwrite an actively streaming WebSocket canvas.
   useEffect(() => {
-    if (!frame?.data) return
+    if (!frame?.data || streamActiveRef.current) return
     let cancelled = false
     const img = new Image()
     img.onload = () => {
-      if (cancelled) return
+      if (cancelled || streamActiveRef.current) return
       const canvas = canvasRef.current
       if (!canvas) return
       if (canvas.width !== frame.width || canvas.height !== frame.height) {
@@ -977,7 +998,7 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
           <ol className="ent-vd-guide-list">
             <li><strong>对话直接操控</strong>：在左侧对话框直接提出需求（例如“在虚拟桌面打开浏览器帮我查……”），AI 会自动连接并在右侧操作。</li>
             <li><strong>只读预览与接管</strong>：未接管前画面为只读预览；遇到登录、扫码或验证码时，点击右上角「接管操作」即可操作鼠键（输入中文可用底部输入框），完成后点「交还 AI」。</li>
-            <li><strong>多开与隔离提示</strong>：点击虚拟桌面里的 Chrome / Edge / 夸克会自动以独立配置启动，不与主桌面冲突；钉钉、微信若需主桌面保持在线，建议在虚拟桌面浏览器中使用网页版。</li>
+            <li><strong>登录态与隔离提示</strong>：虚拟桌面内已登录的微信、浏览器与应用会在任务结束后保留登录态，下次对话或定时任务可直接复用无需反复扫码；Chrome / Edge / 夸克会自动以独立配置启动，不与主桌面冲突。</li>
             {state?.platform === 'darwin' && state.backendMode !== 'macos-vnc' && (
               <li><strong>Mac 键鼠提示</strong>：AI 执行期间会临时占用鼠标与键盘，请暂勿同时操作；可随时点击「接管操作」或「暂停操作」。</li>
             )}
@@ -1008,7 +1029,7 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
             {state?.status === 'auth_required' && (
               <div className="ent-vd-onboarding-status warn" role="status">
                 <Lock size={15} aria-hidden />
-                <span>请在左侧对话框上方的验证卡片中输入一次本机账户密码（加密保存后后续免输）。</span>
+                <span>请在左侧底部的验证卡片中输入一次本机账户密码（加密保存后后续免输）。</span>
               </div>
             )}
 

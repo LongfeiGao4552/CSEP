@@ -11,6 +11,7 @@ import { route } from '../router'
 import { CREATE_TASK_INVALID, createTaskInput } from './task'
 import { attachmentImportLimits, attachmentRefSchema } from '../../../src/shared/attachment-contracts'
 import { knowledgeSelectionSchema } from '../../../src/shared/knowledge-selection'
+import { standaloneSkillSelection } from '../../../src/shared/standalone-skill'
 import { conversationQueueInputSchema } from '../../../src/shared/conversation-queue'
 import { conversationScheduleDraftActionSchema, conversationScheduleDraftActionText } from '../../../src/shared/scheduled-creation'
 
@@ -27,9 +28,10 @@ const continueInput = z.object({
   attachmentSessionId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
   attachmentRefs: z.array(attachmentRefSchema).max(attachmentImportLimits.maxFiles).optional(),
   knowledge: knowledgeSelectionSchema.optional(),
+  standaloneSkillIds: standaloneSkillSelection.optional(),
   scheduleDraftAction: conversationScheduleDraftActionSchema.optional(),
 }).refine(input => input.attachmentRefs?.length ? !!input.attachmentSessionId : !!input.prompt)
-  .refine(input => !input.scheduleDraftAction || (!input.attachmentRefs?.length && input.prompt === conversationScheduleDraftActionText(input.scheduleDraftAction)))
+  .refine(input => !input.scheduleDraftAction || (!input.standaloneSkillIds?.length && !input.attachmentRefs?.length && input.prompt === conversationScheduleDraftActionText(input.scheduleDraftAction)))
 
 const switchEmployeeInput = z.union([
   z.object({ taskId: z.string().min(1), kind: z.literal('general'), modelId: z.string().trim().min(1) }).strict(),
@@ -64,6 +66,7 @@ export const conversationRoutes = [
       ...(input.approveConversationFullFileAccess ? { approveConversationFullFileAccess: true as const } : {}),
       ...(input.scheduleDraftAction ? { scheduleDraftAction: input.scheduleDraftAction } : {}),
       ...(input.knowledge ? { knowledge: input.knowledge } : {}),
+      ...(input.standaloneSkillIds ? { standaloneSkillIds: input.standaloneSkillIds } : {}),
       ...(input.attachmentSessionId ? { attachmentSessionId: input.attachmentSessionId } : {}),
       ...(input.attachmentRefs ? { attachmentRefs: input.attachmentRefs } : {}),
     })

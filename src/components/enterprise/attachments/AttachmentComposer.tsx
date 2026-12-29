@@ -10,6 +10,7 @@ import { ComposerAddMenu } from '../home/ComposerAddMenu'
 import { ComposerConnectorChip } from './ComposerConnectorChip'
 import { formatAttachmentBytes } from './AttachmentMediaPreview'
 import { DraftAttachmentPreview } from './DraftAttachmentPreview'
+import type { ComposerConnectorSelection, ComposerCustomMcpSelection } from '../../../features/enterprise/composer-connectors'
 import type { ConnectorId } from '../../../shared/connectors'
 import type { AddFileToConversation } from '../../workspace/file-menu-actions'
 
@@ -34,8 +35,9 @@ interface Props {
   onError?: (message: string) => void
   listContainer?: HTMLDivElement | null
   compactList?: boolean
-  connectorId?: ConnectorId
+  connectorId?: ComposerConnectorSelection
   onConnectorChange: (id?: ConnectorId) => void
+  onSelectCustomMcp?: (selection: ComposerCustomMcpSelection) => void
 }
 
 export interface AttachmentComposerOperations {
@@ -44,7 +46,7 @@ export interface AttachmentComposerOperations {
   addFile(file: Parameters<AddFileToConversation>[0]): Promise<AttachmentView[] | undefined>
 }
 
-export function AttachmentComposer({ target, bindingKey, disabled = false, allowFolderPaste, retainedState, onChange, onSessionChange, onPasteEdit, onPasteImported, onPasteStarted, onSelectStarted, onSelectFinished, onBusyChange, onError, listContainer, compactList = false, connectorId, onConnectorChange, addFileRef, operationsRef, visibleAttachments, conversationXlsx = false }: Props) {
+export function AttachmentComposer({ target, bindingKey, disabled = false, allowFolderPaste, retainedState, onChange, onSessionChange, onPasteEdit, onPasteImported, onPasteStarted, onSelectStarted, onSelectFinished, onBusyChange, onError, listContainer, compactList = false, connectorId, onConnectorChange, onSelectCustomMcp, addFileRef, operationsRef, visibleAttachments, conversationXlsx = false }: Props) {
   const { capture } = useOperationFeedback(bindingKey)
   const notice = capture()
   const composer = useAttachmentComposer({ target, bindingKey, disabled, allowFolderPaste, retainedState,
@@ -87,7 +89,7 @@ export function AttachmentComposer({ target, bindingKey, disabled = false, allow
   return (
     <div className="ent-attachment-composer" data-attachment-composer data-composer-id={composer.composerId}>
       {listContainer ? createPortal(<>{chip}{attachmentList}</>, listContainer) : <>{chip}{attachmentList}</>}
-      <ComposerAddMenu disabled={disabled || composer.busy} selected={connectorId} onFile={() => void composer.select()} onSelect={onConnectorChange} />
+      <ComposerAddMenu key={bindingKey} disabled={disabled || composer.busy} selected={connectorId} onFile={() => void composer.select()} onSelect={onConnectorChange} onSelectCustomMcp={onSelectCustomMcp} />
       {composer.folderPaste ? <button type="button" ref={folderButton} className="ent-btn sm" disabled={disabled || composer.busy} onClick={() => void composer.viewFolder()}><FolderOpen size={15} aria-hidden />查看素材</button> : null}
       {composer.folderPreview ? <FolderMaterials key={composer.folderPreview.previewId} preview={composer.folderPreview}
         busy={composer.busy} disabled={disabled} onClose={composer.closeFolder} onImport={composer.importFolder}

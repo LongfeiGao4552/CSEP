@@ -74,8 +74,8 @@ export function CommandPalette({
       {
         id: "skills",
         label: "伙伴技能",
-        hint: "查看技能原文和个人版本",
-        keywords: "技能 知识 能力",
+        hint: "查看伙伴技能、我创建的技能和可使用的技能",
+        keywords: "技能 Skill 知识 能力",
         icon: Search,
         action: () => onNavigate({ name: "skills" }),
       },

@@ -39,6 +39,16 @@ export function readSkillZip(bytes: Buffer, artifact: SkillArtifactAvailable, va
   return files
 }
 
+export function readStandaloneSkillZip(bytes: Buffer, sha256: string, validatePaths?: (paths: readonly string[]) => void): { files: SkillPackageFile[]; entry: SkillPackageFile } {
+  const files: SkillPackageFile[] = []
+  validateSkillZip(bytes, { byteLength: bytes.length, artifactSha256: sha256 }, isSafeSkillPathComponent, validatePaths,
+    file => files.push(file), { entries: 10_000, expanded: 500 * 1024 * 1024 })
+  const entry = files.filter(file => !file.directory && file.path.split('/').at(-1)?.toLowerCase() === 'skill.md')
+    .sort((a, b) => a.path.split('/').length - b.path.split('/').length || (a.path < b.path ? -1 : 1))[0]
+  if (!entry || entry.bytes.length > 2 * 1024 * 1024 || !entry.bytes.length) invalid()
+  return { files, entry }
+}
+
 const cacheSchema = z.object({
   entryPath: z.string().refine(safePackagePath),
   files: z.array(z.object({ path: z.string().refine(safePackagePath), sha256: z.string().regex(/^[a-f0-9]{64}$/), byteLength: z.number().int().nonnegative().safe() }).strict()).min(1),

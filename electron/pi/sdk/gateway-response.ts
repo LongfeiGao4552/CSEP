@@ -1,4 +1,5 @@
 import { createParser } from 'eventsource-parser'
+import { createPrivacyFrameRestorer, type PrivacyRestore } from './gateway-privacy-restore'
 import { errorEnvelope, errorRecord, errorStatuses, isSerializedError } from '../../common/error-envelope'
 import type { GatewayProtocol } from '../../common/gateway-protocol-config'
 import { readApiDiagnostic, safeApiDiagnostic } from '../../common/platform/api-diagnostic'
@@ -204,6 +205,8 @@ export async function guardGatewayResponse(response: Response, options: {
   onFailure: (failure: GatewayResponseFailure) => void
   onResponseEvent?: () => void
   onCallIdObservation?: (observation: ResponsesCallObservation) => void
+  privacy?: PrivacyRestore
+  keepPrivacyAliases?: boolean
 }): Promise<Response> {
   const protocol = options.protocol ?? 'responses'
   const operation = 'gateway.' + protocol
@@ -230,6 +233,7 @@ export async function guardGatewayResponse(response: Response, options: {
     return new Error(prefix + gatewaySdkStreamFailureMessage(decision))
   }
   if (!response.ok) {
+    options.privacy?.dispose()
     const diagnostic = await readApiDiagnostic(response, operation, { secrets: options.secrets, signal: options.signal ?? undefined })
     const decision = report('http', diagnostic)
     const { request } = decision
@@ -245,6 +249,7 @@ export async function guardGatewayResponse(response: Response, options: {
     })
   }
   if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream' || !response.body) {
+    options.privacy?.dispose()
     const diagnostic = await readApiDiagnostic(response, operation, { secrets: options.secrets, signal: options.signal ?? undefined })
     const evidence = jsonFailureEvidence(diagnostic)
     if (!evidence) report('incomplete', diagnostic, {})
@@ -255,10 +260,16 @@ export async function guardGatewayResponse(response: Response, options: {
   }
 
   const reader = response.body.getReader()
+  // Interactive replies keep aliases for the renderer and SDK history; tool arguments still restore.
+  const privacy = options.privacy?.tokenPrefix ? createPrivacyFrameRestorer(options.privacy, options.keepPrivacyAliases) : undefined
   const allowedBytes = frameByteLimit()
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   const queue: string[] = []
+  const enqueueFrame = (wire: string) => {
+    if (privacy) queue.push(...privacy.frame(Buffer.from(wire)).map(chunk => chunk.toString('utf8')))
+    else queue.push(wire)
+  }
   const calls = protocol === 'responses' ? new ResponsesCallStream(MAX_FRAME_BYTES, options.onCallIdObservation) : undefined
   let messageStarted = false
   let messageStopReason = false
@@ -275,6 +286,7 @@ export async function guardGatewayResponse(response: Response, options: {
     released = true
     void reader.cancel().catch(() => {})
     reader.releaseLock()
+    options.privacy?.dispose()
   }
   const parser = createParser({
     maxBufferSize: MAX_FRAME_BYTES,
@@ -319,7 +331,7 @@ export async function guardGatewayResponse(response: Response, options: {
           complete = true
         }
         options.onResponseEvent?.()
-        queue.push(`data: ${event.data.replace(/\n/g, '\ndata: ')}\n\n`)
+        enqueueFrame(`data: ${event.data.replace(/\n/g, '\ndata: ')}\n\n`)
         return
       }
       if (!calls) {
@@ -335,7 +347,7 @@ export async function guardGatewayResponse(response: Response, options: {
         if (type === 'message_stop') complete = true
         options.onResponseEvent?.()
         // Pi's Anthropic decoder dispatches named events. Some gateways only send a JSON type.
-        queue.push(`event: ${type}\ndata: ${JSON.stringify({ ...item, type })}\n\n`)
+        enqueueFrame(`event: ${type}\ndata: ${JSON.stringify({ ...item, type })}\n\n`)
         return
       }
       // The SDK logs raw data on JSON parse failure. Reject damaged Responses
@@ -364,7 +376,8 @@ export async function guardGatewayResponse(response: Response, options: {
         ? JSON.stringify({ ...item, type }) : event.data
       try {
         for (const frame of calls.accept(type, item, data, terminal, nested.output)) {
-          queue.push(`data: ${frame.replace(/\n/g, '\ndata: ')}\n\n`)
+          const wire = `data: ${frame.replace(/\n/g, '\ndata: ')}\n\n`
+          enqueueFrame(wire)
         }
       } catch (error) {
         if (!(error instanceof ResponsesCallError)) throw error

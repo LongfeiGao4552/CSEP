@@ -19,6 +19,7 @@ import type { AttachmentImportSession, AttachmentView } from '../../shared/attac
 import { ConversationSessionsContext, createConversationSessions } from '../../features/enterprise/conversation-sessions';
 import { generalAssistant, GENERAL_ASSISTANT_ID } from '../../features/enterprise/general-assistant';
 import { KnowledgeSelector } from './KnowledgeSelector';
+import { StandaloneSkillSelector } from './StandaloneSkillSelector';
 import { noKnowledgeSelection } from '../../shared/knowledge-selection';
 import { useConversationQueue } from '../../features/enterprise/use-conversation-queue';
 import { ConversationQueueDock, type ConversationQueueItemView } from './ConversationQueueDock';
@@ -35,7 +36,7 @@ import { conversationScheduleDraftActionText, type ConversationScheduleDraftActi
 import { WECHAT_CONNECTOR_NAME, type WechatConnectorState } from '../../shared/wechat-connector';
 import { useWechatState } from '../../features/enterprise/use-wechat-state';
 import { WechatMediaButton } from './WechatMediaButton';
-import { ScheduledFollowupPrompts } from './scheduled/ScheduledFollowupPrompts';
+import { ScheduledFollowupPrompts, scheduledRerunMessage } from './scheduled/ScheduledFollowupPrompts';
 import '../../styles/video-artifacts.css';
 
 const FOLLOW_THRESHOLD_PX = 48;
@@ -202,6 +203,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
   const attachmentOps = useRef<AttachmentComposerOperations>(null);
   const knowledge = savedSession.knowledge ?? work.knowledge ?? noKnowledgeSelection();
   const setKnowledge = savedSession.setKnowledge;
+  const standaloneSkillIds = savedSession.standaloneSkillIds;
   useEffect(() => {
     let active = true;
     if (savedSession.knowledge === undefined) {
@@ -357,6 +359,9 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
     return ok;
   }, [editingQueueItem, removeQueueItem, setDraft]);
 
+  const scheduledRerun = Boolean(work.scheduledFollowup) && draft.trim() === scheduledRerunMessage;
+  const canChooseCustomMcp = work.kind === 'conversation' && !work.scheduledOrigin && !editingQueueItem && !scheduledRerun;
+  const connector = typeof savedSession.connectorId === 'object' && !canChooseCustomMcp ? undefined : savedSession.connectorId;
   const canSend = editingQueueItem
     ? (Boolean(mention.submissionText.trim()) || editingQueueItem.item.attachmentNames.length > 0)
       && !conversationBusy && !queued.busy && !sending && !speech.busy && !attachmentsBusy && !mention.invalid && !mention.pending
@@ -379,14 +384,14 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
       focusComposerAtEnd(target.previousDraft.length);
       return;
     }
-    const text = withComposerConnector(mention.submissionText, savedSession.connectorId);
-    const fingerprint = JSON.stringify([text, attachmentSession?.sessionId, mention.attachments.map(item => item.attachmentId), knowledge]);
+    const text = withComposerConnector(mention.submissionText, connector);
+    const fingerprint = JSON.stringify([text, attachmentSession?.sessionId, mention.attachments.map(item => item.attachmentId), knowledge, standaloneSkillIds ?? []]);
     const messageId = savedSession.beginSend(fingerprint);
     if (!messageId) return;
     followsLatest.current = true;
     setHasNewContent(false);
     try {
-      const sent = await workspace.sendMessage(work.id, text, mention.attachments, attachmentSession?.sessionId, knowledge, messageId);
+      const sent = await workspace.sendMessage(work.id, text, mention.attachments, attachmentSession?.sessionId, knowledge, messageId, undefined, standaloneSkillIds ?? []);
       if (!sent) return;
       savedSession.acceptSend(draft);
       setAttachments([]);
@@ -518,7 +523,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
               <FileMentionChips mention={mention} />
               <div className="ent-ask-bar">
                 <div className="ent-ask-tools">
-                  <AttachmentComposer operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} addFileRef={importFileRef} connectorId={savedSession.connectorId} onConnectorChange={savedSession.setConnector} key={savedSession.attachmentEpoch} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId }} bindingKey={`${workspace.attachmentScopeKey}:${work.id}`} retainedState={retainedAttachments} disabled={workspace.busy || sending || speech.busy} onChange={setAttachments} onSessionChange={setAttachmentSession} onBusyChange={setAttachmentsBusy} onPasteEdit={onPasteEdit} />
+                  <AttachmentComposer operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} addFileRef={importFileRef} connectorId={connector} onConnectorChange={savedSession.setConnector} onSelectCustomMcp={canChooseCustomMcp ? savedSession.setConnector : undefined} key={savedSession.attachmentEpoch} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId }} bindingKey={`${workspace.attachmentScopeKey}:${work.id}`} retainedState={retainedAttachments} disabled={workspace.busy || sending || speech.busy} onChange={setAttachments} onSessionChange={setAttachmentSession} onBusyChange={setAttachmentsBusy} onPasteEdit={onPasteEdit} />
                   <FileMentionPicker mention={mention} />
                   {/* 换人只对对话式工作有意义：流程工作的每一步都各自写了由谁来做，
                       在这里换掉「当前伙伴」会和步骤上的安排对不上。 */}
@@ -534,6 +539,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
                     />
                   ) : null}
                   <KnowledgeSelector value={knowledge} onChange={setKnowledge} disabled={workspace.busy || sending} scopeKey={workspace.attachmentScopeKey} />
+                  <StandaloneSkillSelector value={standaloneSkillIds} onChange={savedSession.setStandaloneSkillIds} disabled={workspace.busy || sending} scopeKey={workspace.attachmentScopeKey} />
                   {work.kind === 'conversation' ? <ModelSelector models={models} value={work.modelId ?? ''} title={configurationLocked ? '请等待当前回复和排队消息处理完毕后切换模型' : switchingEmployee ? '选择新伙伴的模型，伙伴切换完成后生效' : work.modelId || '选择模型'} allowEmpty={false} showCompactIcon disabled={configurationLocked || switchingModel} onChange={modelId => { if (switchingEmployee || modelId !== work.modelId) void workspace.switchModel(work.id, modelId); }} /> : null}
                 </div>
                 <div className="ent-ask-actions">

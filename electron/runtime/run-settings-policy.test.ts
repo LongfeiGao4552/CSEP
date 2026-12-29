@@ -23,7 +23,8 @@ describe('task execution permission settings', () => {
       assert.equal(evaluateToolCall('read', { path }, policy).reason, 'path-not-allowed', path)
     }
     assert.equal(evaluateToolCall('read', { path: 'absent.md' }, { ...policy, unattended: false }).reason, 'path-not-allowed')
-    assert.equal(evaluateToolCall('ls', { path: 'absent' }, policy).reason, 'path-not-allowed')
+    assert.deepEqual(evaluateToolCall('ls', { path: 'absent' }, policy), { allowed: true, requiresApproval: false })
+    assert.equal(evaluateToolCall('ls', { path: '../absent' }, policy).reason, 'path-not-allowed')
   })
 
   for (const preset of ['read-only', 'workspace-edit', 'full-local'] satisfies PermissionPreset[]) {

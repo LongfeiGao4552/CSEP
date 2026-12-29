@@ -117,7 +117,7 @@ export function useContentCopy(menuLabel?: string) {
     finally { if (pending.current === controller) pending.current = null }
   }
   return { showMenu, copy, menu: request ? <ContentMenu trigger={request.trigger} point={request} items={request.commands}
-    label={menuLabel ?? (request.commands.length === 1 ? '复制操作' : '文件操作')} onClose={onClose} onSelect={copy} /> : null }
+    label={menuLabel ?? (request.commands.length === 1 ? '复制操作' : '文件操作')} onClose={onClose} onSelect={copy} popover="manual" /> : null }
 }
 
 export function useImagePreviewCopy(url: string | null, readImage?: ReadImage, commands?: readonly ContentMenuCommand[]) {

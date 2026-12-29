@@ -11,6 +11,23 @@ import type { CadPreviewToolRequest, CadPreviewToolResult, ResultArchiveSettings
 import type { LocalMediaSettings, LocalMediaSettingsAction } from './local-media-settings'
 import type { FileStorageCommand, FileStorageState } from './file-storage'
 import type { WindowCloseBehavior, WindowCloseCommand } from './window-close'
+
+export const CLIENT_PRIVACY_CATEGORIES = ['手机号', '身份证号', '金融账号', '详细住址', '邮箱', '个人账号', '个人 IP', '私人链接', '凭证', '个人日期时间', '姓名'] as const
+export const CLIENT_PRIVACY_ALIAS = String.raw`\[\[SEP_(?:PHONE|IDENTITY|BANK|ADDRESS|EMAIL|ACCOUNT|IP_ADDRESS|URL|CREDENTIAL|PRIVATE_DATE|PERSON)_[a-f0-9]{16}_[a-f0-9]{12}\]\]`
+export const isClientPrivacyCredentialAlias = (alias: string): boolean => alias.startsWith('[[SEP_CREDENTIAL_')
+export type ClientPrivacyCategory = typeof CLIENT_PRIVACY_CATEGORIES[number]
+export type ClientPrivacyNotice = { kind: 'masked'; count: number; categories: ClientPrivacyCategory[]; source?: 'attachment' }
+export const CLIENT_PRIVACY_TYPES = ['bank', 'identity', 'phone', 'address', 'email', 'account', 'ip_address', 'url', 'credential', 'private_date', 'person'] as const
+export type ClientPrivacyType = typeof CLIENT_PRIVACY_TYPES[number]
+export const DEFAULT_CLIENT_PRIVACY_TYPES = CLIENT_PRIVACY_TYPES.filter(type => type !== 'private_date')
+export const CLIENT_PRIVACY_COLUMN_THRESHOLDS = [0.35, 0.65, 1] as const
+export type ClientPrivacyColumnThreshold = typeof CLIENT_PRIVACY_COLUMN_THRESHOLDS[number]
+export const DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD: ClientPrivacyColumnThreshold = 0.35
+export type ClientPrivacyPreferences = { enabled: boolean; nerEnabled: boolean; columnThreshold: ClientPrivacyColumnThreshold; types: ClientPrivacyType[]; modelConfigured: boolean; nerStatus: 'missing' | 'standby' | 'ready' | 'failed'; mappingAvailable: boolean }
+export type ClientPrivacyMapping = { alias: string; category: ClientPrivacyCategory; at: number }
+export type ClientPrivacyCommand = { type: 'get' } | { type: 'set'; enabled: boolean } | { type: 'ner'; nerEnabled: boolean } | { type: 'column-threshold'; columnThreshold: ClientPrivacyColumnThreshold } | { type: 'scope'; types: ClientPrivacyType[] } | { type: 'list-mappings' } | { type: 'reveal'; alias: string; theme: 'light' | 'dark' } | { type: 'close-preview'; previewId: string } | { type: 'delete-mapping'; alias: string } | { type: 'delete-mappings'; aliases: string[] }
+export type ClientPrivacyRevealStatus = 'shown-locally' | 'missing' | 'storage-unavailable'
+export type ClientPrivacyResult = { preferences?: ClientPrivacyPreferences; mappings?: ClientPrivacyMapping[]; previewId?: string; revealStatus?: ClientPrivacyRevealStatus }
 import type { SpeechAudio, SpeechPermission, SpeechResult, SpeechStart } from './speech-contracts'
 import type { MediaAssetView, MediaGenerationInput, MediaJobView, MediaPreview, MediaTaskView } from './media'
 import type { VideoGenerationInput, VideoJobView, VideoTaskView } from './video-host'
@@ -241,6 +258,7 @@ export interface ExecuteTaskInput {
 }
 
 export interface ContinueTaskInput {
+  standaloneSkillIds?: string[]
   messageId?: string
   approveConversationFullFileAccess?: true
   scheduleDraftAction?: import('./scheduled-creation').ConversationScheduleDraftAction
@@ -373,6 +391,8 @@ export interface ElectronAPI {
   disconnectConnector(id: import('./connectors').ConnectorId): Promise<{ success: boolean; error?: IpcError }>
   resolveDouyinShare(url: string): Promise<IpcCommandResult & { data?: { id: string } }>
   getSkillImportState: () => Promise<IpcCommandResult & { data?: import('./skill-import-contracts').SkillImportStateView }>
+  skillCreation: (input: import('./skill-creation').SkillCreationCommand) => Promise<import('./skill-creation').SkillCreationResult>
+  standaloneSkill: (input: import('./standalone-skill').StandaloneSkillCommand) => Promise<import('./standalone-skill').StandaloneSkillResult>
   confirmSkillImportConsent: (input: { pairingId: string; rememberDevice: boolean; scope: 'user' | 'project' | 'all'; rootIds: string[] }) => Promise<IpcCommandResult>
   selectSkillImportRoot: () => Promise<IpcCommandResult>
   removeSkillImportRoot: (input: { rootId: string }) => Promise<IpcCommandResult>
@@ -453,6 +473,7 @@ export interface ElectronAPI {
   setWindowTheme: (theme: WindowTheme) => Promise<IpcCommandResult>
   reportRenderFailure?: (kind: 'TypeError' | 'RangeError' | 'ReferenceError' | 'Error') => Promise<IpcCommandResult>
   windowClose: (command: WindowCloseCommand) => Promise<IpcCommandResult & { data?: WindowCloseBehavior }>
+  clientPrivacy: (command: ClientPrivacyCommand) => Promise<IpcCommandResult & { data?: ClientPrivacyResult }>
   pasteIntoFocusedEditor: () => Promise<IpcCommandResult>
   onWindowCloseRequested: (callback: (requestId: number) => void) => () => void
   listSkillLibrary: (input?: SkillLibraryQuery) => Promise<IpcCommandResult & { data?: SkillLibraryItem[]; skippedCount?: number; updatedAt?: number; retryAt?: number }>

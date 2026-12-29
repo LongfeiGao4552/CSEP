@@ -1,4 +1,6 @@
 import { withApprovedSkillReadPaths } from './run-skill-policy'
+import { prepareRunStandaloneSkills, standaloneSkillPrompt, withStandaloneSkillGrants, type PrepareStandaloneSkill } from './run-standalone-skills'
+import { StandaloneSkillRunError } from '../errors/standalone-skill-run-error'
 import { allowsScheduledNativeScripts, runtimeAttachmentReadScope, runtimeFileToolPolicy, runtimeOriginalFiles } from './file-tool-policy'
 import { runSkillDisplay } from '../common/run-skill-display'
 /**
@@ -94,6 +96,10 @@ export interface ArrangementExecutionOptions {
   remainingScheduledTime?: () => number
   scheduledTools?: import('../domain/connectors').ScheduledToolExecution
   browserWorkspace?: import('../domain/browser-workspace').BrowserWorkspaceRuntimePort
+  virtualDesktop?: {
+    acquireAgent: (taskId: string, signal: AbortSignal) => Promise<import('../domain/virtual-desktop').VirtualDesktopAgent | undefined>
+    releaseTask: (taskId: string) => Promise<void> | void
+  }
   wechatOutbound?: WechatOutboundPort
   resolveConnectorBinding?: import('../pi/sdk/pi-task-worker').PiTaskWorkerContext['resolveConnectorBinding']
   resolveConnectorBindingFor?: import('../pi/sdk/pi-task-worker').PiTaskWorkerContext['resolveConnectorBindingFor']
@@ -111,6 +117,7 @@ export interface ArrangementExecutionOptions {
   onEvent: (event: TaskExecutionEvent) => Promise<void>
   beforeNodeCompletion?: (scope: TaskOwnerScope, taskId: string, runId: string, completion: ArrangementNodeEvent) => Promise<ReadonlyMap<string, import('../../src/shared/result-files').ResultSaveIntent> | undefined>
   authorizeEmployee: (subscriptionId: string, modelId?: string) => Promise<EmployeeRuntimeConfig | null>
+  prepareStandaloneSkill?: PrepareStandaloneSkill
   findReplacement?: (input: ArrangementReplacementSearchInput) => Promise<ArrangementReplacementSearchResult>
   replacePlanEmployee?: (taskId: string, nodeId: string, subscriptionId: string) => Promise<void>
   workspaceRoot: string
@@ -562,6 +569,7 @@ export class ArrangementExecutor {
     let prompt = structured ? '开始你的工作。' : buildArrangementNodePrompt(plan, node, dependencies)
     let output = ''
     let worker: TaskWorkerPort | null = null
+    let virtualDesktop: import('../domain/virtual-desktop').VirtualDesktopAgent | undefined
     const localOnly = plan.scheduledOrigin?.localOnly === true
     const scheduledScripts = plan.scheduledOrigin && !localOnly ? this.options.scheduledScripts : undefined
     const scripts = plan.scheduledOrigin ? scheduledScripts : plan.permissions.preset === 'workspace-edit' ? this.options.interactiveScripts : undefined
@@ -754,20 +762,23 @@ export class ArrangementExecutor {
           ? [{ name: item.displayName, path: item.readPath }] : [])
         if (legacyWordSources.length) prompt += `\n\n【旧版 Word 附件只读路径】\n${JSON.stringify(legacyWordSources)}\n仅当任务要求编辑该附件时，通过 Office 工具 import-doc 将对应路径导入工作区中的新 DOCX 副本。导入前需要确认，不修改附件原件；要交付 DOC 时用 export-doc 生成新文件。`
       }
+      const standalone = await prepareRunStandaloneSkills(plan.scheduledOrigin ? undefined : plan.standaloneSkillIds, signal, this.options.prepareStandaloneSkill)
+      prompt += standaloneSkillPrompt(standalone)
       diagnosticPhase = 'run-persistence'
       if (this.options.scope && this.options.taskRunStore) {
         await this.options.taskRunStore.create(this.options.scope, {
           taskId, runId: nodeRunId, subscriptionId: node.subscriptionId, modelId: node.modelId,
           runtimeKey: `${node.subscriptionId}:${node.modelId}`, workspaceDir, prompt,
           arrangementNodeId: node.id, ...(recovery ? { resumedFromRunId: recovery.runId } : {}),
+          ...(standalone.length ? { standaloneSkills: standalone.map(({ id, revision }) => ({ id, revision })) } : {}),
         })
         created = true
       }
-      const toolPolicy = { ...withApprovedSkillReadPaths(runtimeFileToolPolicy(plan.permissions, workspaceDir, {
+      const toolPolicy = { ...withStandaloneSkillGrants(withApprovedSkillReadPaths(runtimeFileToolPolicy(plan.permissions, workspaceDir, {
         fullFileAccess: this.options.fullFileAccess, unattended: !!plan.scheduledOrigin, scheduledFullFileAccess, scheduledImageGeneration,
         scheduledPublicationDirectory: plan.scheduledOrigin?.publicationDirectory,
         applicationDataRoot: this.options.taskRunStore?.userDataDir,
-      }), employee)!,
+      }), employee)!, standalone),
         readableDeliveryPaths: dependencies.flatMap(dependency => dependency.files.flatMap(file => file.readPath ? [file.readPath] : [])),
         ...runtimeAttachmentReadScope(attachmentInputs?.attachments ?? []),
         originalFiles: undefined as ReturnType<typeof runtimeOriginalFiles>['bindings'] | undefined }
@@ -967,12 +978,18 @@ export class ArrangementExecutor {
       const browserWorkspace = nodeTools && this.options.scope && !localOnly
         ? this.options.browserWorkspace?.scheduledAgent?.(this.options.scope, nodeRunId, browserSources,
           plan.scheduledOrigin?.manualWebsiteLogin) : undefined
+      const virtualDesktopEligible = Boolean(
+        plan.scheduledOrigin && this.options.scope && !localOnly && employee.vision !== false && this.options.virtualDesktop,
+      )
+      virtualDesktop = virtualDesktopEligible && this.options.virtualDesktop
+        ? await this.options.virtualDesktop.acquireAgent(taskId, signal) : undefined
       const identityPrompt = buildAssistantIdentityPrompt(plan.scheduledOrigin?.execution === 'general' ? 'general' : 'employee', employee, node.modelId)
       worker = this.options.createWorker({
         context: {
           taskId, runId: nodeRunId, subscriptionId: node.subscriptionId, modelId: node.modelId,
           scheduledTools: nodeTools,
           browserWorkspace,
+          virtualDesktop,
           workspaceXlsx: workspaceXlsx ? async (bytes, query, toolSignal, format) => {
             checkControl()
             const result = await workspaceXlsx(bytes, query, toolSignal ? AbortSignal.any([toolSignal, signal]) : signal, format)
@@ -1004,7 +1021,8 @@ export class ArrangementExecutor {
           agentDir: paths?.agentDir ?? `${workspaceDir}/.pi-runs/${nodeRunId}`,
           sessionDir: paths?.sessionDir ?? `${workspaceDir}/.pi-sessions/${nodeRunId}`,
           ...(recovery ? { resumeSessionFile: recovery.sessionFile } : {}),
-          additionalSkillPaths: plan.scheduledOrigin?.localOnly ? undefined : employee.additionalSkillPaths,
+          additionalSkillPaths: localOnly ? undefined : standalone.length
+            ? [...(employee.additionalSkillPaths ?? []), ...standalone.map(skill => skill.directory)] : employee.additionalSkillPaths,
           employeeProfile: plan.scheduledOrigin?.localOnly ? undefined : employee.employeeProfile,
           ...(scheduledFullFileAccess && !localOnly ? { enableCommonTools: true } : {}),
           ...(localOnly ? { mcpServers: [], disableSkills: true, disablePython: true } : {}),
@@ -1270,6 +1288,7 @@ export class ArrangementExecutor {
       }
       const { message, terminal } = accessIssue ? { message: accessIssue.message, terminal: true }
         : executionBlocker ? { message: executionBlocker.message, terminal: true }
+        : !interrupted && error instanceof StandaloneSkillRunError ? { message: error.message, terminal: false }
         : resolveArrangementNodeFailure(error, interrupted, terminalMediaFailure !== undefined)
       let diagnosticAvailable = false
       if (!interrupted && this.options.scope && this.options.arrangementDiagnostics) {
@@ -1292,6 +1311,7 @@ export class ArrangementExecutor {
       const failure: ArrangementNodeEvent = {
         type: 'arrangement_node_failed', arrangementRunId, nodeId: node.id, nodeRunId, subscriptionId: node.subscriptionId,
         attempt: checkpoint.attempt, data: { ...metadata(), output: output || null, error: message, ...(diagnosticAvailable ? { diagnosticAvailable } : {}),
+          ...(error instanceof StandaloneSkillRunError && message === error.message ? { standaloneSkillFailure: true } : {}),
           status: interrupted ? this.stopRequested ? 'CANCELLED' : 'PAUSED' : 'FAILED', completedAt: new Date().toISOString() },
       }
       const freshFileSetupFailure = scheduledFileNode && !interrupted && !checkpoint.sessionRunId &&
@@ -1302,6 +1322,13 @@ export class ArrangementExecutor {
       scriptNode?.abort()
       signal.removeEventListener('abort', abortWorker)
       await cleanupRun(taskId, nodeRunId, [
+        ['virtual-desktop', () => (virtualDesktop
+          ? withTimeout(
+              Promise.resolve(virtualDesktop.release ? virtualDesktop.release() : this.options.virtualDesktop?.releaseTask(taskId)),
+              5_000,
+              'virtual-desktop-release',
+            )
+          : undefined)],
         ['video', () => video?.finishRun?.(taskId, nodeRunId)],
         ['registry', () => this.activeWorkers.delete(nodeRunId)],
         ['worker', () => worker?.dispose()],

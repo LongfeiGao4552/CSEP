@@ -26,6 +26,7 @@ import { VideoReferenceStore } from '../data/video-reference-store'
 import { createVideoScopeAdapter } from '../data/video-scope-adapter'
 import { TaskManager } from '../runtime/task-manager'
 import { TaskRuntime } from '../runtime/task-runtime'
+import { installClientPrivacy, setClientPrivacySettings } from '../pi/sdk/client-privacy'
 import { extractAttachment } from '../runtime/attachment-extractor'
 import { TaskRunStore } from '../data/task-run-store'
 import { WorkPlanStore } from '../data/work-plan-store'
@@ -727,6 +728,9 @@ test('cancelling while attachment conversion is pending prevents publication and
 for (const mediaKind of ['image', 'video'] as const) for (const kind of ['general', 'employee'] as const)
 test(`${kind} conversation runtime connects current and previous attachments to the ${mediaKind} host`, async () => {
   const f = await fixture(), attached = await f.attach(), runs = new TaskRunStore(f.root)
+  // Keep attachment redaction on, with deterministic rule-only scanning in this fixture.
+  installClientPrivacy(f.root, () => {})
+  await setClientPrivacySettings({ nerEnabled: false })
   f.videoOptions.tracker = { ...f.videoOptions.tracker, maxAttempts: 1 }
   const conversationVideo = new ConversationVideoRunService(f.video, f.videoOptions)
   const employee = { ...f.employee, ...(mediaKind === 'image' ? { video: undefined } : {}) }
@@ -737,22 +741,26 @@ test(`${kind} conversation runtime connects current and previous attachments to 
     workspace: { mode: 'shared', path: f.task.workDir }, permissions: effectivePermissionPolicy({ preset: 'full-local', approvalMode: 'auto-approve' }),
     inputSnapshot: attached.snapshot, planHash: 'conversation-a', createdAt: Date.now() })
   let failure: unknown, executed = 0
+  let notesAlias = ''
   const approvals: string[] = []
   const runtime = new TaskRuntime({ taskManager: f.manager, taskRunStore: runs, workPlanStore: plans, getTaskWorkspaceRoot: () => f.root,
     resolveEmployee: () => employee, getRefreshToken: () => 'fixture', onAuthenticationRequired() {},
     authorizeModel: async () => employee,
     onEvent() {}, onApprovalRequest(request) { approvals.push(request.toolName); runtime.respondToApproval({ requestId: request.requestId, approved: true }) },
     attachmentInputs: f.attachments, conversationMedia: f.service, video: f.video, conversationVideo, media: f.media,
-    createWorker: options => ({ async run(prompt) {
+    createWorker: options => ({ async run(prompt, turnContext) {
       try {
-        assert.match(prompt, /【会话附件】.*conversation_attachment/)
+        assert.doesNotMatch(prompt, /【会话附件】|【本轮附件编号】|【本轮附件原件】|【已授权附件内容】/)
+        assert.match(options.context.fixedSystemPrompt ?? '', /【会话附件】.*conversation_attachment/)
         if (executed === 1) {
-          const catalog = prompt.split('【本轮附件编号】')[1]?.split('\n')[1]
+          const catalog = turnContext?.split('【本轮附件编号】')[1]?.split('\n')[1]
           assert.ok(catalog, 'current attachments must be shown even without an explicit number in the message')
           assert.deepEqual(JSON.parse(catalog).map(({ number, name }: { number: number; name: string }) => [number, name]),
-            [[1, 'follow-up.png'], [2, 'product-notes.txt']])
-          assert.match(prompt, /历史目录中有更多候选不是追问理由/)
-        } else if (executed > 1) assert.doesNotMatch(prompt, /【本轮附件编号】/)
+            [[1, 'follow-up.png'], [2, notesAlias]])
+          assert.doesNotMatch(turnContext ?? '', /历史目录中有更多候选不是追问理由/)
+          assert.match(options.context.fixedSystemPrompt ?? '', /历史目录中有更多候选不是追问理由/)
+          assert.match(turnContext ?? '', /【已授权附件内容】/)
+        } else if (executed > 1) assert.doesNotMatch(turnContext ?? '', /【本轮附件编号】|【已授权附件内容】/)
         let generatedJobId: string | undefined
         if (executed === 2) {
           const result = await options.context.mediaTools!.execute('media_generate_image', { creativeBrief: 'A new product photograph',
@@ -771,7 +779,7 @@ test(`${kind} conversation runtime connects current and previous attachments to 
           const reader = options.context.conversationAttachments!
           const { files } = reader.list(0)
           assert.deepEqual(files.map(file => [file.name, file.messageNumber, file.imageNumber]), [
-            ['product.png', 1, 1], ['follow-up.png', 2, 2], ['product-notes.txt', 2, undefined],
+            ['product.png', 1, 1], ['follow-up.png', 2, 2], [notesAlias, 2, undefined],
           ])
           assert.equal(files[1]!.attachmentId, source.attachmentId)
           const note = await reader.read(files[2]!.attachmentId, 0)
@@ -784,7 +792,8 @@ test(`${kind} conversation runtime connects current and previous attachments to 
         }
         if (mediaKind === 'image') {
           assert.equal(options.context.videoTools, undefined, 'Image editing must work without video authorization')
-          assert.match(prompt, /图片参考素材/)
+          assert.doesNotMatch(prompt, /图片参考素材/)
+          assert.match(options.context.fixedSystemPrompt ?? '', /图片参考素材/)
           await options.context.mediaTools!.execute('media_generate_image', { ...imageInput, localAssetIds: [source.localAssetId] })
         } else await options.context.videoTools!.execute('video_from_image', videoInput(source.localAssetId))
         assert.ok(options.onResponseSettled)
@@ -811,6 +820,7 @@ test(`${kind} conversation runtime connects current and previous attachments to 
   await settle()
   const followup = await f.attach(MOCK_MEDIA_PNG, 'follow-up.png')
   const notes = await f.attach(Buffer.from('Care instructions: cold wash.'), 'product-notes.txt')
+  notesAlias = `文本附件-${notes.item.attachmentId}.txt`
   await runtime.continueConversation(f.task.id, 'Animate the new photo', { attachmentRefs: [...followup.snapshot.attachments, ...notes.snapshot.attachments] })
   await settle()
   await runtime.continueConversation(f.task.id, 'Generate a new image and animate it')

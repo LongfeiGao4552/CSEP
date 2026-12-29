@@ -96,6 +96,7 @@ export interface TaskRuntimeOptions {
   wechatFullFileAccess?: ConversationExecutorOptions['wechatFullFileAccess']
   browserWorkspace?: ConversationExecutorOptions['browserWorkspace']
   virtualDesktop?: ConversationExecutorOptions['virtualDesktop']
+  prepareStandaloneSkill?: ConversationExecutorOptions['prepareStandaloneSkill']
   wechatFiles?: ConversationExecutorOptions['wechatFiles']
   wechatOutbound?: ConversationExecutorOptions['wechatOutbound']
   wechatScheduledResults?: ConversationExecutorOptions['wechatScheduledResults']
@@ -107,6 +108,7 @@ export interface TaskRuntimeOptions {
   connectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../domain/connectors').ConnectorBinding | undefined>
   connectorBindingFor?: (id: import('../../src/shared/connectors').ConnectorId, owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../domain/connectors').ConnectorBinding | undefined>
   customMcpBinding?: (owner: import('../data/scope-path').TaskOwnerScope) => Promise<import('../../src/shared/custom-mcp').CustomMcpRuntimeBinding | undefined>
+  takeConversationMcp?: ConversationExecutorOptions['takeConversationMcp']
   scheduledConnectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope, entry: ScheduledConnectorEntry, signal: AbortSignal) => Promise<ConnectorBinding>
   scheduledConnectorTools?: (owner: import('../data/scope-path').TaskOwnerScope, catalog: ScheduledConnectorCatalog) => Promise<ScheduledConnectorCatalog>
   onConversationSettled?: (taskId: string, runId: string, owner: { memberId: string; enterpriseId: string }, wechat?: true) => Promise<void>
@@ -187,6 +189,7 @@ export class TaskRuntime {
   private readonly arrangementMedia: ArrangementMediaPort | undefined
   private readonly arrangementDiagnostics: TaskRuntimeOptions['arrangementDiagnostics']
   private readonly knowledgeSearch: KnowledgeSearchPort | undefined
+  private readonly prepareStandaloneSkill: TaskRuntimeOptions['prepareStandaloneSkill']
   private readonly attachmentInputs: AttachmentInputPort | undefined
   private readonly workspaceXlsx: TaskRuntimeOptions['workspaceXlsx']
   private readonly convertSpreadsheet: TaskRuntimeOptions['convertSpreadsheet']
@@ -208,6 +211,7 @@ export class TaskRuntime {
   private readonly createModelTrace: ModelTraceFactory | undefined
   private readonly conversationExecutor: ConversationExecutor
   private readonly browserWorkspace: TaskRuntimeOptions['browserWorkspace']
+  private readonly virtualDesktop: TaskRuntimeOptions['virtualDesktop']
   private readonly pendingFileTools = new Map<string, PendingFileToolState>()
   private readonly nodeParticipations = new Map<string, { taskId: string; parentRunId: string; participation: MonitorParticipation }>()
   private readonly pendingArrangementApprovals = new Map<string, Set<string>>()
@@ -217,6 +221,7 @@ export class TaskRuntime {
 
   constructor(options: TaskRuntimeOptions) {
     this.browserWorkspace = options.browserWorkspace
+    this.virtualDesktop = options.virtualDesktop
     this.scheduledScriptBackends = options.scheduledScriptBackends
     this.conversationPythonBackend = options.conversationPythonBackend
     this.conversationPowerShellBackend = options.conversationPowerShellBackend
@@ -277,6 +282,7 @@ export class TaskRuntime {
     this.arrangementMedia = options.arrangementMedia
     this.arrangementDiagnostics = options.arrangementDiagnostics
     this.knowledgeSearch = options.knowledgeSearch
+    this.prepareStandaloneSkill = options.prepareStandaloneSkill
     this.attachmentInputs = options.attachmentInputs
     this.workspaceXlsx = options.workspaceXlsx
     this.convertSpreadsheet = options.convertSpreadsheet
@@ -317,6 +323,7 @@ export class TaskRuntime {
     this.conversationExecutor = new ConversationExecutor({
       browserWorkspace: options.browserWorkspace,
       virtualDesktop: options.virtualDesktop,
+      prepareStandaloneSkill: options.prepareStandaloneSkill,
       taskManager: this.taskManager,
       taskRunStore: this.taskRunStore,
       conversationArtifacts: options.conversationArtifactStore ?? new ConversationArtifactStore(),
@@ -363,6 +370,7 @@ export class TaskRuntime {
       media: this.media,
       video: options.conversationVideo ?? this.video,
       conversationMedia: options.conversationMedia,
+      takeConversationMcp: options.takeConversationMcp,
       submitConversationSchedule: options.submitConversationSchedule,
       hasConversationScheduleDrafts: options.hasConversationScheduleDrafts,
       scheduledTaskManagement: options.scheduledTaskManagement,
@@ -628,7 +636,7 @@ export class TaskRuntime {
   async continueConversation(
     taskId: string,
     prompt: string,
-    recovery: { mode?: SessionRecoveryMode; confirmed?: boolean; inputSnapshot?: InputSnapshotRef; attachmentRefs?: import('../../src/shared/attachment-contracts').AttachmentRef[]; knowledge?: import('../../src/shared/knowledge-selection').KnowledgeSelection; runId?: string; signal?: AbortSignal; messageId?: string; messageReceivedAt?: number;
+    recovery: { mode?: SessionRecoveryMode; confirmed?: boolean; inputSnapshot?: InputSnapshotRef; attachmentRefs?: import('../../src/shared/attachment-contracts').AttachmentRef[]; knowledge?: import('../../src/shared/knowledge-selection').KnowledgeSelection; standaloneSkillIds?: string[]; runId?: string; signal?: AbortSignal; messageId?: string; messageReceivedAt?: number;
       scheduleDraftAction?: import('../../src/shared/scheduled-creation').ConversationScheduleDraftAction; wechatTurn?: QueuedRun['wechatTurn']; wecomTurn?: QueuedRun['wecomTurn'] } = {},
   ): Promise<void> {
     this.startLifecycleAudit()
@@ -1302,6 +1310,8 @@ export class TaskRuntime {
         ? this.wechatOutbound(scope, queued.signal) : undefined
       arrangement = new ArrangementExecutor({
         browserWorkspace: this.browserWorkspace,
+        virtualDesktop: this.virtualDesktop,
+        prepareStandaloneSkill: this.prepareStandaloneSkill,
         scheduledScripts,
         interactiveScripts,
         remainingScheduledTime: queued.remainingScheduledTime,

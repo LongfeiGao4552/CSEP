@@ -118,6 +118,30 @@ async function fixture(t: TestContext, handle: (body: RequestBody, response: Ser
 }
 
 describe('real SDK model request awareness', () => {
+  it('keeps fixed rules once and turn context out of persisted history and follow-ups', async t => {
+    const rules = 'FIXTURE_FILE_DELIVERY_RULES'
+    const first = 'FIXTURE_FIRST_ATTACHMENT_AND_SEND_INTENT'
+    const second = 'FIXTURE_SECOND_TURN_NO_SEND'
+    const f = await fixture(t, (_body, response) => answer(response, 'Done'), undefined, { fixedSystemPrompt: rules })
+    await f.session.prompt('First question', { turnContext: first })
+    const initial = f.requests[0]!
+    assert.match(JSON.stringify(initial), new RegExp(first))
+    assert.equal(initial.messages.filter(message => message.role === 'user').length, 1)
+    assert.match(initial.messages.find(message => message.role === 'user')!.content, /First question.*\n.*FIXTURE_FIRST/)
+    assert.doesNotMatch(await readFile(f.session.sessionFile!, 'utf8'), /FIXTURE_FIRST_ATTACHMENT_AND_SEND_INTENT|FIXTURE_FILE_DELIVERY_RULES/)
+    await f.session.prompt('Second question', { turnContext: second })
+    await f.reopen()
+    await f.session.prompt('Third question')
+    const [one, two, three] = f.requests
+    assert.equal(f.requests.length, 3)
+    for (const wire of [one!, two!, three!]) {
+      assert.equal(wire.messages.filter(message => ['system', 'developer'].includes(message.role)).map(message => message.content).join('\n').split(rules).length - 1, 1)
+      assert.ok(wire.messages.filter(message => message.role === 'user').every(message => !message.content.includes(rules)))
+    }
+    assert.deepEqual(two!.messages.filter(message => message.role === 'user').map(message => message.content), ['First question', `Second question\n${second}`])
+    assert.deepEqual(three!.messages.filter(message => message.role === 'user').map(message => message.content), ['First question', 'Second question', 'Third question'])
+    assert.doesNotMatch(await readFile(f.session.sessionFile!, 'utf8'), /FIXTURE_FIRST|FIXTURE_SECOND|FIXTURE_FILE_DELIVERY/)
+  })
   for (const mode of ['http', 'sse', 'repeat', 'partial', 'blocked'] as const) {
     it(`handles stale Responses history after a tool result (${mode})`, async t => {
       let calls = 0

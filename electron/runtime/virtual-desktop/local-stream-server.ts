@@ -68,6 +68,7 @@ function encodeBinaryVideoPacket(width: number, height: number, jpeg: Buffer): B
 export interface LocalVirtualDesktopStreamServerOptions {
   onInput: (action: VirtualDesktopAction) => void
   onClientsChanged?: (count: number) => void
+  onIngestClosed?: () => void
 }
 
 /**
@@ -111,6 +112,10 @@ export class LocalVirtualDesktopStreamServer {
 
   get clientCount(): number {
     return this.clients.size
+  }
+
+  get hasActiveIngest(): boolean {
+    return Boolean(this.ingestSocket && !this.ingestSocket.destroyed)
   }
 
   async start(): Promise<void> {
@@ -361,7 +366,12 @@ export class LocalVirtualDesktopStreamServer {
     })
 
     const cleanup = () => {
-      if (this.ingestSocket === socket) this.ingestSocket = null
+      if (this.ingestSocket === socket) {
+        this.ingestSocket = null
+        if (this.started && this.clients.size > 0) {
+          this.options.onIngestClosed?.()
+        }
+      }
     }
     socket.on('end', () => {
       cleanup()

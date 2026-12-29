@@ -8,11 +8,13 @@ import { createSkillPageState, type SkillPageState } from '../../features/enterp
 import { buildSkillSelectionOptions, findSkillVersion, unifiedSkillSelection } from '../../features/enterprise/skill-version-model';
 import type { AppRoute } from '../../features/enterprise/types';
 import type { EnterpriseWorkspace } from '../../features/enterprise/useEnterpriseWorkspace';
+import { employeeModelOptions } from '../../shared/model-preferences';
 import type { SkillLibraryItem } from '../../shared/skill-library';
 import '../../styles/skills.css';
 import { useDirectoryPagination } from '../../features/enterprise/use-directory-pagination';
 import { ListPagination } from '../../components/enterprise/ListPagination';
 import { effectiveRewriteStatus, type SkillRewriteSession } from '../../features/enterprise/skill-rewrite-session';
+import { StandaloneSkills } from './StandaloneSkills';
 
 type SkillsRoute = Extract<AppRoute, { name: 'skills' }>;
 interface Props {
@@ -24,9 +26,17 @@ interface Props {
 }
 
 export function SkillsPage({ workspace, skillId, employeeFilterId, sourceEmployeeId, returnTo }: Props): React.JSX.Element {
+  const [view, setView] = useState<'employee' | 'owned' | 'available'>('employee');
   const skill = workspace.skills.find(item => item.capability.id === skillId);
   if (skill) return <SkillDetail key={`${workspace.attachmentScopeKey}:${skill.capability.id}`} workspace={workspace} skill={skill} sourceEmployeeId={sourceEmployeeId} returnTo={returnTo} />;
-  return <SkillList key={workspace.attachmentScopeKey} workspace={workspace} employeeFilterId={employeeFilterId} missingSkillId={skillId} />;
+  return <div className="skill-views">
+    <nav aria-label="技能分类" className="ent-page skill-view-tabs">
+      {([['employee', '伙伴技能'], ['owned', '我创建的'], ['available', '可使用的']] as const).map(([key, label]) =>
+        <button key={key} type="button" className="ent-btn" aria-pressed={view === key} onClick={() => setView(key)}>{label}</button>)}
+    </nav>
+    {view === 'employee' || skillId ? <SkillList key={workspace.attachmentScopeKey} workspace={workspace} employeeFilterId={employeeFilterId} missingSkillId={skillId} />
+      : <StandaloneSkills key={JSON.stringify([workspace.attachmentScopeKey, view])} collection={view} models={employeeModelOptions(workspace.myEmployees.filter(item => item.availability !== 'unavailable'))} />}
+  </div>;
 }
 
 function SkillList({ workspace, employeeFilterId, missingSkillId }: { workspace: EnterpriseWorkspace; employeeFilterId?: string; missingSkillId?: string }): React.JSX.Element {
@@ -118,7 +128,7 @@ function SkillList({ workspace, employeeFilterId, missingSkillId }: { workspace:
     <div className="ent-directory-scroll" ref={pagination.listRef} data-skill-scroll>
     {matches.length ? <section className="skill-list-surface" aria-label="伙伴技能列表"><div className="skill-list-columns" aria-hidden><span>技能 / 简介</span><span>关联伙伴</span><span>使用版本 · 全部关联伙伴</span><span>操作</span></div><ul className="skill-rows">{pagination.records.map(item => <SkillRow key={item.capability.id} skill={item} session={workspace.getSkillRewriteSession?.(item.capability.id)} options={options} pendingVersionId={pending?.skillId === item.capability.id ? pending.versionId : undefined} disabled={Boolean(pending)} onVersion={id => void switchVersion(item, id)} onOpen={() => open(item.capability.id)} onEmployee={id => update({ employeeFilterId: id, query: '' })} />)}</ul></section> : null}
     </div>
-    <ListPagination pagination={pagination} label="伙伴技能分页" disabled={Boolean(pending)} />
+    {pagination.pageCount > 1 && <ListPagination pagination={pagination} label="伙伴技能分页" disabled={Boolean(pending)} />}
   </div>;
 }
 
