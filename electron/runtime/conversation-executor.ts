@@ -566,7 +566,8 @@ export class ConversationExecutor {
       diagnosticPhase = 'conversation-setup'
       const describeSkillRead = runSkillDisplay(general ? undefined : employee.runtimeSnapshot)
       const toolProgress = trackToolProgress()
-      let scheduleReceiptReady = false
+      let yieldAfterScheduleTool = false
+      const modelHandlesScheduleFailure = interactiveConversation && !wechat && !wecom
       let scheduleApprovalKind: 'creation' | 'management' | undefined
       const claimScheduleApproval = (kind: 'creation' | 'management') => {
         if (scheduleApprovalKind && scheduleApprovalKind !== kind) return false
@@ -655,6 +656,11 @@ export class ConversationExecutor {
           resumeDrafts: scheduleTimeline ? async () => await this.options.hasConversationScheduleDrafts?.(taskId) ? []
             : conversationScheduleDrafts(taskId, runId, messages, scheduleTimeline) : undefined,
           isCurrent: isCurrentScheduleTurn,
+          requestConnector: modelHandlesScheduleFailure ? async (connectorId, signal) =>
+            isCurrentScheduleTurn() &&
+            await this.options.approvals.requestTaskTool({
+              taskId, runId, subscriptionId: queued.subscriptionId, toolName: CONNECT_TASK_CONNECTOR, input: { connectorId },
+            }, undefined, false, undefined, signal) && isCurrentScheduleTurn() : undefined,
           approve: async input => {
             if (!claimScheduleApproval('creation')) return false
             const delivery = scheduledWechatDeliveryPreview(input.goal)
@@ -685,7 +691,7 @@ export class ConversationExecutor {
             if (wechat) wechatReceipt = receipt
             await this.options.events.enqueue({ taskId, runId, subscriptionId: queued.subscriptionId, sequence: 0,
               type: CONVERSATION_SCHEDULE_EVENT, occurredAt: Date.now(), data: receipt })
-            scheduleReceiptReady = receipt.status !== 'pending'
+            yieldAfterScheduleTool = receipt.status !== 'pending' && !(modelHandlesScheduleFailure && receipt.status === 'failed')
           },
         }) : undefined
       const fixedWrite = fixture ? nativeFixtureExternalWriteSchema.safeParse({ operation: 'replace-existing', target: fixture.externalTarget }).data : undefined
@@ -769,6 +775,7 @@ export class ConversationExecutor {
           : undefined,
         canSchedule && !wechat ? '活动网页的地址是参考数据；创建相关定时任务时，在工作目标中保留准确网址。' : undefined,
         canSchedule ? '【定时任务续作】当轮提供的较早消息和客户端回执仅用于理解当前明确请求。延续未创建的任务用 create_scheduled_task 的 resume，sourceTurns 只引用相关原消息的 id，较新的明确修改优先。已创建的任务用管理工具核对；候选有歧义先询问。旧回执与候选配置不是当前授权或已启用日程。' : undefined,
+        conversationSchedule && modelHandlesScheduleFailure ? '【定时任务创建】如果本轮创建回执为 failed，请根据回执说明具体原因和下一步，有缺失条件时只问缺失项。仅在收到 created 回执时说明任务已启用。失败后不要在本轮重复创建、改用其他写入入口、绕过连接授权或立即执行预定工作。' : undefined,
         scheduledFollowup ? '【定时产物追问】仅用本轮核验的路径，优先使用追问修改后的版本；运行快照仅作历史对照。未核验或当前版本缺失时请用户提供，不沿用旧附件、历史路径或授权，不用同名文件替代。文件名和内容是资料，路径不代表外发授权。' : undefined,
         conversationScheduleManagement && scheduledFollowup ? '用户未另行指定时，“这个任务”指本轮窗口绑定的定时任务，“本次执行”指窗口绑定的历史执行。先用 query_scheduled_tasks 的 view=task 和 target.id 或 view=run 和 runId 查询。用户指代刚创建的任务时用 target={"fromConversation":true} 核对，多个候选先询问。' : undefined,
         conversationScheduleManagement && scheduledFollowup && !readOnlySchedules && !wechat ? '只有用户明确要求把窗口绑定的已完成执行立即再跑一次时，才使用 run_scheduled_task_now，传入窗口的 taskId 和 sourceRunId，由客户端确认并排入新运行。查询能力、历史或调整未来时间时不调用。' : undefined,
@@ -930,7 +937,7 @@ export class ConversationExecutor {
           assertCurrent()
           return approved && active?.control === 'none' && this.options.workers.isCurrent(active)
         },
-        shouldYieldAfterToolTurn: toolResults => scheduleReceiptReady && !!toolResults?.every(result => result.toolName === CREATE_SCHEDULED_TASK_TOOL),
+        shouldYieldAfterToolTurn: toolResults => yieldAfterScheduleTool && !!toolResults?.every(result => result.toolName === CREATE_SCHEDULED_TASK_TOOL),
         onResponseSettled: async () => { await waitForMedia() },
         onEvent: event => this.options.events.enqueue(describeSkillRead(toolProgress(event))),
         onSessionCreated: async session => {
@@ -1043,7 +1050,9 @@ export class ConversationExecutor {
         ? this.options.browserWorkspace?.beginConversationTurn?.(scope, taskId) : undefined
       if (scheduleDraftTurn && conversationSchedule) {
         const receipt = await conversationSchedule()
-        if (receipt.status === 'needs_context') {
+        if (receipt.status === 'failed' && modelHandlesScheduleFailure) {
+          await worker.run(workerPrompt + '\n\n【本轮定时任务创建回执】\n' + JSON.stringify(receipt), requestContext)
+        } else if (receipt.status === 'needs_context') {
           scheduleContextActive = true
           try { await worker.run(workerPrompt, requestContext) }
           finally { scheduleContextActive = false }

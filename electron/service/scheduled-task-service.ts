@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { scheduledCompletionContractIssue, scheduledCompletionRemoteConnector } from '../domain/scheduled-task'
-import { connectorNames } from '../../src/shared/connectors'
+import { connectorNames, type ConnectorId } from '../../src/shared/connectors'
 import { browserWorkspaceSourceUrls } from '../../src/shared/browser-workspace'
 import { sameLoginSite } from '../common/browser-workspace-navigation'
 import type { ArrangementWorkPlan, EmployeeWorkPlan, ScheduleInput, ScheduledConnectorCatalog, ScheduledDefinition, ScheduledOccurrence, ScheduledSnapshot } from '../../src/shared/scheduled-tasks'
@@ -43,7 +43,17 @@ const planningTimeoutMs = 300_000
 const modelPlanningOperations = new Set(['employee-planning', 'scheduled-general-planning', 'scheduled-arrangement-planning'])
 type CreationReference = { id: string; revision: number; guard?: () => void }
 type ReportCorrection = import('../../src/shared/scheduled-creation').ReportCorrection
-type CreationDeliveryReference = CreationReference & { wechatGoal?: string; onCorrection?: ReportCorrection }
+type CreationDeliveryReference = CreationReference & {
+  wechatGoal?: string
+  onCorrection?: ReportCorrection
+  requestConnector?(id: ConnectorId, signal: AbortSignal): Promise<boolean>
+}
+
+class ScheduledConnectorAuthorizationError extends AppError {
+  constructor(readonly connectors: ConnectorId[], message: string) {
+    super('INVALID_STATE', { message, details: { stage: 'connector-authorization' } })
+  }
+}
 type ManualRunApproval = { definitionId: string; expectedRevision: number; expectedRequirementsRevision: number; guard?(): void }
 type ManualRunRequest =
   | { kind: 'run-now'; requestId: string; approval: ManualRunApproval }
@@ -333,6 +343,30 @@ export class ScheduledTaskService {
     return this.confirm(planned.id, planned.revision, guard)
   }
   async plan(id: string, revision: number, signal?: AbortSignal, guard?: () => void, creation?: CreationDeliveryReference): Promise<ScheduledDefinition> {
+    const requestConnector = creation?.requestConnector
+    const requested = new Set<ConnectorId>()
+    while (true) {
+      try {
+        return await this.planOnce(id, revision, signal, guard, creation)
+      } catch (error) {
+        if (!(error instanceof ScheduledConnectorAuthorizationError) || !requestConnector || !signal) throw error
+        // Connector approval has its own deadline. Start a fresh planning budget after approval.
+        if (error.connectors.some(connector => requested.has(connector))) throw error
+        for (const connector of error.connectors) {
+          signal.throwIfAborted()
+          guard?.()
+          creation?.guard?.()
+          requested.add(connector)
+          const approved = await requestConnector(connector, signal)
+          signal.throwIfAborted()
+          guard?.()
+          creation?.guard?.()
+          if (!approved) throw error
+        }
+      }
+    }
+  }
+  private async planOnce(id: string, revision: number, signal?: AbortSignal, guard?: () => void, creation?: CreationDeliveryReference): Promise<ScheduledDefinition> {
     const scope = this.scope()
     const generation = this.generation
     const data = await this.options.repository.read(scope)
@@ -343,17 +377,23 @@ export class ScheduledTaskService {
     if (snapshot.enabled) throw new AppError('INVALID_STATE')
     const wechatFile = (snapshot.wechatIntent ?? (snapshot.pausedAt == null
       ? previewScheduledWechatIntent(creation?.wechatGoal ?? snapshot.input.goal).intent : undefined))?.file
-    const connectorCatalog = snapshot.plan && await this.completionConnectorCatalog(scope, snapshot.input, snapshot.plan)
+    const checkConnectors = !!creation?.requestConnector && !!signal
+    const connectorCatalog = snapshot.plan && (checkConnectors && !snapshot.input.localWorkspaceIdentity
+      ? (await this.options.connectorSnapshot?.(scope, snapshot.input.workDir))?.catalog
+      : await this.completionConnectorCatalog(scope, snapshot.input, snapshot.plan))
     this.assertScope(scope, generation)
     guard?.()
     creation?.guard?.()
     signal?.throwIfAborted()
+    if (checkConnectors && snapshot.plan && snapshot.planInputKey === planInputKey(snapshot.input) && connectorCatalog) {
+      this.assertConnectorAuthorization(snapshot.input, snapshot.plan, connectorCatalog)
+    }
     if (snapshot.plan && snapshot.planInputKey === planInputKey(snapshot.input) && !scheduledCompletionContractIssue(snapshot.plan, connectorCatalog ?? snapshot.connectorCatalog) &&
       !missingScheduledImageContract(snapshot.input.goal, snapshot.plan) &&
       !scheduledClientImageMismatch(snapshot.input.clientImages, snapshot.plan) &&
       (!wechatFile || !scheduledWechatFileMismatch(snapshot.plan, wechatFile))) return snapshot
     return this.withPlanning(id, signal, async planningSignal => {
-      const plan = await this.generatePlan(snapshot.input, scope, generation, planningSignal, creation?.onCorrection)
+      const plan = await this.generatePlan(snapshot.input, scope, generation, planningSignal, creation?.onCorrection, checkConnectors)
       assertWechatFileMatch(plan, wechatFile)
       return this.options.repository.update(scope, data => {
         this.assertScope(scope, generation)
@@ -390,7 +430,7 @@ export class ScheduledTaskService {
       if (this.planning.get(id) === controller) this.planning.delete(id)
     }
   }
-  private async generatePlan(raw: ScheduleInput, scope: TaskOwnerScope, generation: number, signal: AbortSignal, report?: ReportCorrection): Promise<NonNullable<ScheduledDefinition['plan']>> {
+  private async generatePlan(raw: ScheduleInput, scope: TaskOwnerScope, generation: number, signal: AbortSignal, report?: ReportCorrection, checkConnectors = false): Promise<NonNullable<ScheduledDefinition['plan']>> {
     const check = () => { this.assertScope(scope, generation); signal.throwIfAborted() }
     check()
     const input = { ...raw, goal: scheduledWorkspaceGoal(raw), outputDirectory: undefined }
@@ -426,8 +466,9 @@ export class ScheduledTaskService {
     }
     check()
     if (result.status === 'blocked') throw new AppError('INVALID_ARGUMENT', { message: result.reasons.join('；') })
+    if (checkConnectors && connectorCatalog) this.assertConnectorAuthorization(raw, result, connectorCatalog)
     const completionIssue = scheduledCompletionContractIssue(result, connectorCatalog)
-    if (completionIssue) throw new AppError('PLANNING_FAILED', { message: completionIssue })
+    if (completionIssue) throw new AppError('PLANNING_FAILED', { message: completionIssue, details: { stage: 'completion-contract' } })
     if (scheduledReadOnlyOutputDenied(raw, result)) throw new AppError('INVALID_ARGUMENT', { message: scheduledReadOnlyOutputIssue.message })
     const deliveryCount = result.kind === 'arrangement' ? result.nodes.reduce((count, node) => count + node.deliverables.length, 0) : result.deliverables.length
     if (raw.requiredFiles?.length && !deliveryCount) throw new AppError('PLANNING_FAILED', { message: '执行计划遗漏了用户明确要求的文件，请重新生成。' })
@@ -457,7 +498,7 @@ export class ScheduledTaskService {
     const profile = this.options.isolatedDevelopmentProfile ? '开发版与安装版的授权相互独立。' : ''
     const expired = (input.recurrence?.frequency ?? 'once') === 'once' && input.scheduledAt <= this.now()
     const retry = expired ? '单次任务的时间已过，请改到未来时间后再确认。' : '连接后请返回任务重新确认。'
-    throw new AppError('INVALID_STATE', { message: `当前账号在此客户端没有可用的${names}授权。${profile}请在本窗口的「连接器」中连接${names}。${retry}`, details: { stage: 'connector-authorization' } })
+    throw new ScheduledConnectorAuthorizationError(missing, `当前账号在此客户端没有可用的${names}授权。${profile}请在本窗口的「连接器」中连接${names}。${retry}`)
   }
   async confirm(id: string, revision: number, guard?: () => void): Promise<ScheduledDefinition> {
     return this.enable(id, revision, undefined, guard)
@@ -562,7 +603,7 @@ export class ScheduledTaskService {
     }
     const connectorSnapshot = snapshot.input.localWorkspaceIdentity ? undefined : await this.options.connectorSnapshot?.(scope, snapshot.input.workDir)
     const completionIssue = snapshot.plan && scheduledCompletionContractIssue(snapshot.plan, connectorSnapshot?.catalog)
-    if (completionIssue) throw new AppError('INVALID_STATE', { message: completionIssue })
+    if (completionIssue) throw new AppError('INVALID_STATE', { message: completionIssue, details: { stage: 'completion-contract' } })
     if (snapshot.plan && connectorSnapshot) this.assertConnectorAuthorization(snapshot.input, snapshot.plan, connectorSnapshot.catalog)
     const connectorRevision = snapshot.input.localWorkspaceIdentity ? null : connectorSnapshot?.revision ?? null
     this.assertScope(scope, generation)
