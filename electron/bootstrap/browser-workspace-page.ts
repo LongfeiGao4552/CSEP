@@ -229,6 +229,249 @@ export function browserPageScript(input: BrowserPageAction, visibleTab = false):
       preview(document.activeElement);
       return true;
     }
+    if (input.action === 'visualMask') {
+      const protectedVisual = 'input[type=password],[autocomplete~="one-time-code" i],[autocomplete^="cc-" i],' +
+        '[id*="captcha" i],[class*="captcha" i],[alt*="验证码"],[alt*="登录二维码"]';
+      const visibleBox = el => {
+        if (!visible(el)) return null;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? r : null;
+      };
+      if ([...document.querySelectorAll(protectedVisual)].some(visibleBox)) return { protected: true };
+      const bodyText = document.body?.innerText || '';
+      if (/扫码登录|扫码支付|验证码|人机验证|scan (?:the )?qr code to (?:log|sign) in|verify you are human/i.test(bodyText)) {
+        return { protected: true };
+      }
+      const masks = [];
+      for (const el of document.querySelectorAll('input,textarea,select,[contenteditable],[role=textbox],iframe,frame,object,embed')) {
+        const r = visibleBox(el);
+        if (!r || r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) continue;
+        const left = Math.max(0, Math.floor(r.left));
+        const top = Math.max(0, Math.floor(r.top));
+        const right = Math.min(innerWidth, Math.ceil(r.right));
+        const bottom = Math.min(innerHeight, Math.ceil(r.bottom));
+        if (right > left && bottom > top) masks.push({ x: left, y: top, width: right - left, height: bottom - top });
+      }
+      return { protected: false, viewport: { width: innerWidth, height: innerHeight }, masks };
+    }
+    if (input.action === 'prepareKeyAck') {
+      globalThis.__csepKeyAckCleanup?.();
+      let resolveAck;
+      let timer;
+      const done = () => {
+        clearTimeout(timer);
+        window.removeEventListener('keyup', onUp, true);
+        if (globalThis.__csepKeyAckCleanup === cleanup) globalThis.__csepKeyAckCleanup = undefined;
+        resolveAck();
+      };
+      const onUp = () => { setTimeout(done, 0); };
+      const cleanup = () => {
+        clearTimeout(timer);
+        window.removeEventListener('keyup', onUp, true);
+      };
+      globalThis.__csepKeyAckCleanup = cleanup;
+      globalThis.__csepKeyAck = new Promise(resolve => { resolveAck = resolve; });
+      timer = setTimeout(done, 2000);
+      window.addEventListener('keyup', onUp, true);
+      return true;
+    }
+    if (input.action === 'waitInputAck') {
+      const pending = input.kind === 'mouse' ? globalThis.__csepMouseAck : globalThis.__csepKeyAck;
+      if (!pending) return true;
+      const timeout = Math.max(10, Math.min(500, Number(input.timeoutMs) || 150));
+      await Promise.race([pending, new Promise(resolve => setTimeout(resolve, timeout))]);
+      return true;
+    }
+    if (input.action === 'selectOption') {
+      const el = document.querySelector(input.path);
+      if (!el || !el.isConnected) return { ok: false, reason: 'missing' };
+      if (!(el instanceof HTMLSelectElement)) return { ok: false, reason: 'not_select' };
+      if (unsafeTarget(el) || !visible(el) || el.closest(disabled)) {
+        return { ok: false, reason: 'unavailable' };
+      }
+      const wanted = Array.isArray(input.values) ? input.values : [];
+      const options = [...el.options].filter(opt => !opt.disabled && !opt.closest('optgroup:disabled'));
+      const matched = [];
+      for (const value of wanted) {
+        const needle = tidy(value);
+        const found = options.find(opt => opt.value === value || tidy(opt.label) === needle || tidy(opt.textContent) === needle);
+        if (!found) return { ok: false, reason: 'option_not_found' };
+        matched.push(found);
+      }
+      if (!matched.length) return { ok: false, reason: 'option_not_found' };
+      const r0 = el.getBoundingClientRect();
+      if (r0.right <= 0 || r0.bottom <= 0 || r0.left >= innerWidth || r0.top >= innerHeight) {
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      }
+      el.focus({ preventScroll: true });
+      if (el.multiple) {
+        const set = new Set(matched);
+        for (const opt of el.options) opt.selected = set.has(opt);
+      } else {
+        matched[0].selected = true;
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      const r = el.getBoundingClientRect();
+      return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }
+    if (input.action === 'prepareTarget') {
+      const nextFrame = () => new Promise(resolve => {
+        const timer = setTimeout(resolve, 32);
+        requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+      });
+      const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const setNativeValue = (el, value) => {
+        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, value);
+        else el.value = value;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      const installMouseAck = count => {
+        globalThis.__csepMouseAckCleanup?.();
+        let remaining = count;
+        let resolveAck;
+        let timer;
+        const done = () => {
+          clearTimeout(timer);
+          window.removeEventListener('mouseup', onUp, true);
+          if (globalThis.__csepMouseAckCleanup === cleanup) globalThis.__csepMouseAckCleanup = undefined;
+          resolveAck();
+        };
+        const onUp = () => {
+          if (--remaining <= 0) setTimeout(done, 0);
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          window.removeEventListener('mouseup', onUp, true);
+        };
+        globalThis.__csepMouseAckCleanup = cleanup;
+        globalThis.__csepMouseAck = new Promise(resolve => { resolveAck = resolve; });
+        timer = setTimeout(done, 2000);
+        window.addEventListener('mouseup', onUp, true);
+      };
+      const hitsTarget = (el, x, y) => {
+        const hit = document.elementFromPoint(x, y);
+        if (!hit) return false;
+        if (el.contains(hit)) return true;
+        if (el.labels && [...el.labels].some(label => label.contains(hit))) return true;
+        return hit.closest?.('label')?.control === el;
+      };
+      const findClickablePoint = el => {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        const left = Math.max(0, r.left), right = Math.min(innerWidth, r.right);
+        const top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
+        if (right <= left || bottom <= top) return null;
+        const cx = (left + right) / 2, cy = (top + bottom) / 2;
+        const w = right - left, h = bottom - top;
+        const points = [[cx, cy], [left + w * 0.25, cy], [left + w * 0.75, cy], [cx, top + h * 0.25], [cx, top + h * 0.75]];
+        for (const [x, y] of points) {
+          if (hitsTarget(el, x, y)) return { x, y };
+        }
+        return null;
+      };
+      const el = document.querySelector(input.path);
+      if (!el || !el.isConnected) return { ok: false, reason: 'missing' };
+      if (unsafeTarget(el) || !visible(el) || el.closest(disabled)) return { ok: false, reason: 'unavailable' };
+      if (input.kind === 'checkbox' || input.kind === 'radio') {
+        const current = el.matches('input:is([type=checkbox],[type=radio])')
+          ? !!el.checked : el.getAttribute('aria-checked') === 'true';
+        const want = !!input.want;
+        if (current === want || (input.kind === 'radio' && !want)) {
+          const r = el.getBoundingClientRect();
+          return { ok: true, done: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        }
+      }
+      if (input.kind === 'slider') {
+        const r0 = el.getBoundingClientRect();
+        if (r0.right <= 0 || r0.bottom <= 0 || r0.left >= innerWidth || r0.top >= innerHeight) {
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        }
+        el.focus({ preventScroll: true });
+        if (el instanceof HTMLInputElement) setNativeValue(el, String(input.text ?? ''));
+        else {
+          el.setAttribute('aria-valuenow', String(input.text ?? ''));
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        const r = el.getBoundingClientRect();
+        return { ok: true, done: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      }
+      if (input.kind === 'type') {
+        if (readOnly(el)) return { ok: false, reason: 'readonly' };
+        const r0 = el.getBoundingClientRect();
+        if (r0.right <= 0 || r0.bottom <= 0 || r0.left >= innerWidth || r0.top >= innerHeight) {
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          await nextFrame();
+        }
+        if (!el.isConnected || !visible(el) || el.closest(disabled)) return { ok: false, reason: 'unavailable' };
+        el.focus({ preventScroll: true });
+        const r = el.getBoundingClientRect();
+        const x = r.left + r.width / 2, y = r.top + r.height / 2;
+        if (el instanceof HTMLInputElement && ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'].includes(el.type)) {
+          setNativeValue(el, String(input.text ?? ''));
+          return { ok: true, done: true, x, y };
+        }
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          const hadValue = el.value.length > 0;
+          if (!input.slowly) {
+            try { el.select(); } catch {}
+            try { el.setSelectionRange(0, el.value.length); } catch {}
+          } else {
+            try { el.setSelectionRange(el.value.length, el.value.length); } catch {}
+          }
+          return { ok: true, done: false, hadValue, x, y };
+        }
+        if (el.isContentEditable) {
+          const hadValue = (el.textContent || '').length > 0;
+          const sel = document.getSelection();
+          if (sel) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            if (input.slowly) range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          return { ok: true, done: false, hadValue, x, y };
+        }
+        return { ok: false, reason: 'unavailable' };
+      }
+      const deadline = Date.now() + Math.max(200, Math.min(4500, Number(input.timeoutMs) || 4000));
+      let scrolled = false;
+      while (true) {
+        if (!el.isConnected) return { ok: false, reason: 'missing' };
+        if (unsafeTarget(el) || !visible(el) || el.closest(disabled)) return { ok: false, reason: 'unavailable' };
+        const r = el.getBoundingClientRect();
+        const centerOut = r.width <= 0 || r.height <= 0 ||
+          r.left + r.width / 2 < 0 || r.left + r.width / 2 >= innerWidth ||
+          r.top + r.height / 2 < 0 || r.top + r.height / 2 >= innerHeight;
+        if (centerOut && !scrolled) {
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          scrolled = true;
+          await nextFrame();
+        }
+        const point = findClickablePoint(el);
+        if (point) {
+          installMouseAck(input.doubleClick ? 2 : 1);
+          return { ok: true, done: false, x: point.x, y: point.y };
+        }
+        if (!scrolled) {
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          scrolled = true;
+          await nextFrame();
+          const retryPoint = findClickablePoint(el);
+          if (retryPoint) {
+            installMouseAck(input.doubleClick ? 2 : 1);
+            return { ok: true, done: false, x: retryPoint.x, y: retryPoint.y };
+          }
+        }
+        if (Date.now() >= deadline) return { ok: false, reason: 'obscured' };
+        await pause(50);
+      }
+    }
     if (input.action === 'authentication') {
       const body = (document.body?.innerText || '').slice(0, 10000);
       if (input.requireContent && (!body.trim() || /^(?:加载中|loading)[.。…]*$/i.test(body.trim()))) return true;
@@ -289,6 +532,51 @@ export function browserPageScript(input: BrowserPageAction, visibleTab = false):
       });
     };
     if (input.action === 'waitForText') return waitUntil(() => document.body?.innerText.includes(input.text), 4000);
+    if (input.action === 'waitFor') {
+      const matches = () => {
+        const body = document.body?.innerText || '';
+        if (input.text && !body.includes(input.text)) return false;
+        if (input.textGone && body.includes(input.textGone)) return false;
+        return true;
+      };
+      return waitUntil(matches, Math.max(0, Math.min(10000, Number(input.timeoutMs) || 4000)));
+    }
+    if (input.action === 'scroll') {
+      const element = input.container === 'body' || input.container === 'html'
+        ? (document.scrollingElement || document.documentElement || document.body)
+        : document.querySelector(input.container);
+      if (!element) return { found: false };
+      element.scrollBy({ top: element.clientHeight * (input.direction === 'up' ? -0.82 : 0.82), behavior: 'instant' });
+      return { found: true, top: element.scrollTop, atEnd: element.scrollTop + element.clientHeight >= element.scrollHeight - 2 };
+    }
+    if (input.action === 'extract') {
+      const container = document.querySelector(input.container);
+      if (!container) return { found: false };
+      const elements = input.item ? container.querySelectorAll(input.item) : [container];
+      const rows = [];
+      const offset = input.offset || 0;
+      for (let index = offset; index < elements.length && index < offset + (input.limit || 20); index++) {
+        const element = elements[index];
+        if (!visible(element)) continue;
+        const row = {};
+        for (const field of input.fields) {
+          const value = field.selector ? element.querySelector(field.selector) : element;
+          let entry = null;
+          if (value && visible(value) && !value.closest('input,textarea,select,[contenteditable]:not([contenteditable=false])')) {
+            if (field.kind === 'text') {
+              entry = tidy(value.innerText).slice(0, 1000);
+            } else {
+              const address = webUrl(field.kind === 'link' ? value.href : value.currentSrc);
+              const url = address ? new URL(address) : null;
+              entry = url ? url.origin + url.pathname : null;
+            }
+          }
+          Object.defineProperty(row, field.key, { value: entry, enumerable: true, configurable: true, writable: true });
+        }
+        rows.push(row);
+      }
+      return { found: true, total: elements.length, rows };
+    }
     ${paginationScript}
     const path = element => {
       const parts = [];

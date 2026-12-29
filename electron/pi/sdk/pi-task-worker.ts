@@ -19,7 +19,11 @@ export function createDefaultSharedPiSession(): SharedPiSession {
 
 export interface PiTaskWorkerContext {
   resolveConnectorBinding?: () => Promise<import('../../domain/connectors').ConnectorBinding | undefined>
+  allowCustomMcp?: boolean
+  resolveCustomMcp?: () => Promise<PiAgentSessionConfig['customMcp']>
   wecomOnly?: 'single' | 'group'
+  disableInteractiveConnector?: boolean
+  resolveInteractiveConnector?: PiAgentSessionConfig['resolveInteractiveConnector']
   resolveConnectorBindingFor?: PiAgentSessionConfig['resolveConnectorBindingFor']
   scheduledConnectorCatalog?: PiAgentSessionConfig['scheduledConnectorCatalog']
   modelTrace?: PiAgentSessionConfig['modelTrace']
@@ -61,8 +65,11 @@ export interface PiTaskWorkerContext {
   browserArtifactTaskId?: PiAgentSessionConfig['browserArtifactTaskId']
   browserProfileScopeDir?: PiAgentSessionConfig['browserProfileScopeDir']
   browserWorkspace?: PiAgentSessionConfig['browserWorkspace']
+  virtualDesktop?: PiAgentSessionConfig['virtualDesktop']
+  virtualDesktopAvailable?: PiAgentSessionConfig['virtualDesktopAvailable']
   employeeProfile?: PiAgentSessionConfig['employeeProfile']
   fixedSystemPrompt?: string
+  preferChineseThinking?: boolean
   arrangementNodeId?: string
   toolPolicy?: PiAgentSessionConfig['toolPolicy']
   scheduledTextDeliverables?: PiAgentSessionConfig['scheduledTextDeliverables']
@@ -81,6 +88,7 @@ export interface PiTaskWorkerContext {
   summarizeScriptJob?: PiAgentSessionConfig['summarizeScriptJob']
   scriptSummary?: { jobId: string }
   pythonExportStateDir?: PiAgentSessionConfig['pythonExportStateDir']
+  scheduledBackupDirectory?: PiAgentSessionConfig['scheduledBackupDirectory']
   disableTools?: boolean
   jsonObjectResponse?: PiAgentSessionConfig['jsonObjectResponse']
   onPlanSubmission?: PiAgentSessionConfig['onPlanSubmission']
@@ -151,7 +159,7 @@ export class PiTaskWorker {
   constructor(options: PiTaskWorkerOptions) {
     this.context = options.context
     if (this.context.isolatedTextOnly && (options.sessionAdapter || this.context.resolveConnectorBinding ||
-        this.context.resolveConnectorBindingFor || this.context.scheduledConnectorCatalog ||
+        this.context.resolveCustomMcp || this.context.resolveConnectorBindingFor || this.context.resolveInteractiveConnector || this.context.scheduledConnectorCatalog ||
         (this.context.inputImages?.length && (!this.context.isolatedImageInput || this.context.inputImages.length !== 1 || this.context.vision !== true)))) {
       throw new Error('Isolated text execution cannot use shared sessions, connectors or attachments.')
     }
@@ -211,7 +219,10 @@ export class PiTaskWorker {
         gatewayProtocol: this.context.gatewayProtocol,
         gatewayProtocols: this.context.gatewayProtocols,
         connectorBinding: await this.context.resolveConnectorBinding?.(),
+        customMcp: await this.context.resolveCustomMcp?.(),
+        resolveCustomMcp: this.context.resolveCustomMcp,
         scheduledConnectorCatalog: this.context.scheduledConnectorCatalog,
+        resolveInteractiveConnector: this.context.resolveInteractiveConnector,
         resolveConnectorBindingFor: this.context.resolveConnectorBindingFor,
         scheduledTools: this.context.scheduledTools,
         vision: this.context.vision,
@@ -239,8 +250,11 @@ export class PiTaskWorker {
         browserArtifactTaskId: this.context.browserArtifactTaskId,
         browserProfileScopeDir: this.context.browserProfileScopeDir,
         browserWorkspace: this.context.browserWorkspace,
+        virtualDesktop: this.context.virtualDesktop,
+        virtualDesktopAvailable: this.context.virtualDesktopAvailable,
         employeeProfile: this.context.employeeProfile,
         fixedSystemPrompt: this.context.fixedSystemPrompt,
+        preferChineseThinking: this.context.preferChineseThinking,
         arrangementNodeId: this.context.arrangementNodeId,
         onModelRequest: this.onModelRequest ? async kind => {
           this.checkCancellation()
@@ -265,6 +279,7 @@ export class PiTaskWorker {
         scriptPublication: this.context.scriptPublication,
         summarizeScriptJob: this.context.summarizeScriptJob,
         pythonExportStateDir: this.context.pythonExportStateDir,
+        scheduledBackupDirectory: this.context.scheduledBackupDirectory,
         disableTools: this.context.disableTools,
         jsonObjectResponse: this.context.jsonObjectResponse,
         onPlanSubmission: this.context.onPlanSubmission,
@@ -483,10 +498,10 @@ export class PiTaskWorker {
     this.turnCheckpointCaptured = false
   }
 
-  async preserveInterruptedTurnInContext(partialText?: string): Promise<void> {
+  async preserveInterruptedTurnInContext(partialText?: string, options?: { reason?: 'interrupted' | 'cancelled' }): Promise<void> {
     if (!this.turnCheckpointCaptured) return
     if (this.session?.preserveInterruptedTurnInContext) {
-      await this.session.preserveInterruptedTurnInContext(this.turnCheckpoint, partialText)
+      await this.session.preserveInterruptedTurnInContext(this.turnCheckpoint, partialText, options)
     } else {
       await this.session?.restoreContextCheckpoint?.(this.turnCheckpoint)
     }

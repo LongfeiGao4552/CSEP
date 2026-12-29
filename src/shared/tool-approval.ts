@@ -1,12 +1,34 @@
 import { z } from 'zod'
+import { connectorIdSchema } from './connectors'
+import { customMcpNameSchema } from './custom-mcp'
 import { MAIL_ASSISTANT_TOOL, MAIL_ATTACHMENT_MAX_BYTES, MAIL_ATTACHMENT_MAX_COUNT, mailAddressSchema, mailAttachmentNameSchema } from './mail-assistant'
 import type { TaskExecutionEvent, ToolAuthorizationRequest } from './types'
 import { ORIGINAL_DOCUMENT_REPLACE_TOOL } from './python-tool'
+
+export const CONNECT_TASK_CONNECTOR = 'connect_task_connector'
+export const taskConnectorInput = z.union([
+  z.strictObject({ connectorId: connectorIdSchema }),
+  z.strictObject({ customMcpName: customMcpNameSchema }),
+])
+export type TaskConnectorTarget = z.infer<typeof taskConnectorInput>
+
+export function isTaskConnectorRequest(request: Pick<ToolAuthorizationRequest, 'toolName' | 'input'>): boolean {
+  return request.toolName === CONNECT_TASK_CONNECTOR && taskConnectorInput.safeParse(request.input).success
+}
+
+export function removeResolvedTaskConnector(requests: ToolAuthorizationRequest[], event: TaskExecutionEvent): ToolAuthorizationRequest[] {
+  const data = event.data
+  if (event.type !== 'approval_resolved' || !data || typeof data !== 'object' || !('requestId' in data)) return requests
+  return requests.filter(request => request.toolName !== CONNECT_TASK_CONNECTOR || request.requestId !== data.requestId ||
+    request.taskId !== event.taskId || request.runId !== event.runId)
+}
 
 export const OFFICE_TOOL_NAME = 'mcp__officecli__officecli'
 export const CAD_BUILD_TOOL_NAME = 'cad_toolbox_execute'
 export const NATIVE_FIXTURE_EXTERNAL_WRITE = 'native_fixture_external_write'
 export const isFileWriteApproval = (tool: string) => tool === 'file_edit_once' || tool === 'file_save_as' || tool === ORIGINAL_DOCUMENT_REPLACE_TOOL
+export const fileApprovalPath = z.string().min(1).regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u)
+export const textFileApproval = z.object({ path: fileApprovalPath, before: z.string().nullable(), after: z.string() }).strict()
 
 export function removeResolvedFileApproval(requests: ToolAuthorizationRequest[], event: TaskExecutionEvent): ToolAuthorizationRequest[] {
   const { data } = event
@@ -180,5 +202,5 @@ export function isMediaResubmissionRequest(request: { toolName: string; input: u
 }
 
 export function toolApprovalTimeoutMs(request: { toolName: string; input: unknown }): number {
-  return isBrowserHandoffRequest(request) ? BROWSER_HANDOFF_TIMEOUT_MS : 60_000
+  return isTaskConnectorRequest(request) ? 300_000 : isBrowserHandoffRequest(request) ? BROWSER_HANDOFF_TIMEOUT_MS : 60_000
 }

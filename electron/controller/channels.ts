@@ -8,6 +8,7 @@
 /** renderer -> main，`ipcRenderer.invoke` / `ipcMain.handle`。 */
 export const INVOKE_CHANNELS = {
   BROWSER_WORKSPACE_COMMAND: 'browser-workspace:command',
+  VIRTUAL_DESKTOP_COMMAND: 'virtual-desktop:command',
   MARKETPLACE_OPEN: 'marketplace:open',
   AUTH_OPEN_FORGOT_PASSWORD: 'auth:open-forgot-password',
   MULTIMEDIA_GET_SETTINGS: 'multimedia:get-settings',
@@ -69,6 +70,7 @@ export const INVOKE_CHANNELS = {
   KNOWLEDGE_REQUEST: 'knowledge:request',
   KNOWLEDGE_DOWNLOAD_DOCUMENT: 'knowledge:download-document',
   CONNECTOR_STATE: 'connector:state',
+  CUSTOM_MCP: 'connector:custom-mcp',
   WECOM_CHANNEL_CONFIGURE: 'connector:wecom-channel-configure',
   CONNECTOR_CONNECT: 'connector:connect',
   CONNECTOR_QQ_MAIL_CONNECT: 'connector:qq-mail-connect',
@@ -176,6 +178,7 @@ export const INVOKE_CHANNELS = {
   TASK_CONTINUE: 'task:continue',
   TASK_SWITCH_EMPLOYEE: 'task:switch-employee',
   TASK_SWITCH_MODEL: 'task:switch-model',
+  TASK_SWITCH_PERMISSION: 'task:switch-permission',
   TASK_GET_MESSAGES: 'task:get-messages',
   TASK_RETRY: 'task:retry',
   TASK_RERUN: 'task:rerun',
@@ -245,6 +248,7 @@ export const SEND_CHANNELS = {
 /** main -> renderer，`webContents.send` / `ipcRenderer.on`。 */
 export const EVENT_CHANNELS = {
   BROWSER_WORKSPACE_CHANGED: 'browser-workspace:changed',
+  VIRTUAL_DESKTOP_CHANGED: 'virtual-desktop:changed',
   WINDOW_EXPANDED_CHANGED: 'window:expanded-changed',
   WINDOW_CLOSE_REQUESTED: 'window:close-requested',
   SKILL_IMPORT_STATE_CHANGED: 'skill-import:state-changed',
@@ -280,6 +284,7 @@ export const FEEDBACK_OPERATION_BY_CHANNEL: Partial<Record<InvokeChannel, import
   [INVOKE_CHANNELS.CONVERSATION_QUEUE]: 'workQueueRead',
   [INVOKE_CHANNELS.TASK_SWITCH_EMPLOYEE]: 'workSwitch',
   [INVOKE_CHANNELS.TASK_SWITCH_MODEL]: 'workModel',
+  [INVOKE_CHANNELS.TASK_SWITCH_PERMISSION]: 'workPermission',
   [INVOKE_CHANNELS.TASK_CANCEL]: 'workStop',
   [INVOKE_CHANNELS.TASK_RETRY]: 'workRetry',
   [INVOKE_CHANNELS.TASK_RERUN]: 'workRetry',

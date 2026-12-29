@@ -7,6 +7,7 @@ import { link, mkdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { managedFileWriteAccess } from '../../../pi-extension/guard';
 import { resolveWorkspaceResult } from '../../data/workspace-result-path';
+import { replaceScheduledFile } from '../../data/scheduled-file-backup';
 import { isSafeDeliveryPath } from '../../domain/arrangement-plan';
 import { ToolSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { connectorCommandMinArgs, ConnectorInputError, SCHEDULED_CONNECTOR_PREPARE_MS, ScheduledConnectorError } from '../../domain/connectors';
@@ -29,7 +30,7 @@ function queryAction(provider: ConnectorCommandBinding, args: string[]): string 
     return args.slice(0, end < 0 ? 2 : Math.min(end, 2)).join(' ') || undefined;
 }
 export function connectorWorkspaceOutput(config: Pick<PiAgentSessionConfig,
-  'workspaceDir' | 'toolPolicy' | 'registerWrittenFile' | 'scheduledTools' | 'assertToolCurrent' | 'scheduledConnectorDeliverables' | 'scheduledBrowserPaths'>,
+  'workspaceDir' | 'toolPolicy' | 'registerWrittenFile' | 'scheduledTools' | 'assertToolCurrent' | 'scheduledConnectorDeliverables' | 'scheduledBrowserPaths' | 'scheduledBackupDirectory'>,
   browser = false): ConnectorWorkspaceOutput | undefined {
   const policy = config.toolPolicy
   const output = policy?.conversationOutput
@@ -56,13 +57,18 @@ export function connectorWorkspaceOutput(config: Pick<PiAgentSessionConfig,
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await unlink(temporary).catch(() => undefined)
         throw error
       })
-      try {
+      const assertCurrent = async () => {
         if (managedFileWriteAccess(relativePath, policy)?.path !== path || await realpath(parent) !== parent) {
           throw new Error('Result directory changed')
         }
         signal.throwIfAborted()
         config.assertToolCurrent?.()
-        await link(temporary, path)
+      }
+      try {
+        await assertCurrent()
+        if (policy.unattended && config.scheduledBackupDirectory) {
+          await replaceScheduledFile({ backupDirectory: config.scheduledBackupDirectory, target: path, staged: temporary, assertCurrent })
+        } else await link(temporary, path)
       } finally { await unlink(temporary).catch(() => undefined) }
       try {
         signal.throwIfAborted()

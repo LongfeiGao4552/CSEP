@@ -9,11 +9,11 @@ import { KnowledgeDocuments } from './KnowledgeDocuments'
 import { KnowledgeGrants } from './KnowledgeGrants'
 import '../../../styles/knowledge.css'
 
-export function KnowledgePage({ kbId, navigate, isEnterpriseAdmin }: { kbId?: string; navigate(route: AppRoute): void; isEnterpriseAdmin: boolean }) {
+export function KnowledgePage({ kbId, navigate }: { kbId?: string; navigate(route: AppRoute): void }) {
   const { client, pending } = useKnowledgeClient()
   return <main className="ent-page kb-page">
     {pending > 0 ? <div className="kb-pending" role="status"><span>正在请求平台，限流时会按平台要求等待…</span><button className="ent-btn sm" onClick={() => client.cancelAll()}>取消请求</button></div> : null}
-    {kbId ? <KnowledgeDetail key={kbId} client={client} kbId={kbId} isEnterpriseAdmin={isEnterpriseAdmin} back={() => { client.cancelAll(); navigate({ name: 'knowledge' }) }} />
+    {kbId ? <KnowledgeDetail key={kbId} client={client} kbId={kbId} back={() => { client.cancelAll(); navigate({ name: 'knowledge' }) }} />
       : <KnowledgeList client={client} open={id => { client.cancelAll(); navigate({ name: 'knowledge', kbId: id }) }} />}
   </main>
 }
@@ -37,7 +37,7 @@ function KnowledgeList({ client, open }: { client: KnowledgeClient; open(id: str
     {creating ? <BaseEditor client={client} onClose={() => setCreating(false)} onSaved={() => { setCreating(false); refresh(value => value + 1) }} /> : null}
   </>
 }
-function KnowledgeDetail({ client, kbId, isEnterpriseAdmin, back }: { client: KnowledgeClient; kbId: string; isEnterpriseAdmin: boolean; back(): void }) {
+function KnowledgeDetail({ client, kbId, back }: { client: KnowledgeClient; kbId: string; back(): void }) {
   const [revision, refresh] = useState(0)
   const [tab, setTab] = useState<'documents' | 'grants'>('documents')
   const [editing, setEditing] = useState(false)
@@ -45,7 +45,10 @@ function KnowledgeDetail({ client, kbId, isEnterpriseAdmin, back }: { client: Kn
   const [confirmation, setConfirmation] = useState('')
   const mutation = useKnowledgeMutation()
   const result = useKnowledgeQuery(client, { action: 'getBase', kbId }, revision)
+  const viewerQuery = useKnowledgeQuery(client, { action: 'list', page: 1, pageSize: 1 }, revision)
   const base = result.data
+  const viewer = viewerQuery.data?.viewer
+  const canDownloadOriginal = viewer?.role === 'ADMIN' || (viewer?.role === undefined && viewer?.isAdmin === true)
   const manage = base ? canManageKnowledge(base.permissions) : false
   const grant = base ? canManageKnowledge(base.permissions, 'grant') : false
   return <>
@@ -60,7 +63,7 @@ function KnowledgeDetail({ client, kbId, isEnterpriseAdmin, back }: { client: Kn
       <div className="kb-tabs" role="tablist" aria-label="知识库内容">{([
         ['documents', '文档', FileText], ...(grant ? [['grants', '成员授权', Users] as const] : []),
       ] as const).map(([id, label, Icon]) => <button key={id} role="tab" aria-selected={tab === id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}><Icon size={16} />{label}</button>)}</div>
-      {tab === 'documents' ? <KnowledgeDocuments client={client} base={base} isEnterpriseAdmin={isEnterpriseAdmin} /> : null}
+      {tab === 'documents' ? <KnowledgeDocuments client={client} base={base} isEnterpriseAdmin={canDownloadOriginal} /> : null}
       {tab === 'grants' && grant ? <KnowledgeGrants client={client} base={base} /> : null}
       {editing ? <BaseEditor client={client} base={base} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); refresh(value => value + 1) }} /> : null}
       {deleting ? <KnowledgeDialog title="删除知识库" description="删除后成员将无法继续检索该库。已展示或进入历史对话的内容不会自动收回。" onClose={() => setDeleting(false)} busy={mutation.busy}>

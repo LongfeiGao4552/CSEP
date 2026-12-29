@@ -16,6 +16,7 @@ type Props = {
   recordId?: string;
   onRecorded?: (draftId: string) => void;
   employees: SiliconEmployee[];
+  ensureConnected?: (text: string) => true | Promise<boolean>;
   busy: boolean;
   onStart: (draft: ArrangementDraft) => Promise<ArrangementDraft>;
   onPlanningStart?: () => void;
@@ -28,7 +29,7 @@ type Props = {
   attachmentBindingKey?: string;
 };
 
-export function AutoArrange({ employees, busy, onStart, onPlanningStart, settings, models, onSettingsChange, onChooseFolder, attachmentBindingKey, recordId, onRecorded }: Props) {
+export function AutoArrange({ employees, ensureConnected, busy, onStart, onPlanningStart, settings, models, onSettingsChange, onChooseFolder, attachmentBindingKey, recordId, onRecorded }: Props) {
   const [starting, setStarting] = useState(false);
   const [goal, setGoal] = useState('');
   const [attachmentRefs, setAttachmentRefs] = useState<AttachmentView[]>([]);
@@ -135,7 +136,9 @@ export function AutoArrange({ employees, busy, onStart, onPlanningStart, setting
     setAttachmentDirty(true);
   };
 
-  const submitGoal = (prompt = goal, submittedAttachments?: AttachmentView[]) => {
+  const submitGoal = async (prompt = goal, submittedAttachments?: AttachmentView[]) => {
+    const connection = ensureConnected?.(prompt);
+    if (connection && connection !== true && !await connection) return;
     onPlanningStart?.();
     setSubmitted(true);
     void start(prompt, settings.workDir, settings.modelId, (submittedAttachments ?? attachmentRefs).map(item => ({ attachmentId: item.attachmentId, sha256: item.sha256 })), attachmentSession?.sessionId, mustUseAttachments, settings.permissions, settings.knowledge);

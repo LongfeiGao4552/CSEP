@@ -2,9 +2,9 @@
 
 import {
   AlertTriangle, CheckCircle2, ChevronDown, Cloud, Copy, ExternalLink, FileOutput, History, Inbox, Info, LoaderCircle, MessageCircle,
-  PanelRight, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
+  Monitor, PanelRight, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Empty, StepStateChip } from '../../components/enterprise/atoms';
 import { EmployeeFace } from '../../components/enterprise/EmployeeFace';
 import { ArrangementTranscript } from '../../components/enterprise/arrange/ArrangementTranscript';
@@ -14,6 +14,7 @@ import { ArrangementDiscussion } from '../../components/enterprise/arrange/Arran
 import { WechatConversationAttachments } from '../../components/enterprise/WechatConversationAttachments';
 import { InlineFileApproval } from '../../components/enterprise/InlineFileApproval';
 import { BrowserWorkspacePanel, useBrowserWorkspace } from '../../components/enterprise/BrowserWorkspace';
+import { VirtualDesktopAuthCard, VirtualDesktopPanel, useVirtualDesktop } from '../../components/enterprise/VirtualDesktopPane';
 import { IconHint } from '../../components/enterprise/IconHint';
 import { WorkStatusIcon, WorkTypeTag } from '../../components/enterprise/WorkIndicators';
 import { WorkSkills } from '../../components/enterprise/WorkSkills';
@@ -45,6 +46,71 @@ const scheduledDetailTabs = [
   { id: 'runs', label: '运行记录' },
   { id: 'configuration', label: '任务配置' },
 ] as const;
+
+const runHistorySplitPreference = 'sep.work.runHistory.split';
+
+function readSavedRunHistoryShare(): number | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const saved = Number(window.localStorage.getItem(runHistorySplitPreference));
+    return saved > 0 && saved < 1 ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function useRunHistorySplit(active: boolean) {
+  const divider = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ pointerId: number; startX: number; width: number } | null>(null);
+  const [available, setAvailable] = useState(0);
+  const [share, setShare] = useState<number | null>(readSavedRunHistoryShare);
+  const currentShare = useRef<number | null>(share);
+  const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    const handle = divider.current;
+    const container = handle?.parentElement;
+    if (!handle || !container || !active || typeof ResizeObserver === 'undefined') return;
+    const measure = () => setAvailable(Math.max(0, container.clientWidth - handle.offsetWidth));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [active]);
+
+  const min = Math.min(240, Math.round(available * 0.36));
+  const max = Math.max(min, available - Math.min(320, Math.round(available * 0.42)));
+  const clamp = (value: number) => Math.max(min, Math.min(max, Math.round(value)));
+  const defaultWidth = Math.min(360, Math.max(288, Math.round(available * 0.32)));
+  const width = available > 0 ? clamp(share === null ? defaultWidth : available * share) : undefined;
+
+  const remember = (next: number | null) => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (next === null) window.localStorage.removeItem(runHistorySplitPreference);
+      else window.localStorage.setItem(runHistorySplitPreference, String(next));
+    } catch { /* Local storage is optional. */ }
+  };
+
+  const change = (next: number | null, save = false) => {
+    currentShare.current = next;
+    setShare(next);
+    if (save) remember(next);
+  };
+
+  const resize = (pixels: number, save = false) => {
+    if (available > 0) change(clamp(pixels) / available, save);
+  };
+
+  const finish = (pointerId: number) => {
+    if (drag.current?.pointerId !== pointerId) return;
+    drag.current = null;
+    setDragging(false);
+    remember(currentShare.current);
+  };
+
+  return { divider, drag, width, min, max, resize, finish, dragging, setDragging, reset: () => change(null, true) };
+}
 
 interface Props {
   workspace: EnterpriseWorkspace;
@@ -139,6 +205,9 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
   const browser = useBrowserWorkspace(browserTaskId);
   const browserOpen = browser.available && browser.open;
   const browserToggle = useRef<HTMLButtonElement | null>(null);
+  const virtualDesktop = useVirtualDesktop(browserTaskId);
+  const virtualDesktopOpen = virtualDesktop.available && virtualDesktop.open && !(browserOpen && browser.expanded);
+  const virtualDesktopToggle = useRef<HTMLButtonElement | null>(null);
   const inspector = useRef<HTMLDialogElement | null>(null);
   const addToConversation = useRef<AddFileToConversation>(null);
   const addFromResults: AddFileToConversation = useCallback(async file => {
@@ -208,6 +277,8 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
     embedded={(!origin && !work.isActive) || canDiscussResult} busy={workspace.busy} onStop={workspace.stopWork} onResults={() => openInspector('results')} />;
   const runRecord = <div className="ent-scheduled-run-record">{transcript}</div>;
   const showRunHistory = Boolean(origin && !isConversation);
+  const runHistoryVisible = showRunHistory && historyOpen && !(browserOpen && browser.expanded);
+  const historySplit = useRunHistorySplit(runHistoryVisible);
   const runHistory = historyOpen && showRunHistory && origin ? scheduledTaskRuns(schedule.data, origin.definitionId) : [];
   const worksByRun = new Map(runHistory.length ? workspace.works.flatMap(item => item.scheduledOrigin?.definitionId === origin?.definitionId
     && item.scheduledOrigin ? [[item.scheduledOrigin.occurrenceId, item.id] as const] : []) : []);
@@ -234,6 +305,13 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
           {browser.available && <IconHint label={browserOpen ? '收起浏览器' : '打开浏览器工作区'} side="bottom">
             <button ref={browserToggle} type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="浏览器工作区"
               aria-expanded={browserOpen} disabled={browser.waiting} onClick={browser.toggle}><PanelRight size={16} aria-hidden /></button>
+          </IconHint>}
+          {virtualDesktop.available && virtualDesktop.hasActiveSession && <IconHint label={virtualDesktopOpen ? '收起虚拟桌面' : '查看虚拟桌面'} side="bottom">
+            <button ref={virtualDesktopToggle} type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="虚拟桌面"
+              aria-expanded={virtualDesktopOpen} disabled={virtualDesktop.waiting} onClick={() => {
+                if (!virtualDesktopOpen && browserOpen) browser.close();
+                virtualDesktop.toggle();
+              }}><Monitor size={16} aria-hidden /></button>
           </IconHint>}
           <IconHint label="产出结果" side="bottom"><button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="查看产出结果" aria-haspopup="dialog" aria-controls={`work-inspector-${work.id}`} aria-expanded={panel === 'results'} onClick={() => openInspector('results')}><FileOutput size={16} aria-hidden /></button></IconHint>
           {isConversation ? <IconHint label="工作过程" side="bottom"><button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="查看工作过程" aria-haspopup="dialog" aria-controls={`work-inspector-${work.id}`} aria-expanded={panel === 'process'} onClick={() => openInspector('process')}><LoaderCircle size={16} aria-hidden /></button></IconHint> : null}
@@ -278,11 +356,12 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
         )}
       </div>
 
-      <div className={`ent-wk-detail${showRunHistory && historyOpen ? ' ent-wk-detail-with-run-history' : ''}`}>
+      <div className={`ent-wk-detail${runHistoryVisible ? ' ent-wk-detail-with-run-history' : ''}`}>
         {/* 主轴：两种工作类型都以内容为主体，内部滚动 */}
-        <div className="ent-wk-detail-main" hidden={browserOpen && browser.expanded}>
+        <div className="ent-wk-detail-main" hidden={(browserOpen && browser.expanded) || (virtualDesktopOpen && virtualDesktop.expanded)}>
           {!origin && !work.fromWechat && <NeedsYou work={work} workspace={workspace} mediaRetryState={isConversation ? mediaSummary.retryState : 'clear'} conversationSkipped={conversationSkipped} conversationSwitching={isConversation && conversationSwitching} onViewResults={() => openInspector('results')} />}
           {!origin && !isConversation && <InlineFileApproval taskId={work.id} />}
+          {!origin && !isConversation && <VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />}
           {!origin && work.kind === 'flow' ? <FailedNodeActions work={work} busy={workspace.busy} onRetry={workspace.retryWork} /> : null}
           {scheduledIssue && <section className={`ent-flow-act${scheduledWarning ? '' : ' danger'} ent-failure-notice`} aria-label={scheduledWarning ? '定时执行警告' : '定时执行异常'}>
             <div className="ent-failure-row">
@@ -300,7 +379,11 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
               fallbackTitle={workspace.works.find(item => item.id === work.scheduledFollowup?.taskId)?.title} />
           </div>}
           {isConversation ? <section className="ent-chat-panel" aria-label="工作对话">
-            <WorkConversation key={`${workspace.attachmentScopeKey}:${work.id}`} openScriptPanel={setPanel} rerunDisabled={rerunDisabled} followupPermission={followupPermission} work={work} workspace={workspace} mediaRetryState={mediaSummary.retryState} onSkippedChange={setConversationSkipped} onSwitchingChange={setConversationSwitching} addFileRef={addToConversation} />
+            <WorkConversation key={`${workspace.attachmentScopeKey}:${work.id}`} openScriptPanel={setPanel} rerunDisabled={rerunDisabled} followupPermission={followupPermission} work={work} workspace={workspace} mediaRetryState={mediaSummary.retryState} onSkippedChange={setConversationSkipped} onSwitchingChange={setConversationSwitching} addFileRef={addToConversation}
+              beforeComposer={<>
+                {!origin && !work.fromWechat && <InlineFileApproval taskId={work.id} />}
+                <VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />
+              </>} />
           </section> : !origin ? (work.isActive ? transcript : <ArrangementDiscussion work={work} workspace={workspace} execution={transcript} />)
             : canDiscussResult ? <section className="ent-chat-panel ent-execution-chat ent-scheduled-chat" aria-label="本次定时执行的对话">
             {followup ? <WorkConversation key={followup.id} rerunDisabled={rerunDisabled} followupPermission={followupPermission} work={followup} workspace={workspace} addFileRef={addToConversation}
@@ -309,6 +392,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
                 <NeedsYou work={followup} workspace={workspace} mediaRetryState={mediaSummary.retryState}
                   conversationSkipped={conversationSkipped} conversationSwitching={conversationSwitching} onViewResults={() => openInspector('results')} />
                 <InlineFileApproval taskId={followup.id} />
+                <VirtualDesktopAuthCard taskId={followup.id} desktop={virtualDesktop} />
               </>} /> : <>
               <div className="ent-conversation-body">{runRecord}</div>
               <div className="ent-conversation-foot">
@@ -319,9 +403,46 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
               </div>
             </>}
           </section> : transcript}
-          {isConversation && !origin && <InlineFileApproval taskId={work.id} />}
+          {isConversation && !origin && work.fromWechat && <InlineFileApproval taskId={work.id} />}
         </div>
-        {showRunHistory && <aside id={historyId} className="ent-wk-run-history" aria-label="定时任务详情" hidden={!historyOpen}
+        {runHistoryVisible && <div ref={historySplit.divider} className="ent-wk-split-divider" role="separator" tabIndex={0}
+          aria-label="调整定时任务详情宽度" aria-orientation="vertical" aria-controls={historyId}
+          aria-valuemin={historySplit.min} aria-valuemax={historySplit.max} aria-valuenow={historySplit.width}
+          aria-valuetext={historySplit.width === undefined ? undefined : `${historySplit.width} 像素`}
+          data-dragging={historySplit.dragging || undefined} title="拖动调整宽度，双击恢复默认"
+          onPointerDown={event => {
+            if (event.button !== 0 || historySplit.width === undefined || historySplit.drag.current) return;
+            event.preventDefault();
+            event.currentTarget.focus({ preventScroll: true });
+            event.currentTarget.setPointerCapture(event.pointerId);
+            historySplit.drag.current = { pointerId: event.pointerId, startX: event.clientX, width: historySplit.width };
+            historySplit.setDragging(true);
+          }}
+          onPointerMove={event => {
+            const start = historySplit.drag.current;
+            if (start?.pointerId === event.pointerId) historySplit.resize(start.width + start.startX - event.clientX);
+          }}
+          onPointerUp={event => historySplit.finish(event.pointerId)}
+          onPointerCancel={event => historySplit.finish(event.pointerId)}
+          onLostPointerCapture={event => historySplit.finish(event.pointerId)}
+          onDoubleClick={historySplit.reset}
+          onKeyDown={event => {
+            if (historySplit.width === undefined) return;
+            const step = event.shiftKey ? 80 : 24;
+            const positions: Record<string, number> = {
+              ArrowLeft: historySplit.width + step,
+              ArrowRight: historySplit.width - step,
+              Home: historySplit.min,
+              End: historySplit.max,
+            };
+            const next = positions[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            historySplit.resize(next, true);
+          }} />}
+        {showRunHistory && <aside id={historyId} className="ent-wk-run-history"
+          style={historySplit.width !== undefined ? { '--run-history-width': `${historySplit.width}px` } as CSSProperties : undefined}
+          aria-label="定时任务详情" hidden={!runHistoryVisible}
           onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); closeRunHistory(); } }}>
           <header className="ent-wk-run-history-heading">
             <div className="ent-sch-tabs" role="tablist" aria-label="定时任务详情">
@@ -335,7 +456,6 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
                   event.currentTarget.ownerDocument.getElementById(`${historyId}-tab-${target}`)?.focus();
                 }}>{label}</button>)}
             </div>
-            <button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="收起定时任务详情" onClick={closeRunHistory}><X size={16} aria-hidden /></button>
           </header>
           {schedule.error && <div className="ent-wk-run-history-notice" role="alert">
             <p>{schedule.error}</p>
@@ -356,7 +476,10 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
           </div>
         </aside>}
         {browserTaskId && browserOpen && <BrowserWorkspacePanel taskId={browserTaskId} browser={browser}
-          obscured={panel !== null} onClosed={() => browserToggle.current?.focus()} />}
+          obscured={panel !== null || (virtualDesktopOpen && virtualDesktop.expanded)} onClosed={() => browserToggle.current?.focus()} />}
+        {browserTaskId && virtualDesktopOpen && <VirtualDesktopPanel taskId={browserTaskId} desktop={virtualDesktop}
+          onStopTask={conversationWork?.isActive ? () => workspace.stopWork(browserTaskId, '用户在虚拟桌面暂停了操作') : undefined}
+          onClosed={() => virtualDesktopToggle.current?.focus()} />}
 
         {/* 原生模态面板悬浮在工作空间上方，查询组件在关闭时仍保持挂载。 */}
         <dialog

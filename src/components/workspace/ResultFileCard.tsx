@@ -6,6 +6,7 @@ import { supportsDocumentPreview } from '../../shared/document-preview'
 import { isStepFile, resultFileReleaseSchema, type ResultArchiveStatus, type ResultFileRequest } from '../../shared/result-files'
 import { imageCopyHandlers, useContentCopy, useImagePreviewCopy, type ContentMenuCommand, type CopyMenuHandler } from '../ContentCopyMenu'
 import { useFeedback } from '../feedback/FeedbackProvider'
+import { FileActionPrompt } from '../feedback/FileActionPrompt'
 import { DocumentPreviewButton } from './DocumentPreviewButton'
 import { ResultFileOpenMenu } from './ResultFileOpenMenu'
 import { ResultFileVideoDetails } from './ResultFileVideoDetails'
@@ -124,12 +125,14 @@ export function ResultFileCard({ taskId, file, visible = true, mediaRequest, pre
   const [statusRefresh, setStatusRefresh] = useState(0)
   const requestKey = request ? JSON.stringify(request) : ''
   const mounted = useRef(true)
-  const alternatePrompt = useRef<AbortController | null>(null)
+  const saving = useRef(false)
+  const alternateTrigger = useRef<HTMLButtonElement>(null)
+  const [alternatePrompt, setAlternatePrompt] = useState<{ confirmation: string; requestKey: string; version?: string; revision: number } | null>(null)
+  const alternateConfirmation = saveStatus.state === 'failed' ? saveStatus.alternateConfirmation : undefined
+  const alternateOpen = visible && alternatePrompt !== null && alternatePrompt.confirmation === alternateConfirmation
+    && alternatePrompt.requestKey === requestKey && alternatePrompt.version === file.previewVersion
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
-  useEffect(() => () => {
-    alternatePrompt.current?.abort()
-    alternatePrompt.current = null
-  }, [visible, requestKey, file.previewVersion])
+  useEffect(() => { setAlternatePrompt(null) }, [visible, requestKey, file.previewVersion, alternateConfirmation])
   useEffect(() => {
     setSaveStatus({ state: 'none' })
     if (!visible || !requestKey) return
@@ -164,7 +167,8 @@ export function ResultFileCard({ taskId, file, visible = true, mediaRequest, pre
     finally { if (mounted.current) setOpening(false) }
   }
   const retryArchive = async (confirmation?: string) => {
-    if (!request) return
+    if (!request || saving.current) return
+    saving.current = true
     setOpening(true); setError(null); setRetryError(null)
     try {
       const result = await window.electronAPI.runResultFileAction(confirmation
@@ -174,17 +178,23 @@ export function ResultFileCard({ taskId, file, visible = true, mediaRequest, pre
         if (!result.success) setRetryError(result.error?.message || '副本未保存，请重试。')
       }
     } catch { if (mounted.current) setRetryError('副本未保存，请重试。') }
-    finally { if (mounted.current) { setOpening(false); setStatusRefresh(value => value + 1) } }
+    finally {
+      saving.current = false
+      if (mounted.current) { setOpening(false); setStatusRefresh(value => value + 1) }
+    }
   }
-  const confirmAlternate = async (confirmation: string) => {
-    if (opening || alternatePrompt.current || !visible) return
-    const controller = new AbortController(), revision = feedback.getRevision()
-    alternatePrompt.current = controller
-    try {
-      const confirmed = await feedback.ask({ key: `result-save-elsewhere:${confirmation}`, signal: controller.signal,
-        message: '原保存位置可能已经有一份副本。仍要保存到设置中当前选定的文件夹吗？', actionLabel: '仍保存到新位置' })
-      if (confirmed && !controller.signal.aborted && feedback.getRevision() === revision) await retryArchive(confirmation)
-    } finally { if (alternatePrompt.current === controller) alternatePrompt.current = null }
+  const cancelAlternate = () => {
+    setAlternatePrompt(null)
+    alternateTrigger.current?.focus()
+  }
+  const confirmAlternate = async () => {
+    if (!alternateOpen || opening || saving.current) return
+    if (feedback.getRevision() !== alternatePrompt.revision) {
+      cancelAlternate()
+      return
+    }
+    await retryArchive(alternatePrompt.confirmation)
+    if (mounted.current) setAlternatePrompt(current => current === alternatePrompt ? null : current)
   }
   const inlineMedia = kind && visible && request && (!list || previewExpanded)
     ? <InlineMedia key={`${file.id}:${file.previewVersion ?? ''}`} request={request} name={file.name} version={file.previewVersion} cad={kind === 'cad'}
@@ -221,11 +231,20 @@ export function ResultFileCard({ taskId, file, visible = true, mediaRequest, pre
     {saveStatus.state === 'failed' || saveStatus.state === 'missing' ? <div className="result-file-error result-file-save-status" role="status">
       <span>{retryError ?? (saveStatus.state === 'missing' ? '保存的副本已找不到。' : saveStatus.message)}</span>
       <button type="button" className="ent-btn sm" disabled={opening} onClick={() => void retryArchive()}><RefreshCw size={14} aria-hidden />重试保存</button>
-      {visible && saveStatus.state === 'failed' && saveStatus.alternateConfirmation &&
-        <button type="button" className="ent-btn sm" disabled={opening} onClick={() => void confirmAlternate(saveStatus.alternateConfirmation!)}>
-          <FolderOpen size={14} aria-hidden />仍保存到新位置
+      {visible && alternateConfirmation &&
+        <button ref={alternateTrigger} type="button" className="ent-btn sm" aria-expanded={alternateOpen} disabled={opening} onClick={() => {
+          if (alternateOpen) cancelAlternate()
+          else setAlternatePrompt({ confirmation: alternateConfirmation, requestKey, version: file.previewVersion, revision: feedback.getRevision() })
+        }}>
+          <FolderOpen size={14} aria-hidden />改存到新位置
         </button>}
     </div> : null}
+    {alternateOpen && <FileActionPrompt title="将成果副本改存到新位置？" cancelLabel="取消"
+      actionLabel={opening ? '正在保存…' : '仍保存到新位置'} busy={opening} focusCancel
+      onCancel={cancelAlternate} onConfirm={() => void confirmAlternate()}>
+      <p>成果文件 <bdi>{file.name}</bdi></p>
+      <p>原位置可能已有一份副本。确认后将保存到设置中当前选定的文件夹。</p>
+    </FileActionPrompt>}
     {visible ? menu : null}
   </article>
 }

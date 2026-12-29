@@ -4,6 +4,8 @@
 .ent-chat-panel .ent-talk { max-height: none; margin: 0; overflow: visible; }
 .ent-conversation-body { overflow-anchor: none; }
 .ent-conversation-status { display: flex; align-items: center; gap: 7px; margin: 0 0 8px; color: var(--ent-ink-2); font-size: var(--ent-fs-note); }
+.ent-conversation-status-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; margin-bottom: 8px; }
+.ent-conversation-status-row .ent-conversation-status { margin: 0; }
 .ent-script-job-update summary { overflow-wrap: anywhere; }
 .ent-script-job-update time { white-space: nowrap; }
 .ent-wechat-conversation-foot { flex-wrap: wrap; justify-content: space-between; }
@@ -66,7 +68,7 @@
 }
 
 .ent-drawer-foot.ent-conversation-foot { flex-direction: column; align-items: stretch; gap: 0; }
-.ent-conversation-foot .ent-ask { width: 100%; flex: none; }
+.ent-conversation-foot .ent-ask { width: 100%; flex: none; container: work-composer / inline-size; }
 /* 消息区滚动条预留的宽度也用于输入区，长回复出现后两侧仍对齐。 */
 .ent-conversation-body, .ent-conversation-foot { scrollbar-gutter: stable; scrollbar-width: thin; }
 .ent-conversation-foot { overflow-y: auto; }
@@ -78,9 +80,8 @@
 .ent-work-process .ent-wk-activity-list:focus-visible { outline: 2px solid var(--ent-brand-solid); outline-offset: 2px; }
 
 .ent-conversation-foot .ent-composer-attachments:not(:empty) { width: auto; margin: 12px 15px 0; }
-.ent-conversation-foot .ent-ask-bar { flex-wrap: wrap; gap: 4px 8px; }
-.ent-conversation-foot .ent-ask-tools { display: flex; flex: 1 1 350px; align-items: center; gap: 4px; min-width: 0; }
-.ent-conversation-foot .ent-ask-tools:not(:has(.ent-model-picker)) { flex-basis: 240px; }
+.ent-conversation-foot .ent-ask-bar { flex-wrap: nowrap; white-space: nowrap; }
+.ent-conversation-foot .ent-ask-tools { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; }
 .ent-conversation-foot .ent-ask-tools > .ent-attachment-composer { flex: none; }
 .sep-composer-connectors-dialog.ent-folder-materials { width: min(520px, calc(100vw - 32px)); padding: 18px; }
 .ent-folder-materials h2 { margin: 0 0 6px; font-size: 17px; }
@@ -93,13 +94,60 @@
 .ent-folder-entry small { color: var(--ent-ink-2); }
 .ent-folder-materials footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .ent-folder-materials footer > span { margin-inline-end: auto; font-size: 12px; color: var(--ent-ink-2); }
-.ent-conversation-foot .ent-chat-who { flex: 0 2 auto; }
-.ent-conversation-foot .ent-model-picker { min-width: 100px; max-width: 168px; }
+.ent-conversation-foot .ent-ask-tools > .ent-chat-who { flex: 0 1 auto; min-width: 64px; max-width: 168px; }
+.ent-ask-tools > .ent-knowledge-picker { flex: 0 1 auto; min-width: 56px; }
+.ent-ask-tools > .ent-knowledge-picker > .ent-tool-button { max-width: 100%; }
+.ent-ask-tools > .ent-knowledge-picker > .ent-tool-button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ent-ask-tools > .ent-knowledge-picker > .ent-tool-button > svg { flex: none; }
+.ent-conversation-foot .ent-model-picker { flex: 1 1 128px; min-width: 48px; max-width: 168px; }
 .ent-conversation-foot .ent-model-trigger { gap: 5px; text-align: left; }
 .ent-conversation-foot .ent-model-trigger > span { flex: 0 1 auto; }
-.ent-conversation-foot .ent-model-trigger > small { flex: 0 0 auto; }
+.ent-conversation-foot .ent-model-trigger > small { flex: 0 1 auto; }
+.ent-ask-tools .ent-model-compact-icon { display: none; }
 .ent-conversation-foot .ent-ask-actions { display: flex; flex: none; align-items: center; gap: 6px; margin-inline-start: auto; }
-.ent-conversation-foot .ent-ask-stop { white-space: nowrap; }
+.ent-ask-model-feedback { padding: 0 12px 8px; overflow-wrap: anywhere; color: var(--ent-ink-2); font-size: 12px; }
+
+@container work-composer (width < 570px) {
+  .ent-conversation-foot .ent-ask-bar { gap: 4px; padding-inline: 8px; }
+  .ent-conversation-foot :is(.ent-ask-tools, .ent-ask-actions) { gap: 4px; }
+  .ent-conversation-foot .ent-ask-tools > .ent-chat-who { max-width: 112px; }
+  .ent-ask-tools > .ent-knowledge-picker,
+  .ent-conversation-foot .ent-ask-tools > .ent-model-picker { flex: 0 0 32px; min-width: 0; }
+  .ent-ask-tools > .ent-knowledge-picker > .ent-tool-button,
+  .ent-ask-tools .ent-model-trigger { justify-content: center; width: 100%; padding: 0; }
+  .ent-ask-tools > .ent-knowledge-picker > .ent-tool-button > :not(:first-child),
+  .ent-ask-tools .ent-model-trigger > :not(.ent-model-compact-icon),
+  .ent-ask-actions .ent-ask-stop > span { display: none; }
+  .ent-ask-tools .ent-model-compact-icon { display: block; }
+}
+
+@container work-composer (width < 475px) {
+  .ent-conversation-foot .ent-ask-bar { gap: 2px; padding-inline: 4px; }
+  .ent-conversation-foot :is(.ent-ask-tools, .ent-ask-actions, .speech-actions) { gap: 2px; }
+  .ent-conversation-foot .ent-ask-tools > .ent-chat-who,
+  .ent-ask-tools > .ent-knowledge-picker,
+  .ent-conversation-foot .ent-ask-tools > .ent-model-picker { flex: 0 0 28px; min-width: 0; }
+  .ent-ask-tools .ent-chat-whobtn { justify-content: center; width: 100%; padding: 0; }
+  .ent-ask-tools .ent-chat-whobtn > .ent-face { width: 24px; height: 24px; }
+  .ent-ask-tools .ent-chat-whobtn > :is(strong, svg) { display: none; }
+  .ent-ask-tools .sep-composer-add { flex-basis: 28px; }
+  .ent-ask-tools .sep-composer-add-trigger { width: 28px; }
+  .ent-ask-actions .speech-icon { width: 28px; flex-basis: 28px; }
+  .ent-ask-actions .ent-ask-stop { padding-inline: 6px; }
+}
+
+@container work-composer (width < 400px) {
+  .ent-ask-actions .speech-status { position: absolute; min-width: 0; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+}
+
+@container work-composer (width < 360px) {
+  .ent-ask-actions .context-usage-indicator > span { display: none; }
+  .ent-ask-actions .context-usage-indicator { width: 24px; flex-basis: 24px; }
+}
+
+@container work-composer (width < 320px) {
+  .ent-conversation-foot .ent-ask-tools { overflow-x: auto; scrollbar-width: thin; padding: 2px; }
+}
 .ent-chat-panel .ent-drawer-id h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 工作信息卡片区：对话上方左右分栏，左边基本信息，右边进度与动态 */

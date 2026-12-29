@@ -55,7 +55,21 @@
 .ent-shell.ent-work-shell .ent-side.ent-icon-nav .ent-icon-nav-item.ent-nav-item.active:hover { background: var(--ent-brand-hover); }
 .ent-scroll.ent-scroll-work { display: flex; max-width: none; overflow: hidden; }
 .ent-work-hub { display: flex; flex: 1; min-width: 0; min-height: 0; height: 100%; background: var(--work-canvas); }
-.ent-work-list { display: flex; flex: 0 0 304px; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--ent-line); background: var(--work-list); }
+.ent-work-list-panel {
+  --work-list-width: 304px;
+  --work-list-motion: 280ms ease-out;
+  display: flex;
+  flex: 0 0 var(--work-list-width);
+  min-width: 0;
+  overflow: clip;
+  transition: flex-basis var(--work-list-motion);
+}
+.ent-work-hub:not(.list-open) > .ent-work-list-panel { flex-basis: 0; }
+.ent-work-list { display: flex; box-sizing: border-box; flex: 0 0 var(--work-list-width, 304px); flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--ent-line); background: var(--work-list); }
+.ent-work-list-panel > .ent-work-list {
+  transition: transform var(--work-list-motion), opacity var(--work-list-motion);
+}
+.ent-work-hub:not(.list-open) > .ent-work-list-panel > .ent-work-list { transform: translateX(-100%); opacity: .35; }
 .ent-work-list-top { flex-shrink: 0; border-bottom: 1px solid var(--ent-line); }
 .ent-work-list-heading { display: flex; align-items: center; gap: 6px; padding: 12px 12px 12px 16px; transition: padding-bottom .18s ease; }
 .ent-work-list-top.filters-open .ent-work-list-heading { padding-bottom: 6px; }
@@ -194,10 +208,11 @@
 @media (hover: none) { .ent-work-row-menu { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
   .ent-work-hub .ent-spin { animation: none; }
+  .ent-work-list-panel, .ent-work-list-panel > .ent-work-list { transition: none; }
   .ent-work-list-heading, .ent-work-filters-panel, .ent-work-icon.ent-work-filter-toggle, .ent-work-icon.ent-work-filter-toggle svg { transition: none; }
 }
 @media (max-width: 1179px) {
-  .ent-work-list { flex-basis: 280px; }
+  .ent-work-list-panel { --work-list-width: 280px; }
   .ent-work-list-heading { gap: 5px; padding-inline: 12px 10px; }
   .ent-work-excluded { align-items: flex-start; padding-inline: 12px; }
 }

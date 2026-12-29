@@ -23,13 +23,13 @@ before(async () => {
 })
 after(async () => { await browser?.close(); await server?.close() })
 
-async function openPage(t, { detail = false, pagination = false } = {}) {
+async function openPage(t, { detail = false, pagination = false, role = 'ADMIN' } = {}) {
   const page = await browser.newPage()
   t.after(() => page.close())
-  await page.addInitScript(({ pagination }) => {
-    const fixture = window.knowledgeFixture = { calls: [], cancelled: [], pagination, holdUpload: true, releaseUpload: null }
+  await page.addInitScript(({ pagination, role }) => {
+    const fixture = window.knowledgeFixture = { calls: [], cancelled: [], downloads: [], pagination, holdUpload: true, releaseUpload: null }
     const ok = data => ({ success: true, data })
-    const base = { id: 'kb', name: 'Policies', permissions: { canManage: true } }
+    const base = { id: 'kb', name: 'Policies', permissions: { canManage: role === 'ADMIN' } }
     const doc = { id: 'doc', name: 'guide.md', status: 'READY', searchable: true, activeVersion: { id: 'v2', status: 'READY' }, etag: '"revision"' }
     const paged = (request, make) => {
       const pageSize = fixture.pagination ? 5 : 20
@@ -42,7 +42,7 @@ async function openPage(t, { detail = false, pagination = false } = {}) {
       requestKnowledge: async request => {
         fixture.calls.push(request)
         switch (request.action) {
-          case 'list': return ok({ ...paged(request, index => ({ ...base, id: index ? `kb-${index}` : 'kb' })), viewer: { isAdmin: true }, capabilities: {}, limits: {} })
+          case 'list': return ok({ ...paged(request, index => ({ ...base, id: index ? `kb-${index}` : 'kb' })), viewer: { role }, capabilities: { canCreateKnowledgeBase: role === 'ADMIN' }, limits: {} })
           case 'getBase': return ok(base)
           case 'documents': return ok([doc])
           case 'getDocument':
@@ -65,8 +65,9 @@ async function openPage(t, { detail = false, pagination = false } = {}) {
         }
       },
       cancelKnowledgeRequests: async ids => { fixture.cancelled.push(...ids); return { success: true } },
+      downloadKnowledgeDocument: async input => { fixture.downloads.push(input); return { success: true } },
     }
-  }, { pagination })
+  }, { pagination, role })
   await page.route(/\/main\.tsx(?:\?.*)?$/, route => route.fulfill({ contentType: 'text/javascript', body: `${entry}
     import { KnowledgePage } from '/pages/enterprise/knowledge/KnowledgePage.tsx';
     ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(React.StrictMode, null,
@@ -75,6 +76,20 @@ async function openPage(t, { detail = false, pagination = false } = {}) {
   await page.getByRole('button', { name: detail ? '刷新状态' : '新建知识库', exact: true }).waitFor()
   return page
 }
+
+test('shows original download for a SEP ADMIN without an isAdmin field', async t => {
+  const page = await openPage(t, { detail: true })
+  await page.getByRole('button', { name: '下载原件', exact: true }).click()
+  await page.getByRole('status').filter({ hasText: '已保存' }).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.knowledgeFixture.downloads), [{ knowledgeBaseId: 'kb', documentId: 'doc' }])
+})
+
+test('does not show original download to a SEP EMPLOYEE', async t => {
+  const page = await openPage(t, { detail: true, role: 'EMPLOYEE' })
+  await page.getByRole('button', { name: '查看', exact: true }).waitFor()
+  await page.getByRole('button', { name: '取消请求', exact: true }).waitFor({ state: 'hidden' })
+  assert.equal(await page.getByRole('button', { name: '下载原件', exact: true }).count(), 0)
+})
 
 test('global cancellation stops a multi-file upload and ignores the late first receipt', async t => {
   const page = await openPage(t, { detail: true })

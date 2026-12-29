@@ -73,6 +73,7 @@ export const nodeDeliveryProgressSchema = z.object({
   summary: z.string().max(4_000).optional(),
   acceptedRunId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u).optional(),
   pendingSubmission: submissionSchema.optional(),
+  scheduledFilesStartedAt: z.number().int().nonnegative().optional(),
   mediaPhase: z.enum(['waiting-media', 'materializing', 'delivered']).optional(),
   mediaWaitStartedAt: z.number().int().nonnegative().optional(),
   materializeMs: z.number().int().nonnegative().optional(),

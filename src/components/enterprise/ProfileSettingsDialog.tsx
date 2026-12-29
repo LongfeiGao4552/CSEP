@@ -1,5 +1,5 @@
 import * as Dialog from '@radix-ui/react-dialog'
-import { ArrowLeft, Camera, CircleUserRound, Clapperboard, ImagePlus, KeyRound, LogOut, MessageSquareShare, Mic, PanelLeft, RefreshCw, Search, Settings, X } from 'lucide-react'
+import { ArrowLeft, Camera, CircleUserRound, Clapperboard, ImagePlus, KeyRound, LogOut, MessageSquareShare, Mic, Monitor, PanelLeft, RefreshCw, Search, Settings, X } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { PROFILE_IMAGE_MAX_BYTES, PROFILE_IMAGE_SIZE_MESSAGE, type ClientProfile } from '../../shared/profile-wallet-contracts'
 import type { UploadInput } from '../../shared/ipc'
@@ -15,6 +15,7 @@ import { FileStorageSettings } from './FileStorageSettings'
 import { MultimediaSettings } from './MultimediaSettings'
 import { MacWechatShareSettings } from './MacWechatShareSettings'
 import { WindowsWechatShareSettings } from './WindowsWechatShareSettings'
+import { VirtualDesktopSettings } from './VirtualDesktopSettings'
 import { getSettingsPages, type SettingsPageId, type SettingsSectionId } from '../../features/enterprise/settings-catalog'
 import '../../styles/settings.css'
 
@@ -59,12 +60,13 @@ export function ProfileSettingsDialog({
   const displayName = profile?.user.name || userName
   const speechSupported = typeof window !== 'undefined' && typeof window.electronAPI?.getSpeechPermission === 'function'
   const isMac = typeof window !== 'undefined' && window.electronAPI?.platform === 'darwin'
-  const pages = getSettingsPages(canManage, speechSupported)
+  const virtualDesktopSupported = typeof window !== 'undefined' && typeof window.electronAPI?.virtualDesktopCommand === 'function'
+  const pages = getSettingsPages(canManage, speechSupported, '', virtualDesktopSupported)
   const searching = query.trim().length > 0
-  const matches = getSettingsPages(canManage, speechSupported, query)
+  const matches = getSettingsPages(canManage, speechSupported, query, virtualDesktopSupported)
   const currentPage = pages.find(page => page.id === activePage) ?? pages[0]
   const visiblePages = searching ? matches : currentPage ? [currentPage] : []
-  const pageIcons = { general: Settings, account: CircleUserRound, 'account-password': KeyRound, voice: Mic, multimedia: Clapperboard, 'wechat-share': MessageSquareShare }
+  const pageIcons = { general: Settings, account: CircleUserRound, 'account-password': KeyRound, voice: Mic, multimedia: Clapperboard, 'wechat-share': MessageSquareShare, 'virtual-desktop': Monitor }
 
   useEffect(() => setLogoFailed(false), [profile?.enterprise?.logo])
   useEffect(() => { content.current?.scrollTo(0, 0) }, [activePage, query])
@@ -125,6 +127,7 @@ export function ProfileSettingsDialog({
     </div>,
     speech: <SpeechSettings />,
     'wechat-share': isMac ? <MacWechatShareSettings /> : <WindowsWechatShareSettings />,
+    'virtual-desktop': <VirtualDesktopSettings />,
   }
 
   return (

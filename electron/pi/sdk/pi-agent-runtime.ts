@@ -22,7 +22,7 @@ export interface PiAgentSession {
   getSettledResponse?(): { text: string; stopReason?: string }
   getContextCheckpoint?(): string | null
   restoreContextCheckpoint?(checkpoint: string | null): Promise<void>
-  preserveInterruptedTurnInContext?(checkpoint: string | null, partialText?: string): Promise<void>
+  preserveInterruptedTurnInContext?(checkpoint: string | null, partialText?: string, options?: { reason?: 'interrupted' | 'cancelled' }): Promise<void>
   /** turnContext enriches only the outgoing copy and is never appended to the Pi history. */
   prompt(text: string, options?: { images?: readonly { type: 'image'; data: string; mimeType: string }[]; scriptSummary?: { jobId: string }; turnContext?: string; privacyFeedback?: { historyPrefix?: string; inlineAttachmentContext?: string } }): Promise<void>
   abort(): Promise<void>
@@ -41,6 +41,8 @@ export interface McpServerConfig {
   /** Explicit opt-in; server annotations never grant permission. */
   autoApproveTools?: readonly string[]
   timeoutMs?: number
+  /** Custom MCP URL paths can include expanded secret variables. */
+  redactUrlPath?: true
 }
 
 export type PiSessionDiagnostics = Pick<PiAgentSessionConfig, 'runId' | 'taskTitle' | 'tracePhase' | 'nodeTitle' | 'modelTrace' | 'timing' | 'conversationProgress' | 'reportConversationPrivacy'>
@@ -52,6 +54,7 @@ export interface PiAgentSessionConfig {
   browserOwner?: import('./pi-browser-owner').SharedBrowserOwner
   connectorBinding?: import('../../domain/connectors').ConnectorBinding
   scheduledConnectorCatalog?: import('../../../src/shared/scheduled-tasks').ScheduledConnectorCatalog
+  resolveInteractiveConnector?: PiAgentSessionConfig['resolveConnectorBindingFor']
   resolveConnectorBindingFor?: (id: import('../../../src/shared/connectors').ConnectorId, signal?: AbortSignal) => Promise<import('../../domain/connectors').ConnectorBinding | undefined>
   modelTrace?: import('../../domain/model-trace').ModelTraceRecorder
   reportConversationPrivacy?: (status: Partial<import('../../../src/shared/conversation-privacy').ConversationPrivacyStatus>) => void
@@ -107,15 +110,21 @@ export interface PiAgentSessionConfig {
   browserArtifactTaskId?: string
   browserProfileScopeDir?: string
   browserWorkspace?: import('../../domain/browser-workspace').BrowserWorkspaceAgent
+  virtualDesktop?: import('../../domain/virtual-desktop').VirtualDesktopAgent
+  /** True when the host supports local virtual desktop control even if currently toggled off by the user. */
+  virtualDesktopAvailable?: boolean
   employeeProfile?: import('../../domain/employee-profile').EmployeeProfile
   /** Host-owned instructions retained outside compacted conversation history. */
   fixedSystemPrompt?: string
+  preferChineseThinking?: boolean
   arrangementNodeId?: string
   /** Must durably record the attempt before resolving; failures must prevent provider I/O. */
   onModelRequest?: (kind: ModelRequestKind) => Promise<ModelRequestProgress>
   /** Controls prompt text only; request counting, persistence and logs remain enabled. */
   modelRequestAwareness?: boolean
   mcpServers?: readonly McpServerConfig[]
+  customMcp?: import('../../../src/shared/custom-mcp').CustomMcpRuntimeBinding
+  resolveCustomMcp?: () => Promise<PiAgentSessionConfig['customMcp']>
   getAccessToken: () => Promise<string>
   authorizeTool: (request: Pick<import('../../../src/shared/types').ToolAuthorizationRequest, 'toolName' | 'input' | 'registeredTool' | 'summary' | 'toolCallId'>,
     detection?: import('../../domain/browser-handoff').BrowserHandoffDetection) => Promise<boolean>
@@ -142,6 +151,8 @@ export interface PiAgentSessionConfig {
   scriptPublication?: import('../../runtime/scoped-script-jobs').ScriptJobPublication
   summarizeScriptJob?: NonNullable<import('../../runtime/script-job-manager').ScriptJobRequest['summarize']>
   pythonExportStateDir?: string
+  /** App-owned per-task directory used to retain original scheduled files before replacement. */
+  scheduledBackupDirectory?: string
   /** Host-only: no local resource discovery, tools, attachments or disk session recovery. */
   isolatedTextOnly?: boolean
   isolatedImageInput?: boolean

@@ -857,3 +857,40 @@ test('prioritize skips a paused failed entry when idle and succeeds idempotently
     assert.deepEqual(f.started, ['failed-one', 'queued-three'])
   } finally { f.service.stop(); await f.cleanup() }
 })
+
+test('idle enqueue transitions directly to active inside the same lock without exposing a waiting snapshot', async () => {
+  const f = await fixture()
+  try {
+    f.task.status = 'completed'; f.task.activeRunId = null; f.task.lastRunId = 'initial'
+    const sent = await f.enqueue('immediate-clean')
+    assert.equal(sent.queued, false)
+    assert.deepEqual(sent.items, [])
+    assert.equal(sent.paused, false)
+    assert.deepEqual(f.started, ['immediate-clean'])
+  } finally { f.service.stop(); await f.cleanup() }
+})
+
+test('a late settled event for a cancelled run does not re-pause a message enqueued while cleanup was still finishing', async () => {
+  const f = await fixture()
+  let busy = true
+  const service = new ConversationQueueService({ ...f.options, isBusy: () => busy })
+  try {
+    await service.cancel('task', async () => {
+      f.task.lastRunId = 'initial'
+      f.task.activeRunId = null
+      f.task.status = 'paused'
+    })
+    // Enqueue arrives before isBusy clears; settled for the cancelled run arrives afterwards.
+    const sent = await service.enqueue('task', { id: 'after-cancel', prompt: '你好' }, async () => ({}))
+    assert.equal(sent.queued, true)
+    assert.equal(sent.paused, false)
+    assert.deepEqual(f.started, [])
+
+    busy = false
+    await service.settled('task', 'initial')
+    assert.deepEqual(f.started, ['after-cancel'])
+    const view = await service.view('task')
+    assert.equal(view.paused, false)
+    assert.deepEqual(view.items, [])
+  } finally { service.stop(); await f.cleanup() }
+})

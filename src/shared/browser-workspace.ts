@@ -55,6 +55,7 @@ export const browserWorkspaceState = z.object({
   aiRunning: z.boolean().optional(),
   operating: z.boolean().optional(),
   controlRevision: z.number().int().nonnegative().optional(),
+  notice: z.string().max(240).optional(),
   tabs: z.array(z.object({
     id: tabId,
     title: z.string().max(240),

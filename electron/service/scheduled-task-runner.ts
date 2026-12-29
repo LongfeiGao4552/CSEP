@@ -56,7 +56,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
     const target = requested.target ?? legacy?.path
     if (requested.conflict || (target && run.input.localWorkspaceIdentity)) throw new ScheduledPathDeniedError(scheduledGoalDestinationIssue)
     if (!target) return undefined
-    const createOnly = !!requested.target
+    const fromGoal = !!requested.target
     try {
       const full = hasScheduledFullFileAccess(run.input.permissions)
       if (!full && run.input.permissions.preset !== 'workspace-edit') throw new ScheduledPathDeniedError()
@@ -71,8 +71,8 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
         path,
         this.options.runs.userDataDir, full ? undefined : run.input.workDir,
       )
-      if (!createOnly && destination.identity !== legacy?.identity) throw new ScheduledPathDeniedError()
-      return { destination, createOnly, filename: requested.filename }
+      if (!fromGoal && destination.identity !== legacy?.identity) throw new ScheduledPathDeniedError()
+      return { destination, fromGoal, filename: requested.filename }
     } catch { throw new ScheduledPathDeniedError(scheduledGoalDestinationIssue) }
   }
   private scope(): TaskOwnerScope { const scope = this.options.scope.currentScope(); if (!scope) throw new AppError('AUTH_REQUIRED'); return scope }
@@ -112,7 +112,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
     const publication = await this.publicationTarget(run)
     if (!arrangement?.source && requestsRestrictedWindowsSchedulePath(run.input.permissions, goal)) throw new ScheduledPathDeniedError()
     const destination = publication?.destination
-    const goalPublication = publication?.createOnly ?? false
+    const goalPublication = publication?.fromGoal ?? false
     guard()
     if (!localIdentity && missingScheduledConnectors(run.input.goal, run.plan, run.connectorCatalog).length) {
       throw new ScheduledConnectorError('authorization-changed')
@@ -158,7 +158,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
     const range = run.resolvedDataRange
     if (run.input.dataRange && !range) throw new AppError('INVALID_STATE', { message: '本次数据范围尚未确定。' })
     const dataContext = range ? `\n【客户端已确定的数据范围】${localTime.format(range.from)} 至 ${localTime.format(range.until)}（含起点，不含终点）。UTC：${new Date(range.from).toISOString()} 至 ${new Date(range.until).toISOString()}。执行此数据范围时使用上述起止时间，不从规划文字、原计划时间或当前时钟重新推算，也不因无结果扩大或回溯范围。\n` : '\n'
-    const publicationContext = goalPublication ? '\n【本次交付位置】客户端已确认会话指定的最终目录。先在本次工作目录生成全部文件并按相对路径提交验收；通过后客户端发布且不覆盖同名文件。无需探测、写入最终目录或等待发布回执再提交。旧计划中任何要求工作节点先检查最终目录或等发布的指令以此为准。' : ''
+    const publicationContext = destination ? '\n【本次交付位置】客户端已确认最终目录。先在本次工作目录生成全部文件并按相对路径提交验收；通过后客户端备份同名文件再发布。无需探测、写入最终目录或等待发布回执再提交。旧计划中任何要求工作节点先检查最终目录或等发布的指令以此为准。' : ''
     const context = `\n【本次执行上下文】\n原计划时间（UTC）：${new Date(run.scheduledAt).toISOString()}\n时区：${run.input.timezone}\n原计划当地时间：${localTime.format(run.scheduledAt)}\n本次启动基准（UTC）：${new Date(startedAt).toISOString()}\n${dateRule}用户明确指定的固定数据日期或实际启动时间口径不变。${dataContext}${externalContext}缺少必要输入时明确报告，不编造，不重复已完成操作。${publicationContext}`
     const workNodes = resolveScheduledDeliveryNodes(arrangement
       ? (template?.nodes ?? arrangement.nodes).map(node => ({ ...structuredClone(node), skillIds: [], instruction: node.instruction + context,
@@ -177,7 +177,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
       throw new ScheduledPathDeniedError(scheduledGoalFilenameIssue)
     }
     const directory = await this.options.storage.prepareWorkspace(run.input.workDir, run.id)
-    await checkScheduledOutputPaths(directory, plannedPaths, destination, guard, goalPublication)
+    await checkScheduledOutputPaths(directory, plannedPaths, destination, guard)
     guard()
     const primarySubscriptionId = nodes[0]!.subscriptionId
     const task = await this.options.tasks.createTask(run.input.name, goal, directory, general ? null : primarySubscriptionId,
@@ -305,7 +305,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
       catch (error) { return { state: 'failed', error: classifyScheduledError(error) } }
       this.guard(scope)
       const destination = publication?.destination
-      const goalPublication = publication?.createOnly ?? false
+      const goalPublication = publication?.fromGoal ?? false
       if (goalPublication) {
         const origin = (await this.options.workPlans.get(scope, task.id))?.scheduledOrigin
         this.guard(scope)
@@ -330,7 +330,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
         }
         try {
           if (!task.workDir) throw new Error('Missing scheduled workspace.')
-          await publishScheduledOutputs({ destination, workspace: task.workDir, createOnly: goalPublication,
+          await publishScheduledOutputs({ destination, workspace: task.workDir,
             taskDirectory: this.options.runs.getPaths(scope, task.id, run.id).taskDir,
             occurrenceId: run.id,
             files,

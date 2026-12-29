@@ -1,9 +1,9 @@
 import { constants, realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
-import { basename, join, matchesGlob, relative, resolve } from 'node:path'
+import { basename, join, matchesGlob, relative } from 'node:path'
 import type { PiReadSdk } from './pi-coding-agent-adapter'
-import { externalFileCandidate, isManagedReadException, isMissingScheduledWorkspacePath, managedFilePath } from '../../../pi-extension/guard'
+import { isMissingScheduledWorkspacePath, managedReadPath } from '../../../pi-extension/guard'
 import type { PiAgentSessionConfig } from './pi-agent-runtime'
 import { decodeToolText } from './pi-text-encoding'
 import { isScheduledSkillAlias, type bindScheduledSkills } from './pi-scheduled-skill-read'
@@ -34,7 +34,7 @@ export function managedReadTools(sdk: PiReadSdk, config: PiAgentSessionConfig, r
     ? { ...basePolicy, deniedPaths: [...basePolicy.deniedPaths, ...basePolicy.protectedAttachmentPaths] }
     : basePolicy
   function checked(input: string) {
-    const path = managedFilePath(input, policy)
+    const path = managedReadPath(input, policy, 'entry')
     if (path) return path
     throw new Error('File access denied by task policy.')
   }
@@ -44,7 +44,7 @@ export function managedReadTools(sdk: PiReadSdk, config: PiAgentSessionConfig, r
     while (pending.length && scanned++ < 4096) {
       signal?.throwIfAborted()
       const candidate = pending.pop()!
-      if (!managedFilePath(candidate, policy)) continue
+      if (!managedReadPath(candidate, policy, 'entry')) continue
       try {
         const info = await lstat(candidate)
         if (info.isDirectory()) {
@@ -80,27 +80,23 @@ export function managedReadTools(sdk: PiReadSdk, config: PiAgentSessionConfig, r
       const tool = createReadToolDefinition(cwd, { operations: { access: async () => {}, readFile: async () => bytes } })
       return tool.execute(id, input, signal, onUpdate, ctx)
     }
-    const exception = isManagedReadException(input.path, policy)
-    const outside = !exception && externalFileCandidate(input.path, policy)
     signal?.throwIfAborted()
-    const readPolicy = outside ? { ...policy, fileAccess: 'local' as const } : policy
     const checkedRead = () => {
-      const path = managedFilePath(input.path, readPolicy)
+      const path = managedReadPath(input.path, policy, 'file')
       if (path) return path
-      if (exception && isManagedReadException(input.path, policy)) return resolve(cwd, input.path)
       if (isMissingScheduledWorkspacePath(input.path, policy)) throw new Error('File not found in the task workspace.')
       throw new Error('File access denied by task policy.')
     }
     const path = checkedRead()
     const tool = createReadToolDefinition(cwd, { operations: {
       access: async () => { checkedRead() },
-      readFile: async () => readManagedFileContents(checkedRead(), 24 * 1024 * 1024, !!outside),
+      readFile: async () => readManagedFileContents(checkedRead(), 24 * 1024 * 1024, true),
     } })
     return tool.execute(id, { ...input, path }, signal, onUpdate, ctx)
   } }), defineTool(createLsToolDefinition(cwd, { operations: {
-    exists: path => !!managedFilePath(path, policy),
+    exists: path => !!managedReadPath(path, policy, 'entry'),
     stat: path => lstat(checked(path)),
-    async readdir(path) { return (await readdir(checked(path))).filter(name => managedFilePath(join(path, name), policy)) },
+    async readdir(path) { return (await readdir(checked(path))).filter(name => managedReadPath(join(path, name), policy, 'entry')) },
   } })), defineTool({ ...find, async execute(_id, input, signal) {
     const path = checked(input.path ?? cwd)
     const results: string[] = []
@@ -117,7 +113,7 @@ export function managedReadTools(sdk: PiReadSdk, config: PiAgentSessionConfig, r
     let searched = 0
     for await (const file of walk(path, input.glob ?? '*', signal)) {
       if (searched++ >= 256) break
-      const bytes = await readManagedFileContents(checked(file), 512 * 1024).catch(() => null)
+      const bytes = await readManagedFileContents(checked(file), 512 * 1024, true).catch(() => null)
       if (!bytes || bytes.includes(0)) continue
       const lines = decodeToolText(bytes).split(/\r?\n/)
       for (let index = 0; index < lines.length; index++) {

@@ -29,4 +29,6 @@ test('global search matches section keywords, category names and normalized mult
   deepEqual(getSettingsPages(true, true, '没有这项设置'), [])
   deepEqual(getSettingsPages(false, false, '视频 参数').map(page => page.id), ['multimedia'])
   deepEqual(getSettingsPages(false, false, '参考图').flatMap(page => page.sections.map(section => section.id)), ['multimedia'])
+  deepEqual(getSettingsPages(false, false, '虚拟桌面', false), [])
+  deepEqual(getSettingsPages(false, false, '虚拟桌面', true).flatMap(page => page.sections.map(section => section.id)), ['virtual-desktop'])
 })

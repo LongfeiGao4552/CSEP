@@ -2,11 +2,12 @@ import { useEffect, useRef } from 'react'
 import { z } from 'zod'
 import { useFeedback } from './feedback/FeedbackProvider'
 import { approvalBrowserOrigin, CAD_BUILD_TOOL_NAME, isBrowserHandoffRequest, isDetectedBrowserHandoff, isFileWriteApproval, NATIVE_FIXTURE_EXTERNAL_WRITE, nativeFixtureExternalWriteSchema, OFFICE_TOOL_NAME, toolApprovalSummaryMessage, toolApprovalTimeoutMs } from '../shared/tool-approval'
+import { fileWriteConfirmation } from '../features/enterprise/file-write-confirmation'
 import type { ToolAuthorizationRequest } from '../shared/types'
 import { CREATE_SCHEDULED_TASK_TOOL } from '../shared/scheduled-creation'
 import type { FeedbackConfirmation } from '../shared/feedback-controller'
 import { SCHEDULE_MANAGEMENT_TOOLS, SCHEDULE_READ_TOOLS } from '../shared/scheduled-management'
-import { ORIGINAL_DOCUMENT_REPLACE_TOOL, RUN_PYTHON_TOOL } from '../shared/python-tool'
+import { RUN_PYTHON_TOOL } from '../shared/python-tool'
 import { CONVERSATION_VIDEO_SUBMIT, CONVERSATION_VIDEO_UPLOAD } from '../shared/conversation-video-approval'
 import { MEDIA_QUOTE_CONFIRMATION, mediaQuoteConfirmation, quotePrompt } from '../shared/media-quote-confirmation'
 
@@ -18,36 +19,14 @@ interface Props {
   onDeny: (reason?: string) => void
 }
 
-const approvalPath = z.string().min(1).regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u)
-const fileSize = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
-const saveFileApproval = z.object({ path: approvalPath, before: z.null().optional(), newFileBytes: fileSize.optional() }).strict()
-const textFileApproval = z.object({ path: approvalPath, before: z.string().nullable(), after: z.string() }).strict()
-const newBinaryFileApproval = z.object({ path: approvalPath, before: z.null(), newFileBytes: fileSize }).strict()
-const replaceFileApproval = z.object({ path: approvalPath, backup: approvalPath, purpose: z.string().max(240), beforeBytes: fileSize, afterBytes: fileSize }).strict()
-const formatFileSize = new Intl.NumberFormat('zh-CN', { style: 'unit', unit: 'byte' })
-
 function fileWritePrompt(request: ToolApprovalRequest): Pick<FeedbackConfirmation, 'title' | 'message' | 'cancelLabel' | 'actionLabel' | 'review'> | undefined {
-  const buttons = { cancelLabel: '拒绝', actionLabel: '仅允许本次' }
-  if (request.toolName === 'file_save_as') {
-    const { data } = saveFileApproval.safeParse(request.input)
-    if (!data) return
-    return { ...buttons, title: '允许保存到指定位置？', actionLabel: '保存到此处',
-      message: `目标文件：\n${data.path}${data.newFileBytes === undefined ? '' : `\n\n文件大小：${formatFileSize.format(data.newFileBytes)}`}\n\n仅允许本次保存。` }
-  }
-  if (request.toolName === ORIGINAL_DOCUMENT_REPLACE_TOOL) {
-    const { data } = replaceFileApproval.safeParse(request.input)
-    if (!data) return
-    return { ...buttons, title: '允许替换本地原件？', actionLabel: '备份并替换',
-      message: `原件：\n${data.path}\n\n改动：${data.purpose}\n文件大小：${formatFileSize.format(data.beforeBytes)} → ${formatFileSize.format(data.afterBytes)}\n\n备份位置：\n${data.backup}\n\n仅批准本次替换。` }
-  }
-  const binary = newBinaryFileApproval.safeParse(request.input)
-  if (binary.success) return { ...buttons, title: '允许新建文件？',
-    message: `目标文件：\n${binary.data.path}\n\n文件大小：${formatFileSize.format(binary.data.newFileBytes)}\n\n仅允许本次写入。` }
-  const { data } = textFileApproval.safeParse(request.input)
-  if (!data) return
-  return { ...buttons, title: data.before === null ? '允许新建文件？' : '允许修改文件？', message: '仅允许本次写入，不改变本轮访问权限。',
-    review: { factsTitle: '文件位置', facts: [{ label: '目标文件', value: data.path }], detailsTitle: '查看改动',
-      sections: [{ title: '修改前', text: data.before ?? '文件尚不存在' }, { title: '修改后', text: data.after }] } }
+  const confirmation = fileWriteConfirmation(request)
+  if (!confirmation) return
+  const { title, actionLabel, message, facts, text } = confirmation
+  const buttons = { cancelLabel: '拒绝', actionLabel }
+  if (!text) return { ...buttons, title, message: [...facts.map(({ label, value }) => `${label}：\n${value}`), message].join('\n\n') }
+  return { ...buttons, title, message, review: { factsTitle: '文件位置', facts, detailsTitle: '查看改动',
+    sections: [{ title: '修改前', text: text.before ?? '文件尚不存在' }, { title: '修改后', text: text.after }] } }
 }
 
 const mediaSeconds = z.number().min(0).max(86400)

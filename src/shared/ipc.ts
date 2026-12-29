@@ -289,6 +289,10 @@ export interface SwitchConversationModelInput {
   modelId: string
 }
 
+export type SwitchConversationPermissionInput = { taskId: string } & (
+  { preset: 'read-only' | 'workspace-edit' } | { preset: 'full-local'; approveFullFileAccess: true }
+)
+
 export interface RetryTaskInput {
   taskId: string
   nodeId?: string
@@ -354,6 +358,14 @@ export interface ElectronAPI {
   browserWorkspaceCommand?(input: import('./browser-workspace').BrowserWorkspaceCommand): Promise<IpcCommandResult & { data?: import('./browser-workspace').BrowserWorkspaceState }>
   browserWorkspaceViewport?(input: import('./browser-workspace').BrowserWorkspaceViewport): void
   onBrowserWorkspaceChanged?(callback: (taskId: string) => void): () => void
+  manageCustomMcp(input: import('./custom-mcp').CustomMcpAction): Promise<{
+    success: boolean
+    data?: import('./custom-mcp').CustomMcpSummary[]
+    configuration?: import('./custom-mcp').CustomMcpEditSnapshot
+    error?: IpcError
+  }>
+  virtualDesktopCommand?(input: import('./virtual-desktop').VirtualDesktopCommand): Promise<IpcCommandResult & { data?: import('./virtual-desktop').VirtualDesktopCommandResponse }>
+  onVirtualDesktopChanged?(callback: (state: import('./virtual-desktop').VirtualDesktopState) => void): () => void
   getConnectorState(id: import('./connectors').ConnectorId): Promise<{ success: boolean; data?: import('./connectors').ConnectorState; error?: IpcError }>
   getWechatState(): Promise<IpcCommandResult & { data?: WechatConnectorState }>
   configureWechatWorkspace(taskId: string, enable: boolean): Promise<IpcCommandResult & { data?: WechatConnectorState }>
@@ -530,6 +542,7 @@ export interface ElectronAPI {
   conversationQueue: (input: import('./conversation-queue').ConversationQueueInput) => Promise<IpcCommandResult & { queue?: import('./conversation-queue').ConversationQueueView }>
   switchConversationEmployee: (input: SwitchConversationEmployeeInput) => Promise<IpcCommandResult & { plan?: ArrangementPlanSnapshot }>
   switchConversationModel: (input: SwitchConversationModelInput) => Promise<IpcCommandResult & { plan?: ArrangementPlanSnapshot }>
+  switchConversationPermission: (input: SwitchConversationPermissionInput) => Promise<IpcCommandResult & { plan?: ArrangementPlanSnapshot }>
   getTaskMessages: (taskId: string) => Promise<TaskMessagesResult>
   retryTask: (input: string | RetryTaskInput) => Promise<IpcCommandResult>
   rerunTask: (input: { taskId: string; requestId: string; inputStrategy?: 'current' | 'snapshot' }) => Promise<({ success: true } & RerunTaskOutcome) | { success: false; error: IpcError }>

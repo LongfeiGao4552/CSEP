@@ -12,7 +12,7 @@
 import { randomUUID } from 'node:crypto'
 import type { ToolAuthorizationRequest } from '../../src/shared/types'
 import type { ToolApprovalResponse } from '../../src/shared/ipc'
-import { isDetectedBrowserHandoff, isEmbeddedBrowserHandoff, NATIVE_FIXTURE_EXTERNAL_WRITE, toolApprovalTimeoutMs } from '../../src/shared/tool-approval'
+import { CONNECT_TASK_CONNECTOR, isTaskConnectorRequest, isDetectedBrowserHandoff, isEmbeddedBrowserHandoff, NATIVE_FIXTURE_EXTERNAL_WRITE, toolApprovalTimeoutMs } from '../../src/shared/tool-approval'
 import { MAIL_ASSISTANT_TOOL } from '../../src/shared/mail-assistant'
 import { LOCAL_MEDIA_TOOL } from '../../src/shared/local-media-progress'
 import { MEDIA_QUOTE_CONFIRMATION } from '../../src/shared/media-quote-confirmation'
@@ -80,6 +80,9 @@ export class ToolApprovals {
   requestTaskTool(input: ApprovalInput, detection?: BrowserHandoffDetection, unattended = false,
     confirm?: (input: ApprovalInput) => Promise<boolean>, signal?: AbortSignal, context?: 'discussion'): Promise<boolean> {
     if (signal?.aborted) return Promise.resolve(false)
+    if (input.toolName === CONNECT_TASK_CONNECTOR) {
+      return unattended || !isTaskConnectorRequest(input) ? Promise.resolve(false) : this.request(input, undefined, signal)
+    }
     if (input.toolName === NATIVE_FIXTURE_EXTERNAL_WRITE || input.toolName === MEDIA_QUOTE_CONFIRMATION) return Promise.resolve(false)
     // The discussion adapter has already allowed verified connector reads.
     if (context === 'discussion' && input.registeredTool) return this.request(input, detection, signal)

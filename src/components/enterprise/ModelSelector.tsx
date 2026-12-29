@@ -1,4 +1,4 @@
-import { Check, ChevronUp, Search, X } from 'lucide-react'
+import { Check, ChevronUp, Cpu, Search, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useAnchoredPopover } from './use-anchored-popover'
@@ -12,11 +12,12 @@ interface Props {
   title: string
   allowEmpty: boolean
   disabled?: boolean
+  showCompactIcon?: boolean
   portalWithinControl?: boolean
   onChange: (modelId: string) => void
 }
 
-export function ModelSelector({ models, value, title, allowEmpty, disabled = false, portalWithinControl = false, onChange }: Props) {
+export function ModelSelector({ models, value, title, allowEmpty, disabled = false, showCompactIcon = false, portalWithinControl = false, onChange }: Props) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const { root, popover, position } = useAnchoredPopover(open, setOpen, true)
@@ -57,6 +58,7 @@ export function ModelSelector({ models, value, title, allowEmpty, disabled = fal
     <button type="button" className="ent-model-trigger" role="combobox" aria-label="模型" aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? listId : undefined} disabled={disabled || !models.length}
       onClick={() => { setQuery(''); setOpen(current => !current) }}
       onKeyDown={event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); setQuery(''); setOpen(true) } }}>
+      {showCompactIcon ? <Cpu className="ent-model-compact-icon" size={15} aria-hidden /> : null}
       <span>{value ? selected?.displayName ?? value : '模型'}</span>
       {selectedBilling ? <small className={selected?.isFree === true ? 'ent-model-current-billing is-free' : 'ent-model-current-billing'} title={selectedBilling}>{selectedBilling}</small> : null}
       <ChevronUp size={13} aria-hidden className={open ? '' : 'down'} />
