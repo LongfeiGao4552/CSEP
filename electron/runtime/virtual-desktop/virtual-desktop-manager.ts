@@ -27,6 +27,7 @@ import {
 import {
   VirtualDesktopBlockedError,
   VirtualDesktopBusyError,
+  VirtualDesktopChildSessionsDisabledError,
   VirtualDesktopCredentialRequiredError,
   VirtualDesktopStopped,
   type VirtualDesktopAgent,
@@ -637,7 +638,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       this.notify()
       try {
         const credential = await this.options.settings.readCredential()
-        const info = await this.options.driver.start({
+        const startDriver = () => this.options.driver.start({
           width: this.config.width,
           height: this.config.height,
           mode,
@@ -647,6 +648,42 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           credential,
           blockedApps: this.config.blockedApps,
         }, signal)
+        let info: { width: number; height: number; transport: string }
+        try {
+          info = await startDriver()
+        } catch (startError) {
+          if (
+            startError instanceof VirtualDesktopChildSessionsDisabledError &&
+            this.options.driver.enableWindowsChildSessions
+          ) {
+            if (this.sessionGeneration !== gen) throw new VirtualDesktopStopped()
+            signal?.throwIfAborted()
+            this.currentActivity = '正在启用 Windows 本地子会话，请在系统弹窗中确认授权'
+            this.notify()
+            let enableDiag: VirtualDesktopDiagnostics
+            try {
+              enableDiag = await this.options.driver.enableWindowsChildSessions()
+            } catch (enableError) {
+              if (this.sessionGeneration !== gen || signal?.aborted) throw enableError
+              const errMsg = enableError instanceof Error ? enableError.message : '启用 Windows 本地子会话失败，请重试。'
+              await this.disableLegacyChildSessionConfig(errMsg)
+              throw enableError
+            }
+            if (this.sessionGeneration !== gen) throw new VirtualDesktopStopped()
+            signal?.throwIfAborted()
+            this.diagnostics = enableDiag
+            if (enableDiag.childSessionsEnabled !== true) {
+              const msg = '尚未完成管理员授权，Windows 本地子会话未启用；请前往「设置 → 电脑操控」重新打开开关并确认系统授权。'
+              await this.disableLegacyChildSessionConfig(msg)
+              throw new VirtualDesktopChildSessionsDisabledError(msg)
+            }
+            this.currentActivity = 'Windows 本地子会话已启用，正在连接虚拟桌面'
+            this.notify()
+            info = await startDriver()
+          } else {
+            throw startError
+          }
+        }
         if (this.sessionGeneration !== gen) {
           try { await this.options.driver.stop() } catch { /* ignore */ }
           throw new VirtualDesktopStopped()
@@ -697,6 +734,13 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           log.info('virtual desktop credential required', { mode, isMicrosoftAccount: error.isMicrosoftAccount })
           throw error
         }
+        if (!this.config.enabled) {
+          log.warn('virtual desktop disabled after child session enable did not complete', {
+            mode,
+            cause: describeError(error),
+          })
+          throw error
+        }
         this.authPrompt = null
         this.status = 'error'
         this.currentActivity = null
@@ -712,6 +756,26 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     })
     this.starting = tracked
     await tracked
+  }
+
+  private async disableLegacyChildSessionConfig(message: string): Promise<void> {
+    const nextConfig: VirtualDesktopConfig = {
+      ...this.config,
+      enabled: false,
+    }
+    try {
+      await this.options.settings.writeConfig(nextConfig)
+    } catch (writeErr) {
+      log.warn('failed to persist disabled state after child session check', { cause: describeError(writeErr) })
+    }
+    this.config = nextConfig
+    this.authPrompt = null
+    this.activeTaskId = null
+    this.activeTurnAbort = null
+    this.status = 'disabled'
+    this.currentActivity = null
+    this.errorMessage = redactText(message, 360)
+    this.notify()
   }
 
   private async refreshFrame(signal?: AbortSignal): Promise<VirtualDesktopFrame> {

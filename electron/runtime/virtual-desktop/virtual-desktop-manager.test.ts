@@ -15,6 +15,7 @@ import { trackToolProgress } from '../arrangement-tool-progress'
 import {
   VirtualDesktopBlockedError,
   VirtualDesktopBusyError,
+  VirtualDesktopChildSessionsDisabledError,
   VirtualDesktopCredentialRequiredError,
   VirtualDesktopStopped,
   type VirtualDesktopCaptureOptions,
@@ -874,5 +875,119 @@ describe('VirtualDesktopManager', () => {
     assert.equal(captureCount, 3)
 
     await manager.stopAll()
+  })
+
+  it('auto-enables Windows child sessions seamlessly for legacy enabled configs and retries connect', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    let childEnabled = false
+    let startCalls = 0
+    let enableCalls = 0
+
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() {
+        return {
+          ready: childEnabled,
+          summary: childEnabled ? 'ready' : 'disabled',
+          childSessionsEnabled: childEnabled,
+          rdpControlAvailable: true,
+          helperCompiled: true,
+        }
+      },
+      async enableWindowsChildSessions() {
+        enableCalls++
+        childEnabled = true
+        return {
+          ready: true,
+          summary: 'ready',
+          childSessionsEnabled: true,
+          rdpControlAvailable: true,
+          helperCompiled: true,
+        }
+      },
+      async start(options) {
+        startCalls++
+        if (!childEnabled) {
+          throw new VirtualDesktopChildSessionsDisabledError('Windows 本地子会话尚未启用。')
+        }
+        return { width: options.width, height: options.height, transport: 'in-session-pipe' }
+      },
+      async captureFrame() {
+        return { width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.from('ok').toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction() {},
+      async stop() {},
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-legacy-ok', abort.signal)
+    assert.ok(agent)
+
+    const shot = await agent.screenshot()
+    assert.equal(enableCalls, 1)
+    assert.equal(startCalls, 2)
+    assert.equal(shot.state.enabled, true)
+    assert.equal(shot.state.status, 'running')
+    assert.equal(shot.state.diagnostics?.childSessionsEnabled, true)
+
+    await manager.stopAll()
+  })
+
+  it('resets legacy enabled config to disabled when chat-time child session elevation is cancelled', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    let startCalls = 0
+    let enableCalls = 0
+
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() {
+        return {
+          ready: false,
+          summary: 'disabled',
+          childSessionsEnabled: false,
+          rdpControlAvailable: true,
+          helperCompiled: true,
+        }
+      },
+      async enableWindowsChildSessions() {
+        enableCalls++
+        return {
+          ready: false,
+          summary: 'disabled',
+          childSessionsEnabled: false,
+          rdpControlAvailable: true,
+          helperCompiled: true,
+        }
+      },
+      async start() {
+        startCalls++
+        throw new VirtualDesktopChildSessionsDisabledError('Windows 本地子会话尚未启用。')
+      },
+      async captureFrame() {
+        return { width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.from('ok').toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction() {},
+      async stop() {},
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-legacy-cancel', abort.signal)
+    assert.ok(agent)
+
+    await assert.rejects(
+      () => agent.screenshot(),
+      /管理员授权/u,
+    )
+    assert.equal(enableCalls, 1)
+    assert.equal(startCalls, 1)
+
+    const state = await manager.getState()
+    assert.equal(state.enabled, false)
+    assert.equal(state.status, 'disabled')
+    assert.equal(state.activeTaskId, null)
+    const persisted = await settings.read()
+    assert.equal(persisted.config.enabled, false)
   })
 })

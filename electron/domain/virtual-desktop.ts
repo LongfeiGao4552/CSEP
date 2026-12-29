@@ -46,6 +46,13 @@ export class VirtualDesktopCredentialRequiredError extends Error {
   }
 }
 
+export class VirtualDesktopChildSessionsDisabledError extends Error {
+  constructor(message = 'Windows 本地子会话尚未启用。') {
+    super(message)
+    this.name = 'VirtualDesktopChildSessionsDisabledError'
+  }
+}
+
 export interface VirtualDesktopDriverStartOptions {
   width: number
   height: number

@@ -16,6 +16,7 @@ import {
   type VirtualDesktopUiSnapshot,
 } from '../../../src/shared/virtual-desktop'
 import {
+  VirtualDesktopChildSessionsDisabledError,
   VirtualDesktopCredentialRequiredError,
   type VirtualDesktopCaptureOptions,
   type VirtualDesktopCapturedFrame,
@@ -343,7 +344,9 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
                 accountName: typeof msg.accountName === 'string' ? msg.accountName : '',
                 isMicrosoftAccount: msg.isMicrosoftAccount === true,
               })
-            : new Error(errMsg)
+            : msg.code === 'CHILD_SESSIONS_DISABLED'
+              ? new VirtualDesktopChildSessionsDisabledError(errMsg)
+              : new Error(errMsg)
           if (!settled) {
             settled = true
             clearTimeout(timer)

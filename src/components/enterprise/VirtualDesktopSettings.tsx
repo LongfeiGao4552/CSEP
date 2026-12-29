@@ -1,8 +1,10 @@
-import { CheckCircle2, Info, KeyRound, Laptop, Monitor, Play, Plus, RefreshCw, Square, Wrench, X } from 'lucide-react'
+import { CheckCircle2, Info, KeyRound, Laptop, Monitor, Play, Plus, RefreshCw, Square, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   describeVirtualDesktopProbeFeedback,
   formatProbeTime,
+  reconcileLegacyWindowsVirtualDesktopState,
+  toggleVirtualDesktopEnabled,
   type VirtualDesktopProbeFeedback,
 } from '../../features/enterprise/virtual-desktop-probe-feedback'
 import type { VirtualDesktopMacMode, VirtualDesktopState } from '../../shared/virtual-desktop'
@@ -43,6 +45,7 @@ export function VirtualDesktopSettings() {
   const api = typeof window !== 'undefined' ? window.electronAPI : undefined
   const [state, setState] = useState<VirtualDesktopState | null>(null)
   const [busy, setBusy] = useState(false)
+  const [togglingStatus, setTogglingStatus] = useState<string | null>(null)
   const [probing, setProbing] = useState(false)
   const [probeFeedback, setProbeFeedback] = useState<(VirtualDesktopProbeFeedback & { seq: number; time: string }) | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -106,7 +109,17 @@ export function VirtualDesktopSettings() {
       if (!mountedRef.current) return
       if (res.success && res.data?.state) {
         syncFields(res.data.state)
-        const feedback = describeVirtualDesktopProbeFeedback(res.data.state)
+        const reconciled = await reconcileLegacyWindowsVirtualDesktopState({
+          currentState: res.data.state,
+          invoke: input => api.virtualDesktopCommand!(input),
+          onState: next => {
+            if (mountedRef.current) syncFields(next)
+          },
+        })
+        if (!mountedRef.current) return
+        const feedback = reconciled.reconciled && reconciled.feedback
+          ? reconciled.feedback
+          : describeVirtualDesktopProbeFeedback(res.data.state)
         probeSeqRef.current += 1
         setProbeFeedback({
           ...feedback,
@@ -126,13 +139,40 @@ export function VirtualDesktopSettings() {
 
   useEffect(() => {
     if (!api?.virtualDesktopCommand) return
-    void runCommand({ action: 'state' }).then(loaded => {
-      if (loaded && loaded.supported && loaded.enabled && !loaded.diagnostics) {
-        void runCommand({ action: 'probe' }, true)
+    let cancelled = false
+    const reconcileIfNeeded = async (candidate: VirtualDesktopState) => {
+      const reconciled = await reconcileLegacyWindowsVirtualDesktopState({
+        currentState: candidate,
+        invoke: input => api.virtualDesktopCommand!(input),
+        onState: next => {
+          if (!cancelled && mountedRef.current) syncFields(next)
+        },
+      })
+      if (!cancelled && mountedRef.current && reconciled.reconciled && reconciled.feedback) {
+        probeSeqRef.current += 1
+        setProbeFeedback({
+          ...reconciled.feedback,
+          seq: probeSeqRef.current,
+          time: formatProbeTime(new Date()),
+        })
       }
+    }
+    void runCommand({ action: 'state' }).then(async loaded => {
+      if (cancelled || !loaded || !loaded.supported || !loaded.enabled) return
+      if (!loaded.diagnostics) {
+        const probed = await runCommand({ action: 'probe' }, true)
+        if (!cancelled && probed) {
+          await reconcileIfNeeded(probed)
+        }
+        return
+      }
+      await reconcileIfNeeded(loaded)
     })
     const off = api.onVirtualDesktopChanged?.(next => syncFields(next))
-    return () => { off?.() }
+    return () => {
+      cancelled = true
+      off?.()
+    }
   }, [api, runCommand, syncFields])
 
   useEffect(() => {
@@ -170,10 +210,38 @@ export function VirtualDesktopSettings() {
   }
 
   const handleToggleEnabled = async (nextEnabled: boolean) => {
-    if (!nextEnabled) setProbeFeedback(null)
-    const updated = await runCommand({ action: 'configure', config: { enabled: nextEnabled } })
-    if (updated && nextEnabled && !updated.diagnostics) {
-      await runCommand({ action: 'probe' }, true)
+    if (!api?.virtualDesktopCommand) return
+    setBusy(true)
+    setError(null)
+    setProbeFeedback(null)
+    try {
+      const result = await toggleVirtualDesktopEnabled({
+        nextEnabled,
+        currentState: state,
+        invoke: input => api.virtualDesktopCommand!(input),
+        onProgress: status => {
+          if (mountedRef.current) setTogglingStatus(status)
+        },
+        onState: next => {
+          if (mountedRef.current) syncFields(next)
+        },
+      })
+      if (!mountedRef.current) return
+      if (result.error) {
+        setError(result.error)
+      } else if (result.feedback) {
+        probeSeqRef.current += 1
+        setProbeFeedback({
+          ...result.feedback,
+          seq: probeSeqRef.current,
+          time: formatProbeTime(new Date()),
+        })
+      }
+    } finally {
+      if (mountedRef.current) {
+        setTogglingStatus(null)
+        setBusy(false)
+      }
     }
   }
 
@@ -249,6 +317,8 @@ export function VirtualDesktopSettings() {
             <div className="ent-vd-wb-meta">
               {!state ? (
                 <span>正在读取状态…</span>
+              ) : togglingStatus ? (
+                <span>{togglingStatus}</span>
               ) : !state.enabled ? (
                 <span>未开启</span>
               ) : !state.diagnostics ? (
@@ -260,18 +330,6 @@ export function VirtualDesktopSettings() {
                 </span>
               ) : (
                 <span className="warn">{state.diagnostics.summary}</span>
-              )}
-
-              {state?.enabled && isWin && state.diagnostics?.childSessionsEnabled === false && (
-                <button
-                  type="button"
-                  className="ent-vd-inline-action"
-                  disabled={busy}
-                  onClick={() => void runCommand({ action: 'enableWindowsChildSessions' })}
-                >
-                  <Wrench size={12} aria-hidden />
-                  一键启用子会话
-                </button>
               )}
 
               {state?.enabled && isMac && macMode === 'macos-virtual-display' && state.diagnostics && !envReady && (
@@ -448,7 +506,7 @@ export function VirtualDesktopSettings() {
             <ul className="ent-vd-compat-list">
               <li><strong>系统版本：</strong>Windows 10 / Windows 11（64 位）</li>
               <li><strong>电脑配置：</strong>建议 8 GB 及以上内存（16 GB 运行更流畅）</li>
-              <li><strong>使用说明：</strong>首次使用按页面提示完成一次系统开启；请保持电脑亮屏唤醒，避免与其他电脑操控类软件同时运行</li>
+              <li><strong>使用说明：</strong>首次打开开关时会自动引导开启本地子会话；请保持电脑亮屏唤醒，避免与其他电脑操控类软件同时运行</li>
             </ul>
           </div>
 
