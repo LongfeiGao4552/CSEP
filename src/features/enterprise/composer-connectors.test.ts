@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { composerConnectorNames, requiredConnectors, requiredCustomMcps, withComposerConnector } from './composer-connectors'
+import { composerConnectorNames, customMcpConnectorIntent, requiredConnectors, requiredCustomMcps, withComposerConnector } from './composer-connectors'
 import type { CustomMcpSummary } from '../../shared/custom-mcp'
 import type { ConnectorId } from '../../shared/connectors'
 
@@ -36,4 +36,21 @@ test('explicit conversation requests detect saved disabled custom MCP services',
   assert.deepEqual(requiredCustomMcps('用 Microsoft Learned 查文档', directory), [])
   assert.deepEqual(requiredCustomMcps('用日志库查文档', [...directory, mcp('日志')]), ['日志库'])
   assert.deepEqual(requiredCustomMcps('用 Microsoft Learn 查文档', [...directory, mcp('Microsoft Learn')]), [])
+})
+
+test('explicit composer selection uses the exact custom MCP name', () => {
+  const name = 'GitHub连接器，教程」'
+  const selected = { id: 'custom-github', name }
+  const record = { ...selected, origin: 'https://example.com', enabled: false, tools: [] }
+  const prompt = withComposerConnector('查询文档', selected)
+  assert.equal(prompt, '请使用自定义 MCP「GitHub连接器，教程」」完成以下需求：\n\n查询文档')
+  assert.equal(withComposerConnector('  ', selected), '')
+  assert.equal(customMcpConnectorIntent(prompt), true)
+  assert.deepEqual(requiredConnectors(prompt), [])
+  assert.deepEqual(requiredConnectors(withComposerConnector('请使用钉钉连接器查询日程', selected)), ['dingtalk'])
+  assert.deepEqual(requiredCustomMcps(prompt, [record]), [name])
+  assert.deepEqual(requiredCustomMcps(prompt, [{ ...record, enabled: true }]), [])
+  assert.deepEqual(requiredCustomMcps(withComposerConnector('查询文档', { ...selected, name: 'github' }), [{ ...record, name: 'github' }]), ['github'])
+  assert.deepEqual(requiredCustomMcps(withComposerConnector('查询文档', { ...selected, name: 'team-search' }),
+    [{ ...record, name: 'team-search' }, { ...record, id: 'another', name: 'Team Search' }]), ['team-search'])
 })

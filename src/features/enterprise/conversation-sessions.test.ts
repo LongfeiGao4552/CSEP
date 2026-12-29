@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createConversationSessions } from './conversation-sessions'
+import { withComposerConnector } from './composer-connectors'
 import type { AttachmentImportSession } from '../../shared/attachment-contracts'
 
 test('connector selection stays with its conversation, survives failed sends and is consumed after acceptance', () => {
@@ -15,6 +16,25 @@ test('connector selection stays with its conversation, survives failed sends and
   entry.acceptSend('request')
   assert.equal(entry.connectorId, undefined)
   assert.equal(createConversationSessions(() => {}).get('a').connectorId, undefined)
+})
+
+test('a custom MCP remains in a reopened conversation draft until that message is accepted', () => {
+  const sessions = createConversationSessions(() => {})
+  const original = sessions.get('a')
+  const selected = { id: 'custom-search', name: '团队检索' }
+  original.setConnector(selected)
+  original.setDraft('继续查发布记录')
+  const pendingPrompt = withComposerConnector(original.draft, original.connectorId)
+  const firstMessageId = original.beginSend(pendingPrompt)
+  original.finishSend()
+  assert.equal(sessions.get('b').connectorId, undefined)
+  const reopened = sessions.get('a')
+  assert.deepEqual(reopened.connectorId, selected)
+  assert.equal(withComposerConnector(reopened.draft, reopened.connectorId), '请使用自定义 MCP「团队检索」完成以下需求：\n\n继续查发布记录')
+  assert.equal(reopened.beginSend(pendingPrompt), firstMessageId)
+  reopened.acceptSend(reopened.draft)
+  reopened.finishSend()
+  assert.equal(reopened.connectorId, undefined)
 })
 
 test('work drafts, reading position and attachments are isolated between works and login lifetimes', () => {
