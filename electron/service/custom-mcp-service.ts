@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { MAX_CUSTOM_MCP_SERVERS, customMcpEditDocumentSchema, customMcpNameKey, customMcpOAuthSchema, customMcpServerSchema,
   customMcpSummarySchema, parseCustomMcpConfig, parseCustomMcpJson,
-  type CustomMcpAction, type CustomMcpEditSnapshot, type CustomMcpOAuth, type CustomMcpRuntimeBinding, type CustomMcpSummary } from '../../src/shared/custom-mcp'
+  type ConversationMcpCreatedServer, type CustomMcpAction, type CustomMcpEditSnapshot, type CustomMcpOAuth, type CustomMcpRuntimeBinding, type CustomMcpSummary } from '../../src/shared/custom-mcp'
 import type { ConnectorStore } from '../data/connector-store'
 import type { TaskOwnerScope } from '../data/scope-path'
 import { WriteChain } from '../data/write-chain'
@@ -11,10 +11,18 @@ import { requireScope, type ScopeSource } from './scope-guard'
 
 const recordsSchema = z.array(customMcpSummarySchema.omit({ origin: true }).extend({
   config: customMcpServerSchema, revision: z.uuid(), oauth: customMcpOAuthSchema.optional(), redactUrlPath: z.literal(true).optional(),
+  confirmToolCalls: z.literal(true).optional(),
 })).max(MAX_CUSTOM_MCP_SERVERS)
 type Record = z.infer<typeof recordsSchema>[number]
 type Server = Pick<Record, 'id' | 'config' | 'redactUrlPath'>
-type Inspect = (server: Server, accessToken?: string) => Promise<string[]>
+type Inspect = (server: Server, accessToken?: string, signal?: AbortSignal) => Promise<string[]>
+type ManagementAction = Exclude<CustomMcpAction, { action: 'read-config' }>
+interface ConversationSave {
+  owner: TaskOwnerScope
+  assertActive(): void
+  signal?: AbortSignal
+  created(records: readonly Record[]): void
+}
 interface RegistryConnection {
   inspect(server: Server, signal: AbortSignal, open?: (url: string) => Promise<void>): Promise<{ tools: string[]; oauth?: CustomMcpOAuth }>
   open(url: string): Promise<void>
@@ -86,9 +94,23 @@ export class CustomMcpService {
     }
   }
 
-  async manage(input: Exclude<CustomMcpAction, { action: 'read-config' }>): Promise<CustomMcpSummary[]> {
+  manage(input: ManagementAction): Promise<CustomMcpSummary[]> {
+    return this.applyAction(input)
+  }
+
+  async createFromConversation(owner: TaskOwnerScope, json: string, assertActive: () => void, signal?: AbortSignal): Promise<readonly ConversationMcpCreatedServer[]> {
+    let created: ConversationMcpCreatedServer[] = []
+    await this.applyAction({ action: 'save', json }, {
+      owner, assertActive, signal,
+      created: records => { created = records.map(({ id, name, tools, revision }) => ({ id, name, tools, revision })) },
+    })
+    return created
+  }
+
+  private async applyAction(input: ManagementAction, conversation?: ConversationSave): Promise<CustomMcpSummary[]> {
     const owner = requireScope(this.source)
     const key = ownerKey(owner)
+    if (conversation && key !== ownerKey(conversation.owner)) throw appError('AUTH_REQUIRED')
     if (input.action === 'cancel-registry') {
       const request = this.registryRequests.get(input.requestId)
       if (request?.owner === key) request.controller.abort()
@@ -105,9 +127,13 @@ export class CustomMcpService {
     const requestId = registry?.requestId
     if (requestId && this.registryRequests.has(requestId)) throw appError('CONFLICT')
     const controller = requestId ? new AbortController() : undefined
-    const signal = controller ? AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) : undefined
+    const signal = controller ? AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) : conversation?.signal
     const assertPending = () => {
-      if (signal?.aborted) throw appError('MCP_OAUTH_FAILED', { message: '已取消连接或等待超时。请重新发起连接。' })
+      if (controller && signal?.aborted) throw appError('MCP_OAUTH_FAILED', { message: '已取消连接或等待超时。请重新发起连接。' })
+      if (conversation) {
+        signal?.throwIfAborted()
+        conversation.assertActive()
+      }
       assertCurrent()
     }
     if (requestId && controller) this.registryRequests.set(requestId, { owner: key, controller })
@@ -127,6 +153,9 @@ export class CustomMcpService {
           const parsed = prior && input.editRevision && !registry ? resolveConfigEdit(input.json, prior) : parseCustomMcpConfig(input.json)
           if (!parsed.success) throw appError('INVALID_ARGUMENT', { message: parsed.message })
           const entries = Object.entries(parsed.data.mcpServers)
+          if (conversation && entries.some(([, config]) => config.disabled)) {
+            throw appError('INVALID_ARGUMENT', { message: '在会话中添加的自定义 MCP 须启用。' })
+          }
           if (registry && (entries.length !== 1 || entries[0][1].disabled || !this.registry || !signal)) {
             throw appError('INVALID_ARGUMENT', { message: 'Registry 导入须验证一项可连接的 Streamable HTTP 服务。请重新导入。' })
           }
@@ -147,8 +176,9 @@ export class CustomMcpService {
             const server = { id, config, redactUrlPath: registry ? registry.redactUrlPath : prior?.redactUrlPath }
             const open = registry?.authorize ? (url: string) => { assertPending(); return this.registry!.open(url) } : undefined
             const discovered = registry && this.registry && signal ? await this.registry.inspect(server, signal, open)
-              : await this.inspectEdit(server, enabled, reuseOAuth ? prior : undefined)
-            return { ...server, name, enabled, ...discovered, revision: randomUUID() }
+              : await this.inspectEdit(server, enabled, reuseOAuth ? prior : undefined, conversation?.signal)
+            const confirmToolCalls = conversation ? true : prior?.confirmToolCalls
+            return { ...server, name, enabled, ...discovered, confirmToolCalls, revision: randomUUID() }
           }))
           updated = [...remaining, ...next]
         } else if (input.action === 'toggle' && prior) {
@@ -162,6 +192,7 @@ export class CustomMcpService {
         assertPending()
         try { await this.store.write(owner, updated) }
         catch { throw appError('INVALID_STATE', { message: '无法保存自定义连接器，请检查系统安全存储。' }) }
+        conversation?.created(updated.slice(records.length))
         assertCurrent()
         return summaries(updated)
       })
@@ -175,18 +206,18 @@ export class CustomMcpService {
     }
   }
 
-  private async inspectEdit(server: Server, enabled: boolean, prior?: Record) {
+  private async inspectEdit(server: Server, enabled: boolean, prior?: Record, signal?: AbortSignal) {
     let oauth = prior?.oauth
     if (enabled && prior && oauth && oauthExpired(oauth)) oauth = await this.refreshOAuth(prior, AbortSignal.timeout(8000))
-    return { tools: enabled ? await this.inspectTools(server, oauth?.accessToken) : [], oauth }
+    return { tools: enabled ? await this.inspectTools(server, oauth?.accessToken, signal) : [], oauth }
   }
 
   async binding(owner: TaskOwnerScope): Promise<CustomMcpRuntimeBinding | undefined> {
     const isCurrent = this.scopeGuard(owner)
     if (!isCurrent()) return undefined
     const records = await this.read(owner).catch(() => [])
-    const servers = records.filter(record => record.enabled).map(({ id, name, config, revision, redactUrlPath }) =>
-      ({ id, name, config, revision, redactUrlPath }))
+    const servers = records.filter(record => record.enabled).map(({ id, name, config, revision, redactUrlPath, confirmToolCalls }) =>
+      ({ id, name, config, revision, redactUrlPath, confirmToolCalls }))
     if (!isCurrent() || !records.length) return undefined
     return {
       servers, savedNames: records.map(record => record.name),
@@ -239,9 +270,10 @@ export class CustomMcpService {
     catch { throw appError('INVALID_STATE', { message: '无法读取自定义连接器，请检查系统安全存储。' }) }
   }
 
-  private async inspectTools(server: Server, accessToken?: string): Promise<string[]> {
-    try { return await this.inspect(server, accessToken) }
+  private async inspectTools(server: Server, accessToken?: string, signal?: AbortSignal): Promise<string[]> {
+    try { return await this.inspect(server, accessToken, signal) }
     catch (error) {
+      signal?.throwIfAborted()
       if (accessToken && isAppError(error)) throw error
       throw appError('INVALID_ARGUMENT', { message: '无法获取 MCP 工具，请检查服务地址、请求头和网络。' })
     }

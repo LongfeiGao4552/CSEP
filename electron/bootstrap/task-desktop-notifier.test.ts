@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { TaskStatus, type ClientTask, type ClientTaskStatus, type ToolAuthorizationRequest } from '../../src/shared/types'
+import { defaultVirtualDesktopConfig, type VirtualDesktopState } from '../../src/shared/virtual-desktop'
 import {
   shouldShowDesktopNotification,
   TaskDesktopNotifier,
@@ -88,6 +89,30 @@ function makeApproval(taskId: string, overrides: Partial<ToolAuthorizationReques
     toolName: 'bash',
     input: {},
     timestamp: 10,
+    ...overrides,
+  }
+}
+
+function makeVirtualDesktopState(overrides: Partial<VirtualDesktopState> = {}): VirtualDesktopState {
+  return {
+    supported: true,
+    platform: 'win32',
+    backendMode: 'windows-child-session',
+    enabled: true,
+    status: 'idle',
+    width: 1280,
+    height: 800,
+    activeTaskId: null,
+    currentActivity: null,
+    handoffReason: null,
+    lastCursor: null,
+    frameSequence: 0,
+    hasSavedCredential: false,
+    errorMessage: null,
+    config: { ...defaultVirtualDesktopConfig(), enabled: true },
+    diagnostics: null,
+    authPrompt: null,
+    stream: null,
     ...overrides,
   }
 }
@@ -305,5 +330,82 @@ describe('TaskDesktopNotifier', () => {
     assert.equal(notifications[0]!.closed, true)
     notifier.taskUpdated(makeTask('t-1', TaskStatus.COMPLETED, { title: '后台任务' }))
     assert.equal(notifications.length, 1)
+  })
+
+  it('notifies on virtual desktop password verification and handoff, opens the task, and auto-closes on resume', () => {
+    const { notifier, notifications, openedTaskIds, getFocusedCount } = createHarness()
+    notifier.taskListUpdated([makeTask('t-vd', TaskStatus.RUNNING, { title: '打开浏览器搜索招聘' })])
+
+    // Entering auth_required notifies once and deduplicates repeated identical state pushes.
+    const authState = makeVirtualDesktopState({
+      status: 'auth_required',
+      activeTaskId: 't-vd',
+      authPrompt: {
+        accountName: 'MicrosoftAccount\\user@example.com',
+        isMicrosoftAccount: true,
+        reason: '需要验证密码',
+      },
+    })
+    notifier.virtualDesktopChanged(authState)
+    notifier.virtualDesktopChanged(authState)
+    assert.equal(notifications.length, 1)
+    assert.equal(notifications[0]!.payload.title, '虚拟桌面需要验证登录密码')
+    assert.equal(notifications[0]!.payload.body, '打开浏览器搜索招聘\n请返回应用输入电脑登录密码后继续')
+    assert.doesNotMatch(notifications[0]!.payload.body, /user@example\.com/)
+
+    notifications[0]!.emit('click')
+    assert.deepEqual(openedTaskIds, ['t-vd'])
+
+    // Resuming to starting/running closes any unclicked toast and resets dedupe state.
+    notifier.virtualDesktopChanged(makeVirtualDesktopState({ status: 'running', activeTaskId: 't-vd' }))
+
+    // Entering handoff notifies with redacted reason and closes automatically when resumed.
+    notifier.virtualDesktopChanged(makeVirtualDesktopState({
+      status: 'handoff',
+      activeTaskId: 't-vd',
+      handoffReason: '请扫码登录 Bearer secret-token-999',
+    }))
+    assert.equal(notifications.length, 2)
+    assert.equal(notifications[1]!.payload.title, '虚拟桌面需要人工操作')
+    assert.match(notifications[1]!.payload.body, /请扫码登录 Bearer \[redacted\]/)
+    assert.doesNotMatch(notifications[1]!.payload.body, /secret-token-999/)
+
+    notifier.virtualDesktopChanged(makeVirtualDesktopState({ status: 'running', activeTaskId: 't-vd' }))
+    assert.equal(notifications[1]!.closed, true)
+
+    // Settings test-connection auth_required (without activeTaskId) focuses window on click.
+    notifier.virtualDesktopChanged(makeVirtualDesktopState({
+      platform: 'darwin',
+      backendMode: 'macos-vnc',
+      status: 'auth_required',
+      activeTaskId: null,
+    }))
+    assert.equal(notifications.length, 3)
+    assert.equal(notifications[2]!.payload.title, '虚拟桌面需要验证密码')
+    notifications[2]!.emit('click')
+    assert.equal(getFocusedCount(), 1)
+
+    // Background Windows UAC child-session elevation notifies once, auto-closes when finished, and opens task on click.
+    const elevationState = makeVirtualDesktopState({
+      status: 'starting',
+      activeTaskId: 't-vd',
+      awaitingSystemElevation: true,
+    })
+    notifier.virtualDesktopChanged(elevationState)
+    notifier.virtualDesktopChanged(elevationState)
+    assert.equal(notifications.length, 4)
+    assert.equal(notifications[3]!.payload.title, '虚拟桌面需要系统管理员授权')
+    assert.equal(notifications[3]!.payload.body, '打开浏览器搜索招聘\n请确认 Windows 管理员授权弹窗以启用虚拟桌面，仅需确认一次')
+
+    notifier.virtualDesktopChanged(makeVirtualDesktopState({
+      status: 'starting',
+      activeTaskId: 't-vd',
+    }))
+    assert.equal(notifications[3]!.closed, true)
+
+    notifier.virtualDesktopChanged(elevationState)
+    assert.equal(notifications.length, 5)
+    notifications[4]!.emit('click')
+    assert.deepEqual(openedTaskIds, ['t-vd', 't-vd'])
   })
 })

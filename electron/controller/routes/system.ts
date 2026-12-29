@@ -5,6 +5,7 @@
  * 审批响应是执行层的控制信号。
  */
 import { app, dialog, shell } from 'electron'
+import { closePrivacyPreview, createPrivacyPreview } from '../privacy-preview-protocol'
 import { logger } from '../../common/logger'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
@@ -17,6 +18,8 @@ import { fileStorageCommand } from '../../../src/shared/file-storage'
 import { windowsWechatShareStatusSchema } from '../../../src/shared/windows-wechat-share-contracts'
 import { WINDOW_CHROME_HEIGHT, WINDOW_THEME_COLORS } from '../../common/window-layout'
 import { INVOKE_CHANNELS, SEND_CHANNELS } from '../channels'
+import { CLIENT_PRIVACY_ALIAS, CLIENT_PRIVACY_COLUMN_THRESHOLDS, CLIENT_PRIVACY_TYPES } from '../../../src/shared/ipc'
+import { clientPrivacySettings, deleteClientPrivacyMapping, deleteClientPrivacyMappings, listClientPrivacyMappings, revealClientPrivacyMapping, setClientPrivacySettings } from '../../pi/sdk/client-privacy'
 import { NO_INPUT, listener, route } from '../router'
 
 /**
@@ -55,6 +58,43 @@ export const systemRoutes = [
   route(INVOKE_CHANNELS.WINDOWS_WECHAT_SHARE_DISABLE, NO_INPUT, async ctx => ({ success: true, data: await ctx.windowsWechatShare.disable() }), trusted),
   route(INVOKE_CHANNELS.WINDOWS_WECHAT_SHARE_OPEN_CERTIFICATE, NO_INPUT, async ctx => ({ success: true, data: await ctx.windowsWechatShare.openCertificate() }), trusted),
   route(INVOKE_CHANNELS.WINDOWS_WECHAT_SHARE_CANCEL_SIGNING, NO_INPUT, async ctx => ({ success: true, data: await ctx.windowsWechatShare.cancelSigning() }), trusted),
+  route(INVOKE_CHANNELS.CLIENT_PRIVACY, z.discriminatedUnion('type', [
+    z.object({ type: z.literal('get') }).strict(),
+    z.object({ type: z.literal('set'), enabled: z.boolean() }).strict(),
+    z.object({ type: z.literal('ner'), nerEnabled: z.boolean() }).strict(),
+    z.object({ type: z.literal('column-threshold'), columnThreshold: z.literal(CLIENT_PRIVACY_COLUMN_THRESHOLDS) }).strict(),
+    z.object({ type: z.literal('scope'), types: z.array(z.enum(CLIENT_PRIVACY_TYPES)).max(CLIENT_PRIVACY_TYPES.length) }).strict(),
+    z.object({ type: z.literal('list-mappings') }).strict(),
+    z.object({ type: z.literal('reveal'), alias: z.string().max(64).regex(new RegExp(`^(?:${CLIENT_PRIVACY_ALIAS})$`)), theme: windowTheme }).strict(),
+    z.object({ type: z.literal('close-preview'), previewId: z.string().uuid() }).strict(),
+    z.object({ type: z.literal('delete-mapping'), alias: z.string().max(64).regex(new RegExp(`^(?:${CLIENT_PRIVACY_ALIAS})$`)) }).strict(),
+    z.object({ type: z.literal('delete-mappings'), aliases: z.array(z.string().max(64).regex(new RegExp(`^(?:${CLIENT_PRIVACY_ALIAS})$`))).min(1).max(1000) }).strict(),
+  ]), async (ctx, input) => {
+    if (!ctx.backend.currentScope()) throw appError('AUTH_REQUIRED')
+    switch (input.type) {
+      case 'list-mappings': return { success: true, data: { mappings: await listClientPrivacyMappings() } }
+      case 'close-preview': closePrivacyPreview(input.previewId); return { success: true }
+      case 'reveal': {
+        const window = ctx.window()
+        if (!window || window.isDestroyed() || !window.isFocused()) throw appError('INVALID_STATE')
+        let previewId: string | undefined
+        try {
+          const data = await revealClientPrivacyMapping(input.alias, async (original, current) => {
+            previewId = createPrivacyPreview(window, original, input.theme, current,
+              callback => ctx.backend.authSession.subscribeAccessToken(callback))
+          })
+          return { success: true, data: { revealStatus: data.revealStatus, previewId } }
+        } catch (error) {
+          if (previewId) closePrivacyPreview(previewId)
+          throw error
+        }
+      }
+      case 'delete-mapping': await deleteClientPrivacyMapping(input.alias); return { success: true }
+      case 'delete-mappings': await deleteClientPrivacyMappings(input.aliases); return { success: true }
+      case 'get': return { success: true, data: { preferences: await clientPrivacySettings() } }
+      default: return { success: true, data: { preferences: await setClientPrivacySettings(input) } }
+    }
+  }, { ...trusted, errorShape: 'ipc' }),
   route(INVOKE_CHANNELS.WINDOW_CLOSE, windowCloseCommand, async (ctx, input) => {
     const window = ctx.window()
     if (!window || !ctx.windowClose) throw appError('INVALID_STATE')

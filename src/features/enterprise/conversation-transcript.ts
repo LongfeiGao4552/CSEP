@@ -1,4 +1,5 @@
 import type { TaskExecutionEvent } from '../../shared/types'
+import { CONVERSATION_PRIVACY_EVENT, conversationPrivacyStatusSchema, type ConversationPrivacyStatus } from '../../shared/conversation-privacy'
 import { formatRuntimeRetryMessage, RUNTIME_FAILURE_MESSAGES, selectRuntimeRetryData } from '../../shared/runtime-feedback'
 import { LOCAL_MEDIA_TOOL, localMediaProgressSchema } from '../../shared/local-media-progress'
 import { CONVERSATION_SCHEDULE_EVENT, CREATE_SCHEDULED_TASK_TOOL, conversationScheduleReceiptSchema, type ConversationScheduleReceipt } from '../../shared/scheduled-creation'
@@ -13,6 +14,10 @@ export interface ConversationProcessEntry extends ProcessEntry {
 }
 
 export function selectConversationTranscriptEvent(event: TaskExecutionEvent): TaskExecutionEvent | null {
+  if (event.type === CONVERSATION_PRIVACY_EVENT) {
+    const status = conversationPrivacyStatusSchema.safeParse(event.data)
+    return status.success ? { ...event, data: status.data } : null
+  }
   if (['thinking_delta', 'text_delta', 'turn_start', 'message_end', 'turn_end'].includes(event.type)) return null
   const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : {}
   if (event.type === 'model_commentary' || event.type === 'model_thinking') {
@@ -32,6 +37,7 @@ export function selectConversationTranscriptEvent(event: TaskExecutionEvent): Ta
 
 export interface ConversationRunTranscript {
   scheduleReceipt?: ConversationScheduleReceipt
+  privacyStatus?: ConversationPrivacyStatus
   runId: string
   entries: ConversationProcessEntry[]
   diagnosticAvailable?: true
@@ -84,6 +90,11 @@ export function buildConversationTranscript(source: readonly TaskExecutionEvent[
     const { runId, type, occurredAt: at } = event
     if (runId === activeRunId && ['auto_retry_end', 'retry_budget_exhausted', 'run_failed'].includes(type)) activeRetry = undefined
     const run: ConversationRunTranscript = runs.get(runId) ?? { runId, entries: [] }
+    if (type === CONVERSATION_PRIVACY_EVENT) {
+      run.privacyStatus = event.data as ConversationPrivacyStatus
+      runs.set(runId, run)
+      continue
+    }
     if (type === CONVERSATION_SCHEDULE_EVENT) {
       const receipt = conversationScheduleReceiptSchema.safeParse(event.data)
       if (receipt.success) {
@@ -98,7 +109,8 @@ export function buildConversationTranscript(source: readonly TaskExecutionEvent[
     if (type === 'run_failed') {
       if (data.diagnosticAvailable === true) run.diagnosticAvailable = true
       if (data.error === RUNTIME_FAILURE_MESSAGES.MODEL_REQUEST_TOO_LARGE || data.error === RUNTIME_FAILURE_MESSAGES.TOOL_LOOP_STOPPED ||
-          data.error === RUNTIME_FAILURE_MESSAGES.SIDE_EFFECT_UNCONFIRMED) run.failureMessage = data.error
+          data.error === RUNTIME_FAILURE_MESSAGES.SIDE_EFFECT_UNCONFIRMED ||
+          (data.standaloneSkillFailure === true && typeof data.error === 'string')) run.failureMessage = data.error
       runs.set(runId, run)
       continue
     }

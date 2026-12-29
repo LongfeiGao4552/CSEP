@@ -23,13 +23,13 @@ before(async () => {
 })
 after(async () => { await browser?.close(); await server?.close() })
 
-async function openPage(t, { detail = false, pagination = false } = {}) {
+async function openPage(t, { detail = false, pagination = false, role = 'ADMIN' } = {}) {
   const page = await browser.newPage()
   t.after(() => page.close())
-  await page.addInitScript(({ pagination }) => {
-    const fixture = window.knowledgeFixture = { calls: [], cancelled: [], pagination, holdUpload: true, releaseUpload: null }
+  await page.addInitScript(({ pagination, role }) => {
+    const fixture = window.knowledgeFixture = { calls: [], cancelled: [], downloads: [], pagination, holdUpload: true, releaseUpload: null }
     const ok = data => ({ success: true, data })
-    const base = { id: 'kb', name: 'Policies', permissions: { canManage: true } }
+    const base = { id: 'kb', name: 'Policies', permissions: { canManage: role === 'ADMIN' } }
     const doc = { id: 'doc', name: 'guide.md', status: 'READY', searchable: true, activeVersion: { id: 'v2', status: 'READY' }, etag: '"revision"' }
     const paged = (request, make) => {
       const pageSize = fixture.pagination ? 5 : 20
@@ -38,10 +38,11 @@ async function openPage(t, { detail = false, pagination = false } = {}) {
       return { page: request.page, pageSize, total, items: Array.from({ length: Math.max(0, Math.min(pageSize, total - start)) }, (_, i) => make(start + i)) }
     }
     window.electronAPI = {
+      clientPrivacy: async () => ok({ preferences: { enabled: true } }),
       requestKnowledge: async request => {
         fixture.calls.push(request)
         switch (request.action) {
-          case 'list': return ok({ ...paged(request, index => ({ ...base, id: index ? `kb-${index}` : 'kb' })), viewer: { isAdmin: true }, capabilities: {}, limits: {} })
+          case 'list': return ok({ ...paged(request, index => ({ ...base, id: index ? `kb-${index}` : 'kb' })), viewer: { role }, capabilities: { canCreateKnowledgeBase: role === 'ADMIN' }, limits: {} })
           case 'getBase': return ok(base)
           case 'documents': return ok([doc])
           case 'getDocument':
@@ -53,15 +54,20 @@ async function openPage(t, { detail = false, pagination = false } = {}) {
             return ok({ ...paged(request, index => ({ chunkId: `chunk-${index}`, content: `${request.versionId ?? 'v2'} body ${index}` })), versionId: request.versionId ?? 'v2' })
           case 'grants': return ok(paged(request, index => ({ memberId: `member-${index}`, name: `Member ${index}` })))
           case 'members': return ok(paged(request, index => ({ memberId: `candidate-${index}`, name: `Candidate ${index}` })))
+          case 'prepareDocument': return ok({ draftId: '1589c122-2d01-487d-88b3-3114a1e17285', filename: 'redacted.md', markdown: '[手机号已隐藏]', warnings: [], replacements: 1 })
           case 'uploadDocument':
+          case 'replaceDocument':
+          case 'uploadPreparedDocument':
+          case 'replacePreparedDocument':
             if (fixture.holdUpload) return new Promise(resolve => { fixture.releaseUpload = () => resolve(ok(doc)) })
             return ok(doc)
           default: throw new Error(`Unexpected request: ${request.action}`)
         }
       },
       cancelKnowledgeRequests: async ids => { fixture.cancelled.push(...ids); return { success: true } },
+      downloadKnowledgeDocument: async input => { fixture.downloads.push(input); return { success: true } },
     }
-  }, { pagination })
+  }, { pagination, role })
   await page.route(/\/main\.tsx(?:\?.*)?$/, route => route.fulfill({ contentType: 'text/javascript', body: `${entry}
     import { KnowledgePage } from '/pages/enterprise/knowledge/KnowledgePage.tsx';
     ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(React.StrictMode, null,
@@ -71,19 +77,41 @@ async function openPage(t, { detail = false, pagination = false } = {}) {
   return page
 }
 
+test('shows original download for a SEP ADMIN without an isAdmin field', async t => {
+  const page = await openPage(t, { detail: true })
+  await page.getByRole('button', { name: '下载原件', exact: true }).click()
+  await page.getByRole('status').filter({ hasText: '已保存' }).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.knowledgeFixture.downloads), [{ knowledgeBaseId: 'kb', documentId: 'doc' }])
+})
+
+test('does not show original download to a SEP EMPLOYEE', async t => {
+  const page = await openPage(t, { detail: true, role: 'EMPLOYEE' })
+  await page.getByRole('button', { name: '查看', exact: true }).waitFor()
+  await page.getByRole('button', { name: '取消请求', exact: true }).waitFor({ state: 'hidden' })
+  assert.equal(await page.getByRole('button', { name: '下载原件', exact: true }).count(), 0)
+})
+
 test('global cancellation stops a multi-file upload and ignores the late first receipt', async t => {
   const page = await openPage(t, { detail: true })
   await page.locator('input[type=file]').setInputFiles([
     { name: 'first.md', mimeType: 'text/markdown', buffer: Buffer.from('first') },
     { name: 'second.md', mimeType: 'text/markdown', buffer: Buffer.from('second') },
   ])
-  await page.waitForFunction(() => window.knowledgeFixture.calls.some(call => call.action === 'uploadDocument'))
+  await page.getByRole('dialog', { name: '选择文档隐私保护方式' }).waitFor()
+  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.some(call => ['prepareDocument', 'uploadDocument', 'uploadPreparedDocument'].includes(call.action))), false)
+  await page.getByRole('button', { name: '脱敏并预览', exact: true }).click()
+  await page.getByRole('button', { name: '预览并确认', exact: true }).waitFor()
+  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.some(call => call.action === 'uploadPreparedDocument')), false)
+  await page.getByRole('button', { name: '预览并确认', exact: true }).first().click()
+  assert.equal(await page.getByRole('textbox', { name: '待上传的 Markdown 正文' }).inputValue(), '[手机号已隐藏]')
+  await page.getByRole('button', { name: '确认上传副本', exact: true }).click()
+  await page.waitForFunction(() => window.knowledgeFixture.calls.some(call => call.action === 'uploadPreparedDocument'))
   await page.getByRole('button', { name: '取消请求', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('.kb-upload-panel')?.textContent.includes('已停止'))
-  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.filter(call => call.action === 'uploadDocument').length), 1)
+  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.filter(call => call.action === 'uploadPreparedDocument').length), 1)
   await page.evaluate(() => window.knowledgeFixture.releaseUpload())
   await page.waitForTimeout(50)
-  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.filter(call => call.action === 'uploadDocument').length), 1)
+  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.filter(call => call.action === 'uploadPreparedDocument').length), 1)
   assert.equal(await page.getByText('已接收，等待平台处理', { exact: true }).count(), 0)
 })
 

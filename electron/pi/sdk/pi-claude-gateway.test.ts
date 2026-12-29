@@ -19,6 +19,7 @@ import { endResponse, writeResponseDelta } from '../../../scripts/responses-test
 import { guardGatewayResponse, isProtocolUnsupportedFailure, type GatewayResponseFailure } from './gateway-response'
 import { normalizeChatCompletionsPayload } from './chat-completions'
 import { PiCodingAgentAdapter } from './pi-coding-agent-adapter'
+import { installClientPrivacy } from './client-privacy'
 import { CURRENT_TIME_TOOL_NAME } from './pi-current-time'
 import type { ModelTraceEntry } from '../../domain/model-trace'
 import type { PiAgentSession, PlanSubmission } from './pi-agent-runtime'
@@ -709,6 +710,74 @@ it('gates protocol fallback conservatively and normalizes strict Chat Completion
   assert.equal(msgs[2]?.reasoning_details, undefined)
   assert.equal(msgs[3]?.role, 'tool')
   assert.equal(msgs[3]?.content, 'ok')
+})
+
+it('preserves upstream fallback while masking each outbound attempt and restoring the reply locally', { timeout: 20000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'csep-fallback-privacy-'))
+  const phone = '13900001234'
+  const syntheticName = '合成姓名'
+  const requests: Array<{ path?: string; wire: string }> = []
+  const sessions: PiAgentSession[] = []
+  installClientPrivacy(root, () => {})
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(chunk)
+    const wire = Buffer.concat(chunks).toString('utf8')
+    requests.push({ path: req.url, wire })
+    const body = JSON.parse(wire) as { model: string }
+    if (req.url?.endsWith('/responses') || (body.model === 'fixture-messages' && req.url?.endsWith('/chat/completions'))) {
+      const protocol = req.url?.endsWith('/responses') ? 'responses' : 'chat/completions'
+      res.writeHead(403, { 'content-type': 'application/json', 'x-sep-error-source': 'upstream' })
+      res.end(JSON.stringify({ error: { message: `This group does not allow /v1/${protocol} dispatch`, type: 'permission_error' } }))
+      return
+    }
+    const alias = wire.match(/\[\[SEP_PHONE_[a-f0-9_]+\]\]/)?.[0] ?? 'missing-alias'
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    if (req.url?.endsWith('/messages')) {
+      res.end(sse([
+        ...textFrames.slice(0, 2),
+        ...[alias.slice(0, 13), alias.slice(13)].map(text => ({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })),
+        ...end('end_turn'),
+      ]))
+    } else res.end(chatTextSse(alias, body.model))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    for (const session of sessions) await session.dispose()
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  })
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const { createClientPrivacySession, setClientPrivacySettings } = await import('./client-privacy')
+  await setClientPrivacySettings({ types: ['phone', 'person'] })
+  const adapter = new PiCodingAgentAdapter()
+  for (const [index, protocols] of [['responses', 'chat/completions'], ['chat/completions', 'messages']].entries()) {
+    const prepare = createClientPrivacySession(`fallback-${index}`, async texts => texts.map(text => {
+      const offset = text.indexOf(syntheticName)
+      return offset < 0 ? [] : [[offset, offset + syntheticName.length, 'person']]
+    }))
+    const modelId = index === 0 ? 'fixture-chat' : 'fixture-messages'
+    const session = await adapter.createSession({ runId: modelId, modelId,
+      gatewayProtocols: protocols as Array<'responses' | 'chat/completions' | 'messages'>,
+      gatewayUrl: `http://127.0.0.1:${address.port}/api/gateway/v1`, workspaceDir: root,
+      agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), getAccessToken: async () => 'fixture-token',
+      authorizeTool: async () => false, disableTools: true, disableSkills: true, mcpServers: [], prepareClientPrivacy: prepare })
+    sessions.push(session)
+    await session.prompt(`手机号：${phone}；客户：${syntheticName}；订单号：A-001`)
+    assert.equal(session.getSettledResponse?.().text, phone)
+    const actual = requests.slice(index * 2, index * 2 + 2)
+    assert.deepEqual(actual.map(request => request.path), protocols.map(protocol => `/api/gateway/v1/${protocol}`))
+    for (const { wire } of actual) {
+      assert.ok(!wire.includes(phone) && !wire.includes(syntheticName))
+      assert.match(wire, /SEP_PHONE_/)
+      assert.match(wire, /SEP_PERSON_/)
+      assert.match(wire, /A-001/)
+      assert.match(wire, /【本机隐私保护】/u)
+    }
+  }
+  assert.equal(requests.length, 4)
 })
 
 it('retains partial Claude and Chat Completions text but rejects missing termination and maps native errors', async () => {

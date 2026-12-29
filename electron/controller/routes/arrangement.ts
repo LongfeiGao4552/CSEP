@@ -9,6 +9,7 @@ import { arrangementNodeWorkContractSchema, type ArrangementDraft } from '../../
 import { attachmentImportLimits, draftAttachmentCandidateSchema, nodeInputRefSchema } from '../../../src/shared/attachment-contracts'
 import { knowledgeSelectionSchema } from '../../../src/shared/knowledge-selection'
 import { scheduledFollowupSchema } from '../../../src/shared/scheduled-output-requirements'
+import { standaloneSkillId, standaloneSkillSelection } from '../../../src/shared/standalone-skill'
 
 const draftId = z.string().min(1)
 const taskId = z.string().min(1)
@@ -51,12 +52,14 @@ const draftDocument = z.object({
   attachmentCandidates: z.array(draftAttachmentCandidateSchema).max(attachmentImportLimits.maxFiles).optional(),
   attachmentSessionId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
   sharedSkillIds: z.array(z.string()),
+  standaloneSkillIds: standaloneSkillSelection.optional(),
   conversation: z.object({
     kind: z.enum(['employee', 'general']).optional(),
     modelId: z.string().trim().min(1).optional(),
     participants: z.array(participant),
     activeSubscriptionId: z.string().nullable(),
-  }).nullable(),
+    standaloneSkillId: standaloneSkillId.optional(),
+  }).refine(value => !value.standaloneSkillId || value.kind === 'general').nullable(),
   nodes: z.array(node),
   intentAnalysis: z.object({
     summary: z.string(),
@@ -100,6 +103,7 @@ const executionSettingsInput = z.object({
     permissions: permissions.strict(),
     knowledge: knowledgeSelectionSchema.optional(),
     nodeKnowledge: z.array(z.object({ nodeId: z.string().min(1), knowledge: knowledgeSelectionSchema.nullable() }).strict()).optional(),
+    standaloneSkillIds: standaloneSkillSelection.optional(),
   }).strict(),
 }).strict()
 const confirmInput = z.object({ draftId, expectedRevision: revision, idempotencyKey: z.string().min(1).max(256) })

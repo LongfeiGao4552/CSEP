@@ -26,6 +26,8 @@ import { createVirtualDesktopRuntime } from './bootstrap/create-virtual-desktop'
 import { installShutdownHandler } from './bootstrap/shutdown';
 import { WindowCloseController } from './bootstrap/window-close';
 import { WindowCloseSettings } from './data/window-close-settings';
+import { installClientPrivacy } from './pi/sdk/client-privacy';
+import { configureClientPrivacyModel, stopClientPrivacyModel } from './pi/sdk/client-privacy-model';
 import type { SpeechPermissionGate } from './bootstrap/speech-permissions';
 import { logger } from './common/logger';
 import { join } from 'node:path';
@@ -33,6 +35,7 @@ import { installFileLogging } from './common/file-log';
 import { recordWechatShare, wechatShareLogScope } from './common/wechat-share-log';
 import { createRequestContext } from './controller/request-context';
 import { registerRoutes } from './controller/router';
+import { installPrivacyPreviewProtocol } from './controller/privacy-preview-protocol';
 import { cleanExpiredMacWechatShares, discardMacWechatShare, receiveMacWechatShare } from './runtime/mac-wechat-share';
 import { receiveWindowsWechatShare } from './runtime/windows-wechat-share';
 import { listeners, routes } from './controller/routes';
@@ -43,6 +46,9 @@ import {
 } from './errors/error-reporter';
 
 const log = logger.child('main');
+// Personal Linux development fallback for WSLg display issues. Electron requires this before ready.
+const softwareRendering = process.platform === 'linux' && !app.isPackaged && process.env['SEP_DEV_CSEP_DISABLE_GPU'] === '1';
+if (softwareRendering) app.disableHardwareAcceleration();
 const DEFAULT_WINDOWS_APP_USER_MODEL_ID = 'cn.longdao.longsilicon';
 if (process.platform === 'win32' && !isIsolatedNativeCandidate) {
   app.setAppUserModelId(app.isPackaged ? DEFAULT_WINDOWS_APP_USER_MODEL_ID : process.execPath);
@@ -89,13 +95,14 @@ if (deepLinks.primary) app.whenReady().then(async () => {
   // 报错模块的两件兜底：进程级异常有痕迹，致命错误用户看得见（第 4.3 节）。
   setFatalPresenter((title, message) => dialog.showErrorBox(title, message));
   installProcessHandlers({ onFatal: presentFatalOnce });
-  log.info('application ready', { version: app.getVersion(), platform: process.platform });
+  log.info('application ready', { version: app.getVersion(), platform: process.platform, ...(softwareRendering ? { softwareRendering: true } : {}) });
 
   // 组装必须先成功再开窗。失败就弹中文错误框并退出——留一个"能打开但坏掉"的窗口
   // 比直接退出更糟：用户会以为应用还能用（第 4.3 节、C3）。
   try {
     await loadGatewayProtocolConfig(app.getPath('userData'));
     const rendererDocument = mainRendererDocument(app.isPackaged);
+    app.once('before-quit', stopClientPrivacyModel);
     if (app.isPackaged && !isIsolatedNativeCandidate) app.setAsDefaultProtocolClient('sep-import');
     let importVisible = false;
     const skillImport = await createSkillImport({ userDataDir: app.getPath('userData'), clientVersion: app.getVersion(),
@@ -114,7 +121,10 @@ if (deepLinks.primary) app.whenReady().then(async () => {
     const virtualDesktop = createVirtualDesktopRuntime({
       userDataDir: app.getPath('userData'),
       isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
-      onStateChanged: state => bridge.virtualDesktopChanged(state),
+      onStateChanged: state => {
+        bridge.virtualDesktopChanged(state);
+        taskDesktopNotifier?.virtualDesktopChanged(state);
+      },
     });
     const backend = await createBackend({
       browserWorkspace,
@@ -123,6 +133,18 @@ if (deepLinks.primary) app.whenReady().then(async () => {
       renderer: bridge,
       isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
       skillImport,
+    });
+    configureClientPrivacyModel(app.isPackaged
+      ? join(process.resourcesPath, 'privacy-ner')
+      : join(app.getAppPath(), 'resources', 'privacy-ner', 'staged', `${process.platform}-${process.arch}`), app.isPackaged);
+    installClientPrivacy(app.getPath('userData'), () => undefined, () => {
+      const owner = backend.currentScope();
+      return owner ? { ...owner, revision: backend.authSession.getSessionRevision() } : undefined;
+    }, {
+      available: () => safeStorage.isEncryptionAvailable() && (process.platform !== 'linux' ||
+        !['unknown', 'basic_text'].includes(safeStorage.getSelectedStorageBackend())),
+      encrypt: value => safeStorage.encryptString(value),
+      decrypt: value => safeStorage.decryptString(value),
     });
 
     const updater = createAppUpdater(backend, bridge, { disabled: isIsolatedNativeCandidate });
@@ -176,6 +198,7 @@ if (deepLinks.primary) app.whenReady().then(async () => {
     bridge.setTaskObserver(taskDesktopNotifier);
     const uninstallResultFiles = installResultFileProtocol(backend.resultFiles);
     app.once('will-quit', uninstallResultFiles);
+    app.once('will-quit', installPrivacyPreviewProtocol());
     registerRoutes({ ...createRequestContext(backend, () => bridge.currentWindow(), updater), rendererDocument, windowClose }, { routes, listeners });
     const onSystemResume = () => {
       backend.wakeScheduledTasks();

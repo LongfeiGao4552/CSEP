@@ -2,7 +2,7 @@
 
 import {
   AlertTriangle, CheckCircle2, ChevronDown, Cloud, Copy, ExternalLink, FileOutput, History, Inbox, Info, LoaderCircle, MessageCircle,
-  Monitor, PanelRight, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
+  Monitor, PanelRight, PanelRightOpen, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Empty, StepStateChip } from '../../components/enterprise/atoms';
@@ -35,6 +35,7 @@ import { ScheduledRunTimepoints } from '../../components/enterprise/scheduled/Sc
 import { ScheduledTaskConfiguration } from '../../components/enterprise/scheduled/ScheduledTaskConfiguration';
 import { scheduledFollowupConversation, scheduledFollowupFilePermission, scheduledHistoryRoute, scheduledNotice, scheduledResultFiles, scheduledRunPresentation, scheduledTaskRuns, scheduleTime, TERMINAL_RUNS } from '../../features/enterprise/scheduled-task-model';
 import type { ScheduledOccurrence } from '../../shared/scheduled-tasks';
+import { canDiscussScheduledRun } from '../../shared/scheduled-task-state';
 import type { EnterpriseWorkspace } from '../../features/enterprise/useEnterpriseWorkspace';
 import type { SiliconEmployee, WorkActivity, WorkItem } from '../../features/enterprise/types';
 import { currentWorkOperation, processActivityLabel } from '../../features/enterprise/work-process';
@@ -148,12 +149,13 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
   const schedule = useScheduledTasks(undefined, workspace.attachmentScopeKey, !!(origin || work.scheduledFollowup));
   const scheduledRun = origin ? schedule.data?.occurrences.find(item => item.id === origin.occurrenceId && item.definitionId === origin.definitionId && item.taskId === work.id) : undefined;
   const scheduledPresentation = scheduledRun && scheduledRunPresentation(scheduledRun);
-  const linkedConversation = origin && (!scheduledRun || scheduledRun.status === 'completed')
+  const canDiscussRun = scheduledRun ? canDiscussScheduledRun(scheduledRun.status) : false;
+  const linkedConversation = origin && (!scheduledRun || canDiscussRun)
     ? scheduledFollowupConversation(work, workspace.works) : undefined;
   const followup = linkedConversation?.workType.state === 'resolved' && linkedConversation.workType.kind === 'conversation'
     ? linkedConversation : undefined;
   const followupFiles = scheduledRun?.status === 'completed' ? scheduledResultFiles(work) : [];
-  const canDiscussResult = Boolean(linkedConversation || scheduledRun?.status === 'completed');
+  const showScheduledDiscussion = canDiscussRun || !!linkedConversation;
   const linkedId = origin?.definitionId ?? work.scheduledFollowup?.definitionId;
   const definition = schedule.data?.definitions.find(item => item.id === linkedId);
   const rerunDisabled = !definition || definition.deleted;
@@ -205,9 +207,17 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
   const browser = useBrowserWorkspace(browserTaskId);
   const browserOpen = browser.available && browser.open;
   const browserToggle = useRef<HTMLButtonElement | null>(null);
-  const virtualDesktop = useVirtualDesktop(browserTaskId);
+  const virtualDesktopTaskId = !work.fromWechat
+    ? (conversationWork && !conversationWork.scheduledOrigin && !conversationWork.fromWechat
+        ? conversationWork.id
+        : origin
+          ? (followup && !work.isActive ? followup.id : work.id)
+          : undefined)
+    : undefined;
+  const virtualDesktop = useVirtualDesktop(virtualDesktopTaskId);
   const virtualDesktopOpen = virtualDesktop.available && virtualDesktop.open && !(browserOpen && browser.expanded);
   const virtualDesktopToggle = useRef<HTMLButtonElement | null>(null);
+  const activeVirtualDesktopWork = virtualDesktopTaskId === work.id ? work : conversationWork;
   const inspector = useRef<HTMLDialogElement | null>(null);
   const addToConversation = useRef<AddFileToConversation>(null);
   const addFromResults: AddFileToConversation = useCallback(async file => {
@@ -270,14 +280,16 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
       </span>
     ),
   };
+  const pinScheduledToolbar = !isConversation && !!origin && showScheduledDiscussion;
+  const scheduledActions = origin && <ScheduledFollowupSource source={{ ...origin, taskId: work.id }}
+    workspace={workspace} schedule={schedule} showIdentity={false} />;
   const transcript = !isConversation && <ArrangementTranscript work={displayWork} employees={workspace.employees} scopeKey={workspace.attachmentScopeKey}
-    scheduledStatus={scheduledStatus} onScheduledHistory={scheduledIssue || canDiscussResult ? undefined : openScheduledHistory}
-    scheduledActions={canDiscussResult && origin && <ScheduledFollowupSource source={{ ...origin, taskId: work.id }}
-      workspace={workspace} schedule={schedule} showIdentity={false} />}
-    embedded={(!origin && !work.isActive) || canDiscussResult} busy={workspace.busy} onStop={workspace.stopWork} onResults={() => openInspector('results')} />;
+    scheduledStatus={scheduledStatus} scheduledActions={pinScheduledToolbar ? undefined : scheduledActions}
+    showToolbar={!pinScheduledToolbar}
+    embedded={(!origin && !work.isActive) || showScheduledDiscussion} busy={workspace.busy} onStop={workspace.stopWork} onResults={() => openInspector('results')} />;
   const runRecord = <div className="ent-scheduled-run-record">{transcript}</div>;
   const showRunHistory = Boolean(origin && !isConversation);
-  const runHistoryVisible = showRunHistory && historyOpen && !(browserOpen && browser.expanded);
+  const runHistoryVisible = showRunHistory && historyOpen && !(browserOpen && browser.expanded) && !virtualDesktopOpen;
   const historySplit = useRunHistorySplit(runHistoryVisible);
   const runHistory = historyOpen && showRunHistory && origin ? scheduledTaskRuns(schedule.data, origin.definitionId) : [];
   const worksByRun = new Map(runHistory.length ? workspace.works.flatMap(item => item.scheduledOrigin?.definitionId === origin?.definitionId
@@ -317,9 +329,16 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
           {isConversation ? <IconHint label="工作过程" side="bottom"><button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="查看工作过程" aria-haspopup="dialog" aria-controls={`work-inspector-${work.id}`} aria-expanded={panel === 'process'} onClick={() => openInspector('process')}><LoaderCircle size={16} aria-hidden /></button></IconHint> : null}
           <IconHint label="工作信息" side="bottom"><button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="查看工作信息" aria-haspopup="dialog" aria-controls={`work-inspector-${work.id}`} aria-expanded={panel === 'info'} onClick={() => openInspector('info')}><Info size={16} aria-hidden /></button></IconHint>
           <IconHint label="使用技能" side="bottom"><button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="查看使用技能" aria-haspopup="dialog" aria-controls={`work-inspector-${work.id}`} aria-expanded={panel === 'skills'} onClick={() => openInspector('skills')}><Sparkles size={16} aria-hidden /></button></IconHint>
-          {showRunHistory && <IconHint label={historyOpen ? '收起定时任务详情' : '查看定时任务详情'} side="bottom">
+          {showRunHistory && <IconHint label={runHistoryVisible ? '收起定时任务详情' : '查看定时任务详情'} side="bottom">
             <button ref={historyToggle} type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="定时任务详情"
-              aria-controls={historyId} aria-expanded={historyOpen} onClick={() => setHistoryOpen(open => !open)}><History size={16} aria-hidden /></button>
+              aria-controls={historyId} aria-expanded={runHistoryVisible} onClick={() => {
+                if (virtualDesktopOpen) {
+                  virtualDesktop.close();
+                  setHistoryOpen(true);
+                  return;
+                }
+                setHistoryOpen(open => !open);
+              }}><PanelRightOpen size={16} aria-hidden /></button>
           </IconHint>}
         </div>
       </div>
@@ -359,9 +378,12 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
       <div className={`ent-wk-detail${runHistoryVisible ? ' ent-wk-detail-with-run-history' : ''}`}>
         {/* 主轴：两种工作类型都以内容为主体，内部滚动 */}
         <div className="ent-wk-detail-main" hidden={(browserOpen && browser.expanded) || (virtualDesktopOpen && virtualDesktop.expanded)}>
+          {pinScheduledToolbar && <div className="ent-transcript-toolbar">
+            <div className="ent-transcript-running"><span role="status">{scheduledStatus}</span></div>
+            {scheduledActions}
+          </div>}
           {!origin && !work.fromWechat && <NeedsYou work={work} workspace={workspace} mediaRetryState={isConversation ? mediaSummary.retryState : 'clear'} conversationSkipped={conversationSkipped} conversationSwitching={isConversation && conversationSwitching} onViewResults={() => openInspector('results')} />}
           {!origin && !isConversation && <InlineFileApproval taskId={work.id} />}
-          {!origin && !isConversation && <VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />}
           {!origin && work.kind === 'flow' ? <FailedNodeActions work={work} busy={workspace.busy} onRetry={workspace.retryWork} /> : null}
           {scheduledIssue && <section className={`ent-flow-act${scheduledWarning ? '' : ' danger'} ent-failure-notice`} aria-label={scheduledWarning ? '定时执行警告' : '定时执行异常'}>
             <div className="ent-failure-row">
@@ -385,7 +407,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
                 <VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />
               </>} />
           </section> : !origin ? (work.isActive ? transcript : <ArrangementDiscussion work={work} workspace={workspace} execution={transcript} />)
-            : canDiscussResult ? <section className="ent-chat-panel ent-execution-chat ent-scheduled-chat" aria-label="本次定时执行的对话">
+            : showScheduledDiscussion ? <section className="ent-chat-panel ent-execution-chat ent-scheduled-chat" aria-label="本次定时执行的对话">
             {followup ? <WorkConversation key={followup.id} rerunDisabled={rerunDisabled} followupPermission={followupPermission} work={followup} workspace={workspace} addFileRef={addToConversation}
               mediaRetryState={mediaSummary.retryState} onSkippedChange={setConversationSkipped} onSwitchingChange={setConversationSwitching} beforeMessages={runRecord}
               beforeComposer={<>
@@ -404,6 +426,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
             </>}
           </section> : transcript}
           {isConversation && !origin && work.fromWechat && <InlineFileApproval taskId={work.id} />}
+          {!isConversation && !work.fromWechat && (!origin || work.isActive || !followup) && <VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />}
         </div>
         {runHistoryVisible && <div ref={historySplit.divider} className="ent-wk-split-divider" role="separator" tabIndex={0}
           aria-label="调整定时任务详情宽度" aria-orientation="vertical" aria-controls={historyId}
@@ -477,8 +500,8 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
         </aside>}
         {browserTaskId && browserOpen && <BrowserWorkspacePanel taskId={browserTaskId} browser={browser}
           obscured={panel !== null || (virtualDesktopOpen && virtualDesktop.expanded)} onClosed={() => browserToggle.current?.focus()} />}
-        {browserTaskId && virtualDesktopOpen && <VirtualDesktopPanel taskId={browserTaskId} desktop={virtualDesktop}
-          onStopTask={conversationWork?.isActive ? () => workspace.stopWork(browserTaskId, '用户在虚拟桌面暂停了操作') : undefined}
+        {virtualDesktopTaskId && virtualDesktopOpen && <VirtualDesktopPanel taskId={virtualDesktopTaskId} desktop={virtualDesktop}
+          onStopTask={activeVirtualDesktopWork?.isActive ? () => workspace.stopWork(virtualDesktopTaskId, '用户在虚拟桌面暂停了操作') : undefined}
           onClosed={() => virtualDesktopToggle.current?.focus()} />}
 
         {/* 原生模态面板悬浮在工作空间上方，查询组件在关闭时仍保持挂载。 */}

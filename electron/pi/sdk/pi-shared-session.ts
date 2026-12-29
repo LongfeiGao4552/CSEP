@@ -1,5 +1,7 @@
 import type { PiAgentEvent, PiAgentRuntime, PiAgentSession, PiAgentSessionConfig } from './pi-agent-runtime'
+import { randomUUID } from 'node:crypto'
 import { SharedBrowserOwner } from './pi-browser-owner'
+import { createClientPrivacySession } from './client-privacy'
 
 /**
  * 为一个任务维护一个持久化 Pi 会话。
@@ -13,6 +15,7 @@ export class SharedPiSession {
   private sessionFile: string | null = null
   private vision: boolean | null = null
   private modelId: string | undefined
+  private fixedSystemPrompt: string | undefined
   private managedFileTools = false
   private connectorRevision: string | undefined
   private hasCustomMcp = false
@@ -28,6 +31,8 @@ export class SharedPiSession {
   private disposed = false
   private operation: Promise<void> = Promise.resolve()
   private readonly browserOwner = new SharedBrowserOwner()
+  // One task owns this state even when file grants or capabilities rebuild the Pi session.
+  private readonly prepareClientPrivacy = createClientPrivacySession(randomUUID())
 
   constructor(private readonly runtime: PiAgentRuntime) {}
 
@@ -43,7 +48,8 @@ export class SharedPiSession {
     return this.enqueue(async () => {
       if (this.disposed) throw new Error('Shared Pi session adapter has been disposed.')
       this.browserOwner.resume()
-      if (this.session && (this.browserPolicyKey !== this.browserPolicy(config) || this.browserLeaseRevision !== this.browserOwner.revision)) await this.disposeCurrent()
+      if (this.session && (this.browserPolicyKey !== this.browserPolicy(config) || this.browserLeaseRevision !== this.browserOwner.revision ||
+          this.fixedSystemPrompt !== config.fixedSystemPrompt)) await this.disposeCurrent()
       // The registered media schema is fixed for the lifetime of the AgentSession.
       const sameLocalMedia = !!this.localMediaBinding === !!config.localMedia &&
         this.localMediaBinding?.pathImport === config.localMedia?.pathImport
@@ -129,12 +135,13 @@ export class SharedPiSession {
 
   private bindTurn(config: PiAgentSessionConfig): PiAgentSessionConfig {
     this.browserPolicyKey = this.browserPolicy(config)
+    this.fixedSystemPrompt = config.fixedSystemPrompt
     this.managedFileTools = Boolean(config.toolPolicy?.fileAccess || config.nativeExecutionFixture || config.executePython || config.executePowerShell || config.assertToolCurrent || config.sendWechat || config.sendWechatFile || config.scheduledConnectorCatalog || config.resolveConnectorBindingFor || config.resolveInteractiveConnector)
     this.browserArtifactTaskId = config.browserArtifactTaskId
     this.browserProfileScopeDir = config.browserProfileScopeDir
     const binding = { authorize: config.authorizeTool }
     this.approvalBinding = binding
-    return this.bindVirtualDesktop(this.bindLocalMedia(this.bindConversationSchedule(this.bindScheduleManagement({ ...config, authorizeTool: (request, detection) =>
+    return this.bindVirtualDesktop(this.bindLocalMedia(this.bindConversationSchedule(this.bindScheduleManagement({ ...config, prepareClientPrivacy: this.prepareClientPrivacy, authorizeTool: (request, detection) =>
       this.approvalBinding === binding ? binding.authorize(request, detection) : Promise.resolve(false) }))))
   }
 

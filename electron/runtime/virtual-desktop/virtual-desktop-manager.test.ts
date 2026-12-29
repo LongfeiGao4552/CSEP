@@ -15,6 +15,7 @@ import { trackToolProgress } from '../arrangement-tool-progress'
 import {
   VirtualDesktopBlockedError,
   VirtualDesktopBusyError,
+  VirtualDesktopChildSessionsDisabledError,
   VirtualDesktopCredentialRequiredError,
   VirtualDesktopStopped,
   type VirtualDesktopCaptureOptions,
@@ -873,6 +874,220 @@ describe('VirtualDesktopManager', () => {
     ])
     assert.equal(captureCount, 3)
 
+    await manager.stopAll()
+  })
+
+  it('auto-enables Windows child sessions seamlessly for legacy enabled configs and retries connect', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    let childEnabled = false
+    let startCalls = 0
+    let enableCalls = 0
+
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() {
+        return {
+          ready: childEnabled,
+          summary: childEnabled ? 'ready' : 'disabled',
+          childSessionsEnabled: childEnabled,
+          rdpControlAvailable: true,
+          helperCompiled: true,
+        }
+      },
+      async enableWindowsChildSessions() {
+        enableCalls++
+        childEnabled = true
+        return {
+          ready: true,
+          summary: 'ready',
+          childSessionsEnabled: true,
+          rdpControlAvailable: true,
+          helperCompiled: true,
+        }
+      },
+      async start(options) {
+        startCalls++
+        if (!childEnabled) {
+          throw new VirtualDesktopChildSessionsDisabledError('Windows 本地子会话尚未启用。')
+        }
+        return { width: options.width, height: options.height, transport: 'in-session-pipe' }
+      },
+      async captureFrame() {
+        return { width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.from('ok').toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction() {},
+      async stop() {},
+    }
+
+    const elevationFlags: Array<boolean | undefined> = []
+    const manager = new VirtualDesktopManager({
+      driver,
+      settings,
+      onStateChanged: state => { elevationFlags.push(state.awaitingSystemElevation) },
+      settleAfterActionMs: 0,
+    })
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-legacy-ok', abort.signal)
+    assert.ok(agent)
+
+    const shot = await agent.screenshot()
+    assert.equal(enableCalls, 1)
+    assert.equal(startCalls, 2)
+    assert.equal(shot.state.enabled, true)
+    assert.equal(shot.state.status, 'running')
+    assert.equal(shot.state.awaitingSystemElevation, undefined)
+    assert.equal(elevationFlags.includes(true), true)
+    assert.equal(shot.state.diagnostics?.childSessionsEnabled, true)
+
+    await manager.stopAll()
+  })
+
+  it('resets legacy enabled config to disabled when chat-time child session elevation is cancelled', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    let startCalls = 0
+    let enableCalls = 0
+
+    const driver: VirtualDesktopDriver = {
+      platform: 'win32',
+      async probe() {
+        return {
+          ready: false,
+          summary: 'disabled',
+          childSessionsEnabled: false,
+          rdpControlAvailable: true,
+          helperCompiled: true,
+        }
+      },
+      async enableWindowsChildSessions() {
+        enableCalls++
+        return {
+          ready: false,
+          summary: 'disabled',
+          childSessionsEnabled: false,
+          rdpControlAvailable: true,
+          helperCompiled: true,
+        }
+      },
+      async start() {
+        startCalls++
+        throw new VirtualDesktopChildSessionsDisabledError('Windows 本地子会话尚未启用。')
+      },
+      async captureFrame() {
+        return { width: 1280, height: 800, mimeType: 'image/jpeg', data: Buffer.from('ok').toString('base64'), capturedAt: Date.now() }
+      },
+      async performAction() {},
+      async stop() {},
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-legacy-cancel', abort.signal)
+    assert.ok(agent)
+
+    await assert.rejects(
+      () => agent.screenshot(),
+      /管理员授权/u,
+    )
+    assert.equal(enableCalls, 1)
+    assert.equal(startCalls, 1)
+
+    const state = await manager.getState()
+    assert.equal(state.enabled, false)
+    assert.equal(state.status, 'disabled')
+    assert.equal(state.activeTaskId, null)
+    const persisted = await settings.read()
+    assert.equal(persisted.config.enabled, false)
+  })
+
+  it('scoped agent.release() only releases the active session owned by that handle', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const { driver, getStats } = createFakeDriver()
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+
+    const abort1 = new AbortController()
+    const abort2 = new AbortController()
+    const ownerAgent = await manager.acquireAgent('sched-task-1', abort1.signal)
+    const siblingAgent = await manager.acquireAgent('sched-task-1', abort2.signal)
+    assert.ok(ownerAgent && siblingAgent)
+
+    await ownerAgent.screenshot()
+    assert.equal(getStats().started, 1)
+    assert.equal(getStats().stopped, 0)
+
+    // Sibling handle from a parallel node must not tear down the owner's active session.
+    await siblingAgent.release?.()
+    assert.equal(getStats().stopped, 0)
+    assert.equal((await manager.getState()).activeTaskId, 'sched-task-1')
+
+    // Releasing the owning handle cleanly closes the session.
+    await ownerAgent.release?.()
+    assert.equal(getStats().stopped, 1)
+    assert.equal((await manager.getState()).activeTaskId, null)
+  })
+
+  it('preserves logged-in apps on task release/stop and only cleans up apps when disabling virtual desktop', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const stopFlags: Array<boolean | undefined> = []
+    const { driver } = createFakeDriver()
+    driver.stop = async options => {
+      stopFlags.push(options?.preserveApps)
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort1 = new AbortController()
+    const agent1 = await manager.acquireAgent('task-keep-1', abort1.signal)
+    assert.ok(agent1)
+    await agent1.screenshot()
+    await agent1.release?.()
+    assert.deepEqual(stopFlags, [true])
+
+    const abort2 = new AbortController()
+    const agent2 = await manager.acquireAgent('task-keep-2', abort2.signal)
+    assert.ok(agent2)
+    await agent2.screenshot()
+    await manager.command({ action: 'stop' })
+    assert.deepEqual(stopFlags, [true, true])
+
+    const abort3 = new AbortController()
+    const agent3 = await manager.acquireAgent('task-disable-3', abort3.signal)
+    assert.ok(agent3)
+    await agent3.screenshot()
+    await manager.command({ action: 'configure', config: { enabled: false } })
+    assert.deepEqual(stopFlags, [true, true, false])
+  })
+
+  it('refreshes native 1280x800 preview on takeover after standard 1024x640 AI screenshots so takeover never returns a stale desktop frame', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    let frameIndex = 0
+    const { driver } = createFakeDriver()
+    driver.captureFrame = async (_signal, options) => {
+      frameIndex++
+      const width = options?.targetWidth ?? 1280
+      const height = options?.targetHeight ?? 800
+      return {
+        width,
+        height,
+        mimeType: 'image/jpeg',
+        data: Buffer.from(`frame-${frameIndex}-${width}x${height}`).toString('base64'),
+        capturedAt: Date.now() + frameIndex,
+      }
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-fresh-frame', abort.signal)
+    assert.ok(agent)
+
+    // Initial native preview frame (1280x800), followed by a standard AI screenshot (1024x640).
+    const initialHigh = await agent.screenshot(undefined, { detail: 'high' })
+    const standardShot = await agent.screenshot(undefined, { detail: 'standard' })
+    assert.equal(standardShot.frame.width, 1024)
+    assert.equal(standardShot.frame.height, 640)
+
+    const takeoverRes = await manager.command({ action: 'takeover' })
+    assert.equal(takeoverRes.frame?.width, 1280)
+    assert.equal(takeoverRes.frame?.height, 800)
+    assert.notEqual(takeoverRes.frame?.data, initialHigh.frame.data)
     await manager.stopAll()
   })
 })

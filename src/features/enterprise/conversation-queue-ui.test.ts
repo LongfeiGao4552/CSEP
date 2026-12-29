@@ -53,6 +53,7 @@ const dependencies: Record<string, unknown> = {
     React.createElement('select', { 'aria-label': '访问权限', defaultValue: preset, disabled },
       RUN_PERMISSIONS.map(item => React.createElement('option', { key: item.id, value: item.id }, item.label))) },
   './KnowledgeSelector': { KnowledgeSelector: empty },
+  './StandaloneSkillSelector': { StandaloneSkillSelector: empty },
   './ConversationEmployeePicker': { ConversationEmployeePicker: ({ label, disabled, employees }: { label: string; disabled: boolean; employees: { id: string }[] }) => React.createElement('button', { 'aria-label': label, disabled, 'data-employees': employees.map(item => item.id).join(',') }) },
   '../../shared/knowledge-selection': { noKnowledgeSelection: () => ({ mode: 'none', knowledgeBaseIds: [] }) },
   '../../shared/media-retry': mediaRetry,

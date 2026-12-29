@@ -17,7 +17,7 @@ test('global search matches section keywords, category names and normalized mult
   deepEqual(getSettingsPages(false, true, '临时文件').flatMap(page => page.sections.map(section => section.id)), ['workspace'])
   deepEqual(getSettingsPages(false, true, '自动保存 保存位置').flatMap(page => page.sections.map(section => section.id)), ['workspace'])
   deepEqual(getSettingsPages(false, true, '账号 邮箱').flatMap(page => page.sections.map(section => section.id)), ['profile'])
-  deepEqual(getSettingsPages(false, true, '常规').flatMap(page => page.sections.map(section => section.id)), ['permissions', 'window', 'models', 'workspace'])
+  deepEqual(getSettingsPages(false, true, '常规').flatMap(page => page.sections.map(section => section.id)), ['permissions', 'window', 'models', 'privacy', 'workspace'])
   deepEqual(getSettingsPages(false, true, '新会话 完全访问').flatMap(page => page.sections.map(section => section.id)), ['permissions'])
   deepEqual(getSettingsPages(false, true, '退出').flatMap(page => page.sections.map(section => section.id)), ['window'])
   deepEqual(getSettingsPages(false, true, '登录 密码').flatMap(page => page.sections.map(section => section.id)), ['password'])

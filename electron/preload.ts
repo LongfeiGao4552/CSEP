@@ -158,6 +158,8 @@ const electronAPI = {
   getMultimediaSettings: input => ipcRenderer.invoke(INVOKE_CHANNELS.MULTIMEDIA_GET_SETTINGS, input),
   mediaQuotePreference: input => ipcRenderer.invoke(INVOKE_CHANNELS.MULTIMEDIA_QUOTE_PREFERENCE, input),
   getSkillImportState: () => ipcRenderer.invoke(INVOKE_CHANNELS.SKILL_IMPORT_STATE),
+  skillCreation: input => ipcRenderer.invoke(INVOKE_CHANNELS.SKILL_CREATION, input),
+  standaloneSkill: input => ipcRenderer.invoke(INVOKE_CHANNELS.STANDALONE_SKILL, input),
   confirmSkillImportConsent: input => ipcRenderer.invoke(INVOKE_CHANNELS.SKILL_IMPORT_CONSENT, input),
   selectSkillImportRoot: () => ipcRenderer.invoke(INVOKE_CHANNELS.SKILL_IMPORT_SELECT_ROOT),
   removeSkillImportRoot: input => ipcRenderer.invoke(INVOKE_CHANNELS.SKILL_IMPORT_REMOVE_ROOT, input),
@@ -382,6 +384,7 @@ const electronAPI = {
   setWindowTheme: theme => ipcRenderer.invoke(INVOKE_CHANNELS.WINDOW_SET_THEME, theme),
   reportRenderFailure: kind => ipcRenderer.invoke(INVOKE_CHANNELS.WINDOW_RENDER_FAILURE, kind),
   windowClose: command => ipcRenderer.invoke(INVOKE_CHANNELS.WINDOW_CLOSE, command),
+  clientPrivacy: command => ipcRenderer.invoke(INVOKE_CHANNELS.CLIENT_PRIVACY, command),
   pasteIntoFocusedEditor: () => ipcRenderer.invoke(INVOKE_CHANNELS.WINDOW_PASTE_INTO_FOCUSED_EDITOR),
   onWindowCloseRequested: callback => {
     windowCloseListeners.add(callback);

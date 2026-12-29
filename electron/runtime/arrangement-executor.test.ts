@@ -462,7 +462,7 @@ describe('TaskRuntime arrangement integration', () => {
     assert.ok(timeline.some(event => event.type === 'arrangement_node_completed'))
     assert.equal(checkpoints.value?.state.status, 'completed')
   })
-  it('loads each selected employee skills', async () => {
+  it('combines each employee’s skills with the Skill selected for the arrangement', async () => {
     const userDataDir = await mkdtemp(join(tmpdir(), 'sep-arrangement-employee-skills-'))
     directories.push(userDataDir)
     const runStore = new TaskRunStore(userDataDir)
@@ -474,7 +474,11 @@ describe('TaskRuntime arrangement integration', () => {
       [employee.subscriptionId, [join(userDataDir, 'skills', 'employee-a')]],
       ['employee-b', [join(userDataDir, 'skills', 'employee-b')]],
     ])
+    const directory = join(userDataDir, 'standalone')
+    const grant = { entryPath: join(directory, 'SKILL.md'), packageRoot: directory, standalone: true as const }
+    const preparations: string[] = []
     const arrangement = twoNodePlan(task.id)
+    arrangement.standaloneSkillIds = ['standalone']
     arrangement.nodes = arrangement.nodes.map((node, index) => ({
       ...node,
       subscriptionId: index === 0 ? employee.subscriptionId : 'employee-b',
@@ -486,6 +490,7 @@ describe('TaskRuntime arrangement integration', () => {
       arrangementCheckpointStore: new MemoryCheckpointStore(),
       getRefreshToken: () => 'refresh-token', onAuthenticationRequired: () => {}, onEvent: () => {}, onApprovalRequest: () => {},
       resolveEmployee: id => id === employee.subscriptionId ? employee : null,
+      prepareStandaloneSkill: async id => { preparations.push(id); return { directory, grant, revision: 3, artifactSha256: 'a'.repeat(64) } },
       authorizeEmployee: async subscriptionId => {
         authorizedSubscriptions.push(subscriptionId)
         const skillPaths = employeeSkills.get(subscriptionId)
@@ -493,7 +498,7 @@ describe('TaskRuntime arrangement integration', () => {
       },
       createWorker: options => {
         contexts.push(options.context)
-        return { async run() {}, async abort() {}, async dispose() {} }
+        return { async run(prompt) { assert.match(prompt, /已选择的 Skill/) }, async abort() {}, async dispose() {} }
       },
     })
 
@@ -502,8 +507,12 @@ describe('TaskRuntime arrangement integration', () => {
 
     assert.deepEqual(contexts.map(context => context.subscriptionId), ['employee-a', 'employee-b'])
     for (const context of contexts) {
-      assert.deepEqual(context.additionalSkillPaths, employeeSkills.get(context.subscriptionId))
+      assert.deepEqual(context.additionalSkillPaths, [...employeeSkills.get(context.subscriptionId)!, directory])
+      assert.deepEqual(context.toolPolicy?.approvedSkillPaths, [grant])
     }
+    assert.deepEqual(preparations, ['standalone', 'standalone'])
+    const records = await runStore.list(scope, task.id)
+    assert.equal(records.filter(run => run.standaloneSkills?.[0]?.id === 'standalone' && run.standaloneSkills[0].revision === 3).length, 2)
     assert.ok(authorizedSubscriptions.includes('employee-a'))
     assert.ok(authorizedSubscriptions.includes('employee-b'))
   })
@@ -1878,5 +1887,111 @@ describe('TaskRuntime arrangement controls', () => {
     assert.equal(checkpoints.value?.state.status, 'stopped')
     assert.equal((runtime as unknown as { pendingFileTools: Map<string, unknown> }).pendingFileTools.size, 0)
     await assert.rejects(() => arrangementRetryApi(runtime).retryTask(task.id, { conversation: false, nodeId: 'node-a' }))
+  })
+
+  it('injects virtualDesktop into non-localOnly scheduled nodes and releases on completion, excluding localOnly and ordinary arrangements', async () => {
+    const userDataDir = await mkdtemp(join(tmpdir(), 'sep-arrangement-vd-'))
+    directories.push(userDataDir)
+    const runStore = new TaskRunStore(userDataDir)
+    const manager = new TaskManager(userDataDir, null, undefined, runStore)
+    await manager.initialize()
+    await manager.setCurrentUser(scope.memberId, scope.enterpriseId)
+
+    const runCase = async (label: string, scheduledOrigin?: WorkPlan['scheduledOrigin']) => {
+      const task = await manager.createTask(
+        label,
+        'goal',
+        userDataDir,
+        employee.subscriptionId,
+        scheduledOrigin ? { id: `task-${label}`, origin: { definitionId: scheduledOrigin.definitionId, occurrenceId: scheduledOrigin.occurrenceId } } : undefined,
+      )
+      const workPlan: WorkPlan = {
+        ...plan(task.id),
+        workspace: { mode: 'shared', path: userDataDir },
+        ...(scheduledOrigin ? { scheduledOrigin } : {}),
+        nodes: [{
+          ...plan(task.id).nodes[0]!,
+          deliverables: [],
+        }],
+      }
+      const acquired: string[] = []
+      const releasedByAgent: string[] = []
+      const releasedByTask: string[] = []
+      let sawVirtualDesktop = false
+      const runtime = new TaskRuntime({
+        taskManager: manager,
+        taskRunStore: runStore,
+        workPlanStore: new MemoryPlanStore(workPlan),
+        arrangementCheckpointStore: new MemoryCheckpointStore(),
+        getRefreshToken: () => 'refresh-token',
+        onAuthenticationRequired: () => {},
+        onEvent: () => {},
+        onApprovalRequest: () => {},
+        resolveEmployee: () => employee,
+        authorizeEmployee: async () => employee,
+        authorizeScheduledEmployee: async () => employee,
+        virtualDesktop: {
+          acquireAgent: async taskId => {
+            acquired.push(taskId)
+            return {
+              width: 1280,
+              height: 800,
+              screenshot: async () => { throw new Error('unused') },
+              act: async () => { throw new Error('unused') },
+              actSequence: async () => { throw new Error('unused') },
+              requestHandoff: async () => ({ resumed: false, note: 'unused' }),
+              release: async () => { releasedByAgent.push(taskId) },
+            }
+          },
+          releaseTask: taskId => { releasedByTask.push(taskId) },
+        },
+        createWorker: options => ({
+          async run() {
+            sawVirtualDesktop = Boolean(options.context.virtualDesktop)
+            const text = JSON.stringify({ nodeId: 'node-a', summary: 'done', finalDeliverables: [] })
+            await options.onEvent({
+              taskId: options.context.taskId,
+              runId: options.context.runId,
+              subscriptionId: options.context.subscriptionId,
+              sequence: 1,
+              type: 'text_delta',
+              occurredAt: Date.now(),
+              data: { text },
+            })
+            await options.onResponseSettled?.({ text, stopReason: 'stop' })
+          },
+          async abort() {},
+          async dispose() {},
+        }),
+        monitor: silentTaskMonitor,
+      })
+
+      await runtime.executeTask(task.id, scheduledOrigin ? { beforeAdmission: () => {} } : undefined)
+      await waitFor(async () => (await manager.getTask(task.id))?.status === TaskStatus.COMPLETED)
+      return { taskId: task.id, acquired, releasedByAgent, releasedByTask, sawVirtualDesktop }
+    }
+
+    const scheduled = await runCase('scheduled-desktop', {
+      definitionId: 'def-1',
+      occurrenceId: 'occ-1',
+      requestedGoal: '打开桌面软件核对数据',
+    })
+    assert.deepEqual(scheduled.acquired, [scheduled.taskId])
+    assert.equal(scheduled.sawVirtualDesktop, true)
+    assert.deepEqual(scheduled.releasedByAgent, [scheduled.taskId])
+    assert.deepEqual(scheduled.releasedByTask, [])
+
+    const wechatLocal = await runCase('scheduled-wechat-local', {
+      definitionId: 'def-2',
+      occurrenceId: 'occ-2',
+      requestedGoal: '微信本地文件汇总',
+      localOnly: true,
+    })
+    assert.deepEqual(wechatLocal.acquired, [])
+    assert.equal(wechatLocal.sawVirtualDesktop, false)
+
+    const ordinary = await runCase('ordinary-arrangement')
+    assert.deepEqual(ordinary.acquired, [])
+    assert.equal(ordinary.sawVirtualDesktop, false)
   })
 })

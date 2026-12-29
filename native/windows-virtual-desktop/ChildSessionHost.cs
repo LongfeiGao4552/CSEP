@@ -399,7 +399,7 @@ namespace CsepVirtualDesktop
             var rpcQueueEvent = new AutoResetEvent(false);
             var loginCompleteEvent = new ManualResetEventSlim(false);
 
-            Action notifyWorkerShutdown = () =>
+            Action<bool> notifyWorkerShutdown = preserveApps =>
             {
                 if (Interlocked.CompareExchange(ref workerShutdownSent, 1, 0) != 0) return;
                 shuttingDown = true;
@@ -424,7 +424,8 @@ namespace CsepVirtualDesktop
                         pipeWriter.WriteLine(JsonWire.Serialize(new Dictionary<string, object>
                         {
                             { "id", "shutdown" },
-                            { "cmd", "shutdown" }
+                            { "cmd", "shutdown" },
+                            { "preserveApps", preserveApps }
                         }));
                         if (pipeReader != null)
                         {
@@ -435,7 +436,7 @@ namespace CsepVirtualDesktop
                                 try { readerRef.ReadLine(); } catch { }
                                 finally { replyDone.Set(); }
                             });
-                            replyDone.Wait(2600);
+                            replyDone.Wait(preserveApps ? 1500 : 3200);
                         }
                     }
                 }
@@ -449,7 +450,7 @@ namespace CsepVirtualDesktop
             int uiCleanupDone = 0;
             Action cleanup = () =>
             {
-                notifyWorkerShutdown();
+                notifyWorkerShutdown(true);
                 if (Interlocked.CompareExchange(ref uiCleanupDone, 1, 0) != 0) return;
                 try { if (inputPipeWriter != null) inputPipeWriter.Dispose(); } catch { }
                 try { if (inputPipeReader != null) inputPipeReader.Dispose(); } catch { }
@@ -913,7 +914,8 @@ namespace CsepVirtualDesktop
 
                         if (cmd == "shutdown")
                         {
-                            notifyWorkerShutdown();
+                            bool preserveApps = JsonWire.GetBool(req, "preserveApps", true);
+                            notifyWorkerShutdown(preserveApps);
                             WriteStdout(new Dictionary<string, object> { { "id", id }, { "ok", true } });
                             try { form.BeginInvoke((Action)(() => { cleanup(); form.Close(); })); } catch { }
                             break;
@@ -931,7 +933,7 @@ namespace CsepVirtualDesktop
                 {
                     if (!shuttingDown)
                     {
-                        notifyWorkerShutdown();
+                        notifyWorkerShutdown(true);
                         try { form.BeginInvoke((Action)(() => { cleanup(); form.Close(); })); } catch { }
                     }
                 }

@@ -46,6 +46,13 @@ export class VirtualDesktopCredentialRequiredError extends Error {
   }
 }
 
+export class VirtualDesktopChildSessionsDisabledError extends Error {
+  constructor(message = 'Windows 本地子会话尚未启用。') {
+    super(message)
+    this.name = 'VirtualDesktopChildSessionsDisabledError'
+  }
+}
+
 export interface VirtualDesktopDriverStartOptions {
   width: number
   height: number
@@ -98,7 +105,7 @@ export interface VirtualDesktopDriver {
   /** Starts continuous binary frame pushing for interactive preview. */
   startFrameStream?(options: VirtualDesktopStreamStartOptions): void
   stopFrameStream?(): void
-  stop(): Promise<void>
+  stop(options?: { preserveApps?: boolean }): Promise<void>
   enableWindowsChildSessions?(): Promise<VirtualDesktopDiagnostics>
   openSystemSettings?(target: 'screen-recording' | 'accessibility' | 'screen-sharing'): Promise<void>
 }
@@ -144,6 +151,8 @@ export interface VirtualDesktopAgent {
     options?: VirtualDesktopScreenshotOptions,
   ): Promise<VirtualDesktopSequenceResult>
   requestHandoff(reason: string, signal?: AbortSignal): Promise<{ resumed: boolean; frame?: VirtualDesktopFrame; note: string; ui?: VirtualDesktopUiSnapshot | null }>
+  /** Releases only if this specific agent handle currently owns the active virtual desktop session. */
+  release?(): Promise<void>
 }
 
 export interface VirtualDesktopRuntimePort {

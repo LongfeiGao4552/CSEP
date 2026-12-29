@@ -171,5 +171,6 @@ describe('pi-virtual-desktop-tools', () => {
     assert.match(prompt, /fill_element/u)
     assert.match(prompt, /crop/u)
     assert.match(prompt, /ui\.elements/u)
+    assert.match(prompt, /自动复用虚拟桌面内已登录的微信/u)
   })
 })

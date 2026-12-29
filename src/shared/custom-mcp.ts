@@ -116,6 +116,16 @@ export const customMcpSummarySchema = z.strictObject({
 })
 export type CustomMcpSummary = z.infer<typeof customMcpSummarySchema>
 
+export const SUBMITTED_MCP_CONFIG = '【已提交自定义 MCP 配置】'
+export const HIDDEN_MCP_CONFIG = '【自定义 MCP 配置】'
+export const hasCustomMcpConfigText = (text: string): boolean => /"mcpServers"\s*:/u.test(text)
+
+export interface ConversationMcpCreation {
+  create(signal?: AbortSignal): Promise<readonly ConversationMcpCreatedServer[]>
+}
+
+export type ConversationMcpCreatedServer = Pick<CustomMcpSummary, 'id' | 'name' | 'tools'> & { revision: string }
+
 // Main-process storage only. Neither credentials nor OAuth discovery URLs cross IPC.
 export const customMcpOAuthSchema = z.strictObject({
   clientId: z.string().min(1).max(4096),
@@ -138,6 +148,7 @@ export interface CustomMcpRuntimeBinding {
     config: CustomMcpServer
     revision: string
     redactUrlPath?: true
+    confirmToolCalls?: true
   }[]
   oauthAccessToken?(id: string, revision: string, signal?: AbortSignal): Promise<string | undefined>
   isCurrent(id: string, revision: string): Promise<boolean>

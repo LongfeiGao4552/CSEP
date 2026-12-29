@@ -3,8 +3,12 @@ import type { WorkDeliverable } from '../../features/enterprise/types';
 import { attachmentDocumentFormat } from '../../shared/document-preview';
 import { DocumentPreviewButton } from '../workspace/DocumentPreviewButton';
 import Markdown, { type Components } from 'react-markdown';
-import { hideCadViewerLinks, hideLocalResultLinks, messageRemarkPlugins } from '../../features/enterprise/message-markdown';
+import { hideCadViewerLinks, hideLocalResultLinks, messageRemarkPlugins, markPrivacyAliases } from '../../features/enterprise/message-markdown';
 import { textCopyHandlers, type CopyMenuHandler } from '../ContentCopyMenu';
+import { CLIENT_PRIVACY_ALIAS } from '../../shared/ipc';
+import { PrivacyAlias } from './ClientPrivacySettings';
+
+const wholeAlias = new RegExp(`^(?:${CLIENT_PRIVACY_ALIAS})$`);
 
 const COPY_FEEDBACK_MS = 2500;
 
@@ -49,6 +53,15 @@ function textOf(children: ReactNode): string {
 }
 
 const Documents = createContext<MessageContentProps['documents']>(undefined);
+const AllowPrivacyReveal = createContext(true);
+
+function MessageCode({ inline, className, children }: { inline: boolean; className?: string; children?: ReactNode }) {
+  const allow = useContext(AllowPrivacyReveal);
+  const value = textOf(children);
+  return allow && inline && wholeAlias.test(value)
+    ? <PrivacyAlias key={value} alias={value} />
+    : <code className={className}>{children}</code>;
+}
 
 // A model path can only select an existing task file. It never becomes an IPC argument or a DOM URL.
 function linkedDocument(url: string, documents: NonNullable<MessageContentProps['documents']>) {
@@ -80,7 +93,8 @@ function MessageLink({ href, children }: { href?: string; children?: ReactNode }
   return <span>{children}</span>;
 }
 const components: Components = {
-  a: MessageLink,
+  a: props => <AllowPrivacyReveal.Provider value={false}><MessageLink {...props} /></AllowPrivacyReveal.Provider>,
+  code: ({ className, children }) => <MessageCode inline={!textOf(children).includes('\n')} className={className}>{children}</MessageCode>,
   img: ({ alt }) => <span className="ent-hint">[图片：{alt || '未加载'}]</span>,
   table: ({ children }) => <div className="ent-markdown-table" tabIndex={0} role="region" aria-label="表格，可横向滚动"><table>{children}</table></div>,
   pre: ({ children }) => <div className="ent-code-block">
@@ -90,10 +104,11 @@ const components: Components = {
 };
 const safeUrl = (url: string): string => /^https?:\/\//i.test(url) ? url : '';
 
-const conversationPlugins = [...messageRemarkPlugins, hideCadViewerLinks];
+const privacyPlugins = [...messageRemarkPlugins, markPrivacyAliases];
+const conversationPlugins = [...privacyPlugins, hideCadViewerLinks];
 
 export const MessageContent = memo(function MessageContent({ content, hideCadViewerLinks: hideViewer, documents, localResultPaths, onCopyMenu }: MessageContentProps) {
-  const plugins = hideViewer ? conversationPlugins : messageRemarkPlugins;
+  const plugins = hideViewer ? conversationPlugins : privacyPlugins;
   return <Documents.Provider value={documents}><div className="ent-markdown" {...(onCopyMenu ? { tabIndex: 0, ...textCopyHandlers(onCopyMenu, content) } : undefined)}>
     <Markdown skipHtml remarkPlugins={localResultPaths?.length ? [...plugins, [hideLocalResultLinks, localResultPaths]] : plugins}
       components={components}

@@ -48,11 +48,17 @@ const taskListFilters = {
 }
 const includeGoal = z.literal(true).optional()
 const creationId = z.string().uuid()
+const runPeriod = z.object({
+  field: z.enum(['startedAt', 'dataRange']), from: z.number().int().nonnegative().safe(), until: z.number().int().nonnegative().safe(),
+}).strict().refine(period => period.from < period.until, 'Use a non-empty time interval')
+const spreadsheetRange = z.object({ sheet: z.string().min(1).max(31), range: z.string().regex(/^[A-Z]{1,3}[1-9][0-9]{0,6}:[A-Z]{1,3}[1-9][0-9]{0,6}$/u) }).strict()
 const query = z.discriminatedUnion('view', [
   z.object({ view: z.literal('tasks'), ...page, ...taskListFilters }).strict(),
   z.object({ view: z.literal('task'), target, includeGoal }).strict(),
-  z.object({ view: z.literal('runs'), target, ...page }).strict(),
+  z.object({ view: z.literal('runs'), target, period: runPeriod.optional(), ...page }).strict(),
   z.object({ view: z.literal('run'), runId: id }).strict(),
+  z.object({ view: z.literal('run_output'), runId: id, nodeId: id, offset: z.number().int().nonnegative().safe().optional() }).strict(),
+  z.object({ view: z.literal('run_file'), runId: id, nodeId: id, deliverableId: id, spreadsheetRange: spreadsheetRange.optional() }).strict(),
   z.object({ view: z.literal('creations'), ...page }).strict(),
   z.object({ view: z.literal('creation'), creationId }).strict(),
 ])
@@ -92,10 +98,14 @@ export const scheduleManagementParameterSchemas = {
   [SCHEDULE_QUERY_TOOL]: z.object({
     view: z.enum(query.options.map(option => option.shape.view.value)),
     ...page,
+    offset: z.number().int().nonnegative().safe().optional(),
     ...taskListFilters,
     target: target.optional(),
     includeGoal,
     runId: id.optional(),
+    nodeId: id.optional(),
+    deliverableId: id.optional(),
+    spreadsheetRange: spreadsheetRange.optional(),
     creationId: creationId.optional(),
   }).strict(),
   [UPDATE_SCHEDULED_TASK_TOOL]: z.object({

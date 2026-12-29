@@ -91,6 +91,22 @@ async function mount(overrides: { work?: Partial<Parameters<Component>[0]['work'
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve))
 
+test('sends a follow-up from a failed arrangement', async () => {
+  const page = await mount({ work: { status: 'failed' } })
+  const message = '这次失败在哪一步？'
+  const { composer } = page.render()
+  assert.equal(composer.disabled, false)
+  assert.match(composer.followup?.placeholder ?? '', /失败原因/)
+  assert.ok(composer.followup?.prompts?.some(prompt => prompt.label === '分析失败原因'))
+  const submitted = page.send(message)
+  const { input, resolve } = page.requests[0]!
+  assert.equal(input.taskId, 'task')
+  assert.equal(input.message, message)
+  resolve({ success: true, discussion: { taskId: 'task', messages: [{ id: input.requestId, role: 'user', content: message, createdAt: 1 }] } })
+  assert.equal(await submitted, true)
+  page.dispose()
+})
+
 test('shows a submitted message before the reply, then reconciles without duplicating it', async () => {
   const page = await mount()
   const sent = page.send('Where is the cover?')

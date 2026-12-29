@@ -21,6 +21,7 @@ export interface ConversationParticipant {
 }
 
 export interface ConversationArrangement {
+  standaloneSkillId?: string
   kind?: 'employee' | 'general'
   modelId?: string
   participants: ConversationParticipant[]
@@ -259,6 +260,7 @@ export interface RequestedTaskPermissionPolicy {
 }
 
 export interface ArrangementExecutionSettings {
+  standaloneSkillIds?: string[]
   knowledge?: KnowledgeSelection
   nodeKnowledge?: Array<{ nodeId: string; knowledge: KnowledgeSelection | null }>
   modelId?: string
@@ -277,6 +279,7 @@ export interface EffectiveTaskPermissionPolicy {
 }
 
 export interface ArrangementDraft {
+  standaloneSkillIds?: string[]
   knowledge?: KnowledgeSelection
   planningModelId?: string
   planningRequestId?: string
@@ -308,6 +311,7 @@ export interface ArrangementDraft {
 }
 
 export interface WorkPlan {
+  standaloneSkillIds?: string[]
   /** Explicit desktop consent; a full-local preset alone is not a conversation grant. */
   conversationFullFileAccess?: true
   scheduledOrigin?: import('../../src/shared/scheduled-tasks').ScheduledOrigin & {

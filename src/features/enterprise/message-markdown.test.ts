@@ -3,6 +3,8 @@ import { afterEach, beforeEach, test } from 'node:test'
 import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MessageContent } from '../../components/enterprise/MessageContent'
+import { privacyMappingPage } from '../../components/enterprise/ClientPrivacySettings'
+import type { ClientPrivacyMapping } from '../../shared/ipc'
 import { FeedbackProvider } from '../../components/feedback/FeedbackProvider'
 import { messageSummary } from './message-markdown'
 
@@ -67,6 +69,21 @@ test('literal stars in inline code, fenced code and escaped text stay literal', 
   assert.match(html, /<p>\*\*保留星号\*\*<\/p>/)
   assert.doesNotMatch(html, /<strong>/)
 })
+
+test('sensitive mappings filter before pagination and clamp to the available pages', () => {
+  const rows: ClientPrivacyMapping[] = Array.from({ length: 23 }, (_, index) => ({
+    alias: `fixture-alias-${index}`, category: index % 2 === 0 ? '手机号' : '邮箱', at: index,
+  }))
+  const last = privacyMappingPage(rows, '', '', 99, 10)
+  assert.deepEqual([last.total, last.current, last.pages], [23, 3, 3])
+  assert.deepEqual(last.rows.map(row => row.alias), ['fixture-alias-20', 'fixture-alias-21', 'fixture-alias-22'])
+  const filtered = privacyMappingPage(rows, ' FIXTURE-ALIAS-2 ', '手机号', 1, 2)
+  assert.deepEqual(filtered.rows.map(row => row.alias), ['fixture-alias-2', 'fixture-alias-20'])
+  assert.deepEqual([filtered.total, filtered.pages], [3, 2])
+  assert.equal(privacyMappingPage(rows, '邮箱', '', 1, 20).total, 11)
+  assert.deepEqual(privacyMappingPage(rows, 'no match', '', 3, 10), { total: 0, pages: 1, current: 1, rows: [] })
+})
+
 
 test('unfinished streamed markers stay readable and render when the closing marker arrives', () => {
   assert.match(render('**实际规格：'), /<p>\*\*实际规格：<\/p>/)

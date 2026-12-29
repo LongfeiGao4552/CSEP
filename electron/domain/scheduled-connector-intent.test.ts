@@ -17,13 +17,16 @@ test('detects connector actions after time and verification clauses, including n
   assert.deepEqual(missingScheduledConnectors('核验后调用飞书工具，再通过企业微信通知。', plan('通知')), ['feishu', 'wecom'])
   assert.deepEqual(missingScheduledConnectors('不要通过钉钉发送，改为通过飞书发送。', plan('通知')), ['feishu'])
   for (const text of ['用钉钉给测试收件人发一条消息。', '给测试收件人发送钉钉私聊消息。',
-    '在钉钉上向测试收件人发送消息。', '请在钉钉中通知测试收件人。']) {
+    '在钉钉上向测试收件人发送消息。', '请在钉钉中通知测试收件人。',
+    '创建定时任务：给钉钉用户测试收件人发送消息：测试。', '向钉钉群成员发送通知。']) {
     assert.deepEqual(missingScheduledConnectors(text, plan('发送并核验。')), ['dingtalk'], text)
     assert.deepEqual(missingScheduledConnectors('发送并核验。', plan(text)), ['dingtalk'], text)
   }
+  assert.deepEqual(missingScheduledConnectors('向飞书群发送通知，给企业微信用户小李发送消息。', plan('核验。')), ['feishu', 'wecom'])
   for (const text of ['到点后请勿使用钉钉。', '不要再通过钉钉发送。', '请说明如何使用飞书。', '正文为“请通过钉钉发送”。',
     '不要用钉钉发送。', '不要在钉钉上发送。',
-    'Do not use GitHub.', 'Never send via DingTalk.', 'Discuss the use of GitHub.', '不要调用飞书工具。']) {
+    'Do not use GitHub.', 'Never send via DingTalk.', 'Discuss the use of GitHub.', '不要调用飞书工具。',
+    '无需向钉钉用户发送消息。', '整理转发给飞书用户的通知记录。', '正文为“给钉钉用户发送消息”。']) {
     assert.deepEqual(missingScheduledConnectors(text, plan('仅整理文本。')), [], text)
   }
 })
