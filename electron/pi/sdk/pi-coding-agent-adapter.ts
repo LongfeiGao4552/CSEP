@@ -1,4 +1,4 @@
-import { customMcpNameKey, customMcpSearchName, findCustomMcpByName } from '../../../src/shared/custom-mcp'
+import { customMcpNameKey, customMcpSearchName, findCustomMcpByName, type CustomMcpRuntimeBinding } from '../../../src/shared/custom-mcp'
 import { connectorIdSchema, connectorNames } from '../../../src/shared/connectors'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -1178,6 +1178,32 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
         revision: server.revision,
         names: mcp.tools.filter(tool => tool.name.startsWith('mcp__' + customMcpServerName(server.id) + '__')).map(tool => tool.name),
       }]))
+      const loadCustomServer = async (binding: CustomMcpRuntimeBinding, server: CustomMcpRuntimeBinding['servers'][number], signal?: AbortSignal) => {
+        const loaded = customLoads.get(server.id)
+        if (loaded?.revision === server.revision && loaded.names.length) return loaded.names
+        const remote = await attachCustomMcp({ tools: [], permissions: new Map(), dispose: async () => {} },
+          { ...binding, servers: [server] }, config.workspaceDir, signal)
+        try {
+          const current = await binding.isCurrent(server.id, server.revision)
+          signal?.throwIfAborted()
+          config.assertToolCurrent?.()
+          if (disposed || !current || !remote.tools.length) return []
+          const names = remote.tools.map(tool => tool.name)
+          const active = pi.getActiveTools().filter(name => !loaded?.names.includes(name))
+          const permissions = new Map(mcp.permissions)
+          for (const name of loaded?.names ?? []) permissions.delete(name)
+          for (const [name, permission] of remote.permissions) permissions.set(name, permission)
+          Object.assign(mcp, { permissions })
+          toolPolicy?.allowedTools.push(...names)
+          for (const tool of remote.tools) registerMcpTool(tool)
+          pi.setActiveTools([...new Set([...active, ...names])])
+          runtimes.push(remote)
+          customLoads.set(server.id, { revision: server.revision, names })
+          return names
+        } finally {
+          if (!runtimes.includes(remote)) await remote.dispose()
+        }
+      }
       const builtinId = Type.Union(connectorIdSchema.options.map(id => Type.Literal(id)))
       const customName = Type.String({ minLength: 1, maxLength: 64 })
       const description = [
@@ -1230,31 +1256,9 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
                 server = findServer(binding)
               }
               if (!binding || !server || disposed) return result('自定义 MCP 尚未启用，未调用该服务。')
-              const loaded = customLoads.get(server.id)
-              if (loaded?.revision === server.revision && loaded.names.length) return result('可用工具：' + loaded.names.join('、'))
-              const remote = await attachCustomMcp({ tools: [], permissions: new Map(), dispose: async () => {} },
-                { ...binding, servers: [server] }, config.workspaceDir, signal)
-              try {
-                const current = await binding.isCurrent(server.id, server.revision)
-                signal?.throwIfAborted()
-                config.assertToolCurrent?.()
-                if (disposed || !current) return result('自定义 MCP 配置已失效。')
-                if (!remote.tools.length) return result('无法加载该自定义 MCP 的工具，请检查连接器配置。')
-                const names = remote.tools.map(tool => tool.name)
-                const active = pi.getActiveTools().filter(name => !loaded?.names.includes(name))
-                const permissions = new Map(mcp.permissions)
-                for (const name of loaded?.names ?? []) permissions.delete(name)
-                for (const [name, permission] of remote.permissions) permissions.set(name, permission)
-                Object.assign(mcp, { permissions })
-                toolPolicy?.allowedTools.push(...names)
-                for (const tool of remote.tools) registerMcpTool(tool)
-                pi.setActiveTools([...new Set([...active, ...names])])
-                runtimes.push(remote)
-                customLoads.set(server.id, { revision: server.revision, names })
-                return result('连接器已就绪。请使用以下工具继续当前任务：' + names.join('、'))
-              } finally {
-                if (!runtimes.includes(remote)) await remote.dispose()
-              }
+              const names = await loadCustomServer(binding, server, signal)
+              return result(names.length ? '连接器已就绪。请使用以下工具继续当前任务：' + names.join('、')
+                : '无法加载该自定义 MCP 的工具，请检查连接器配置。')
             }
             if (!resolveConnector) return result('本任务无法连接内置服务。')
             const { connectorId } = target
@@ -1432,7 +1436,8 @@ export function buildExtensions(config: PiAgentSessionConfig, mcp: McpRuntime, p
       const registeredMcp = mcp.permissions.has(toolName)
       const mailAssistantCommand = registeredMcp && toolName === 'mail_assistant_execute'
       const discussionConnector = config.requireConnectorApproval && registeredMcp && mcp.isConnectorTool?.(toolName)
-      const checkConnector = discussionConnector || mailAssistantCommand
+      const customConfirmation = toolName.startsWith('mcp__custom-') && mcp.permissions.get(toolName) === 'confirm-each'
+      const checkConnector = discussionConnector || mailAssistantCommand || customConfirmation
       if ((registeredMcp || toolName === OFFICE_TOOL_NAME && mcp.builtinOffice) && !pi.getActiveTools().includes(toolName)) {
         await config.reportPolicyEvent?.('unknown_tool_blocked', { toolName, reason: 'Tool is not active for this run.' })
         return { block: true, reason: `Unknown tool: ${toolName} - default deny` }

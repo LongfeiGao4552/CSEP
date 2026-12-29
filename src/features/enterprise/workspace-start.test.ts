@@ -11,6 +11,7 @@ import { runtimeKey } from '../../shared/work-activity'
 import { resolveTaskModel } from '../../shared/model-preferences'
 import { conversationDocument, defaultConversationRunSettings, CONVERSATION_FULL_FILE_ACCESS_CONFIRMATION } from './run-settings'
 import { hasConversationInput } from './conversation-input'
+import { hasCustomMcpConfigText } from '../../shared/custom-mcp'
 import type { AttachmentView } from '../../shared/attachment-contracts'
 import { GENERAL_ASSISTANT_ID } from './general-assistant'
 import type { ElectronAPI } from '../../shared/ipc'
@@ -73,6 +74,7 @@ function mountWorkspace(cancelTask: (id: string, reason: string) => Promise<{ su
     './general-assistant': { GENERAL_ASSISTANT_ID, generalAssistant: () => ({ id: GENERAL_ASSISTANT_ID, allowedModels: ['model-a', 'model-b'] }) },
     './run-settings': { conversationDocument, defaultConversationRunSettings, CONVERSATION_FULL_FILE_ACCESS_CONFIRMATION },
     './conversation-input': { hasConversationInput },
+    '../../shared/custom-mcp': { hasCustomMcpConfigText },
     '../../shared/model-preferences': { resolveTaskModel },
     './task-read-cache': { mergeTaskUpdate },
     './work-mapping': { getArrangementDisplayEvents: () => [], buildWorkItem: ({ task }: { task: TaskReadView }) => ({

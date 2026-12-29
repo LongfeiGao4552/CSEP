@@ -33,6 +33,7 @@ import { bindDesktopWechatTools, type WechatOutboundPort } from './wechat-outbou
 import { scheduledWechatDeliveryPreview } from '../../src/shared/scheduled-wechat-delivery'
 import { describeScheduledDataRange } from '../../src/shared/scheduled-data-range'
 import type { TaskOwnerScope } from '../data/scope-path'
+import { HIDDEN_MCP_CONFIG, SUBMITTED_MCP_CONFIG, type ConversationMcpCreation } from '../../src/shared/custom-mcp'
 import { isTaskExecutionStatus } from '../domain/task-state-machine'
 import { createAttachmentAliasRegistry, createConversationAttachmentPrivacy, prepareConversationAttachments } from './conversation-attachments'
 import { bindConversationMediaPath } from './conversation-media-path'
@@ -41,7 +42,7 @@ import type { ConversationScriptBackend } from './conversation-script-runtime'
 import { scriptJobDeferred, type ScriptJobRequest, type ScriptJobSnapshot } from './script-job-manager'
 import type { ScopedScriptJobs, ScriptJobPublication } from './scoped-script-jobs'
 import type { NativeExecutionFixtureHost } from '../domain/native-execution-fixture'
-import { CONNECT_TASK_CONNECTOR, isBrowserHandoffRequest, NATIVE_FIXTURE_EXTERNAL_WRITE, nativeFixtureExternalWriteSchema } from '../../src/shared/tool-approval'
+import { CONNECT_TASK_CONNECTOR, isBrowserHandoffRequest, NATIVE_FIXTURE_EXTERNAL_WRITE, nativeFixtureExternalWriteSchema, taskConnectorInput } from '../../src/shared/tool-approval'
 import type { ToolAuthorizationRequest } from '../../src/shared/types'
 import { ORIGINAL_DOCUMENT_REPLACE_TOOL } from '../../src/shared/python-tool'
 import { runSkillDisplay } from '../common/run-skill-display'
@@ -165,6 +166,8 @@ export interface ConversationExecutorOptions {
   wechatScheduledResults?: ScheduledWechatResultStore
   scheduledFollowupPaths?: import('../data/document-preview-store').DocumentPreviewStore['scheduledFollowupPaths']
   submitConversationSchedule?: SubmitConversationSchedule
+  takeConversationMcp?: (owner: TaskOwnerScope, source: { initialDraftId: string } | { taskId: string; messageId: string },
+    prompt: string, assertActive: () => void) => ConversationMcpCreation | undefined
   hasConversationScheduleDrafts?: (taskId: string, legacySources?: ReadonlyMap<string, string>) => Promise<boolean>
   scheduledTaskManagement?: ScheduleManagementServices['service']
   scheduledCreationManagement?: ScheduleManagementServices['creations']
@@ -807,6 +810,16 @@ export class ConversationExecutor {
       )
       virtualDesktop = virtualDesktopAvailable && this.options.virtualDesktop
         ? await this.options.virtualDesktop.acquireAgent(taskId, mediaSignal) : undefined
+      const submittedMcpConfig = queued.prompt.includes(SUBMITTED_MCP_CONFIG)
+      const hasMcpConfig = submittedMcpConfig || queued.prompt.includes(HIDDEN_MCP_CONFIG)
+      const mcpCreation = scope && desktopChat && !wechat && !wecom && !fixture && !task.scheduledFollowup &&
+        !queued.scriptSummary && !scheduleDraftTurn && submittedMcpConfig
+        ? this.options.takeConversationMcp?.(scope, queued.messageId
+          ? { taskId, messageId: queued.messageId } : { initialDraftId: plan.sourceDraftId }, queued.prompt, () => {
+          mediaSignal.throwIfAborted()
+          assertConversationScope?.()
+          if (!isActiveTurn()) throw new AppError('INVALID_STATE', { message: '创建请求所属的会话轮次已结束。' })
+        }) : undefined
       worker = this.options.createWorker({
         context: {
           taskId,
@@ -907,6 +920,8 @@ export class ConversationExecutor {
         onApprovalRequest: async (request, detection) => {
           assertWechat()
           if (request.toolName === CONNECT_TASK_CONNECTOR) {
+            const target = taskConnectorInput.safeParse(request.input)
+            if (hasMcpConfig && target.success && 'customMcpName' in target.data) return false
             return !wechat && !wecom && !task.scheduledOrigin && isActiveTurn() &&
               await this.options.approvals.requestTaskTool(request, undefined, false, undefined, mediaSignal) && isActiveTurn()
           }
@@ -984,6 +999,24 @@ export class ConversationExecutor {
         `【本会话成果目录】${JSON.stringify(artifactDirectory.relativePath)}`)
       if (attachmentText) turnContext.push(`【已授权附件内容】\n${attachmentText}`)
       if (originals.turnContext) turnContext.push(originals.turnContext)
+      if (hasMcpConfig) {
+        workerPrompt += '\n\n本轮配置由客户端处理。根据校验信息或保存回执答复；不要让用户重复填写连接表单。'
+      }
+      if (mcpCreation) {
+        try {
+          const created = await mcpCreation.create(mediaSignal)
+          const receipt = created.map(({ name, tools }) => ({ name, discoveredToolCount: tools.length }))
+          workerPrompt += '\n\n【自定义 MCP 保存回执】已保存并启用。' + JSON.stringify(receipt) +
+            '。用户要求后续操作时，使用本轮实际可用的对应工具继续。如果工具未加载，请如实说明。'
+        } catch (error) {
+          mediaSignal.throwIfAborted()
+          assertConversationScope?.()
+          const message = error instanceof AppError ? error.message : '创建失败，请稍后重新发送配置。'
+          workerPrompt += '\n\n【自定义 MCP 保存回执】' + message
+        }
+      } else if (submittedMcpConfig) {
+        workerPrompt += '\n\n本轮没有可用的自定义 MCP 配置草稿。请提示用户在普通桌面会话中重新发送配置。'
+      }
       if (followupRun && scope && this.options.scheduledFollowupPaths && toolPolicy?.fileAccess === 'local' && toolPolicy.allowedTools.includes('read')) {
         const policy = toolPolicy
         assertConversationScope?.()
