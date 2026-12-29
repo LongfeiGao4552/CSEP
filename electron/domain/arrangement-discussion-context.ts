@@ -1,6 +1,7 @@
 import type { ArrangementExecutionSnapshot, ArrangementMediaSummary, ArrangementNodeExecutionSnapshot, ArrangementOutputFile } from '../../src/shared/types'
 import type { ScheduledOperation } from '../../src/shared/scheduled-tasks'
 import { matchesDeliveryPath } from './arrangement-delivery'
+import { redactModelTraceText, redactText } from '../common/redact'
 import type { EffectiveTaskPermissionPolicy, WorkPlan } from './arrangement-plan'
 
 export interface ArrangementDiscussionToolAccess {
@@ -10,7 +11,7 @@ export interface ArrangementDiscussionToolAccess {
 
 export interface ArrangementDiscussionExecution {
   status: ArrangementExecutionSnapshot['status'] | null
-  nodes: Array<Pick<ArrangementNodeExecutionSnapshot, 'nodeId' | 'status' | 'finalFiles'>>
+  nodes: Array<Pick<ArrangementNodeExecutionSnapshot, 'nodeId' | 'status' | 'finalFiles'> & { error?: string | null }>
   outputFiles: ArrangementOutputFile[]
   media: Array<ArrangementMediaSummary & { generationStatus?: string; saveStatus?: string }>
 }
@@ -39,7 +40,7 @@ export interface ArrangementDiscussionInterpreterInput {
     status: string
     workspace: string | null
     scheduled?: { operations: DiscussionScheduledOperation[] }
-    nodes: Array<{ id: string; title: string; state: string | null; dependsOn: string[] }>
+    nodes: Array<{ id: string; title: string; state: string | null; dependsOn: string[]; issue?: string }>
     files: Array<{ relativePath: string; verification: 'accepted-delivery' | 'workspace-output'; nodeId?: string; artifactId?: string }>
     media: Array<Pick<ArrangementMediaSummary, 'nodeId' | 'kind' | 'phase' | 'issue' | 'operation'> & {
       generationStatus?: string
@@ -65,7 +66,12 @@ export function discussionExecutionDetails(plan: WorkPlan, execution: Arrangemen
   ArrangementDiscussionInterpreterInput['selectedExecution'], 'nodes' | 'files' | 'media'
 > {
   const states = new Map(execution?.nodes.map(node => [node.nodeId, node]))
-  const nodes = plan.nodes.map(node => ({ id: node.id, title: node.title, state: states.get(node.id)?.status ?? null, dependsOn: node.dependsOn }))
+  const nodes = plan.nodes.map(node => {
+    const state = states.get(node.id)
+    const issue = state?.error && redactText(redactModelTraceText(state.error), 400)
+    return { id: node.id, title: node.title, state: state?.status ?? null, dependsOn: node.dependsOn,
+      ...(issue ? { issue } : {}) }
+  })
   const files = new Map<string, ArrangementDiscussionInterpreterInput['selectedExecution']['files'][number]>()
   for (const node of plan.nodes) {
     const state = states.get(node.id)

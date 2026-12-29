@@ -471,7 +471,8 @@ export class ArrangementService {
     if (!result) return null
     const { checkpoint, media, outputFiles } = result
     return { status: checkpoint?.state.status ?? null, media, outputFiles,
-      nodes: checkpoint?.state.nodes.map(node => ({ nodeId: node.nodeId, status: node.status, finalFiles: node.delivery?.finalFiles ?? [] })) ?? [] }
+      nodes: checkpoint?.state.nodes.map(node => ({ nodeId: node.nodeId, status: node.status, error: node.error,
+        finalFiles: node.delivery?.finalFiles ?? [] })) ?? [] }
   }
 
   private async readExecutionEvidence(taskId: string, discussionPlanHash?: string) {

@@ -29,6 +29,7 @@ import { ArrangementMediaService } from '../service/arrangement-media-service'
 import { MediaService } from '../service/media-service'
 import { AppError } from '../errors/app-error'
 import { ScheduledTaskService } from '../service/scheduled-task-service'
+import { bindConversationScheduleManagement } from './conversation-schedule-management'
 import { ScheduledTaskRunner } from '../service/scheduled-task-runner'
 import { ScheduledOperations } from '../service/scheduled-operations'
 import { attachConnectorTools } from '../pi/sdk/pi-connector-tools'
@@ -254,17 +255,18 @@ for (const mode of ['sent', '12:43', '13:24', 'generic-connector', 'remote-conne
     const externalWorkBlocked = mode === 'report-only' || mode === 'redirect-and-required-operation' || mode === 'blocked-action'
     const blockedSummary = '无法发送消息，当前连接器不支持该操作。'
     const noSend = python || mode === 'file-only' || externalWorkBlocked || mode === 'self-report' || redirect
+    const metricReport = mode === 'report-only'
     const jsonRecords = mode === 'verified-json-records' || mode === 'wrong-json-count' || mode === 'unsupported-json-shape'
     const assessRemote = jsonRecords || mode === 'verified-remote' || mode === 'wrong-reference' || mode === 'optional-evidence-unavailable' || mode === 'submitted-remote' || mode === 'broken-receipt'
     const usesRemote = mode === 'remote-connector' || assessRemote
     const usesQQMail = mode === 'qqmail-submitted' || mode === 'qqmail-with-auxiliary-rejection' || mode === 'qqmail-rejected'
     const requiresAuxiliaryProbe = (assessRemote && mode !== 'optional-evidence-unavailable' && mode !== 'unsupported-json-shape') || mode === 'qqmail-with-auxiliary-rejection'
     const confirmedRemote = jsonRecords || mode === 'verified-remote' || mode === 'wrong-reference'
-    const reportPath = jsonRecords ? 'records.json' : 'report.txt'
-    const reportBody = mode === 'unsupported-json-shape' ? '{"count":2}' : jsonRecords ? '[{"id":1},{"id":2}]' : 'Report findings'
+    const reportPath = jsonRecords || metricReport ? 'records.json' : 'report.txt'
+    const reportBody = metricReport ? '{"orders":0}' : mode === 'unsupported-json-shape' ? '{"count":2}' : jsonRecords ? '[{"id":1},{"id":2}]' : 'Report findings'
     const reportDigest = createHash('sha256').update(reportBody).digest('hex')
     const referenceDigest = mode === 'wrong-reference' || mode === 'optional-evidence-unavailable' ? '0'.repeat(64) : reportDigest
-    const fileClause = usesQQMail ? '生成报告' : jsonRecords ? `生成文件“${reportPath}”，记录数必须为 ${mode === 'wrong-json-count' ? 3 : 2} 条`
+    const fileClause = metricReport ? '在 records.json 中提供已结订单数' : usesQQMail ? '生成报告' : jsonRecords ? `生成文件“${reportPath}”，记录数必须为 ${mode === 'wrong-json-count' ? 3 : 2} 条`
       : `生成文件“${reportPath}”，文件的 SHA-256 必须为 ${referenceDigest}`
     const connectorId = usesRemote ? 'github' : usesQQMail || mode === 'generic-connector' ? 'qqmail' : 'dingtalk'
     const remoteTool = testConnectorCatalog('github', connectionRevision).connectors[0]!.tools[0]!.name
@@ -433,11 +435,15 @@ for (const mode of ['sent', '12:43', '13:24', 'generic-connector', 'remote-conne
     const runner = new ScheduledTaskRunner({ scope: scopePort, tasks, workPlans, metadata, checkpoints, runs, storage,
       authorize: async () => employee, now: () => now, execution: async () => runtime })
     const service = new ScheduledTaskService({ scope: scopePort, repository: storage, employee: async () => employee,
+      resultFiles: new DocumentPreviewStore(root, workPlans, checkpoints),
       planner: async () => python ? { ...plan, deliverables: fileless ? [] : plan.deliverables, completionRequirements: [
         { kind: 'action', id: 'run', tool: 'run_python', action: '执行', target: 'check.py' },
       ] } : fileless ? { ...plan, deliverables: [], completionRequirements: ['胡锐', '赵宇杭'].map((target, index) => ({
         kind: 'action' as const, id: 'send-' + index, tool: 'dingtalk_execute', action: 'chat +dm', target,
-      })) } : assessRemote || usesQQMail ? { ...plan,
+      })) } : metricReport ? { ...plan, deliverables: [{ ...plan.deliverables[0], path: reportPath, format: 'json' }],
+        assessmentItems: [{ kind: 'file', title: '订单报表', source: fileClause, deliverableId: 'report', metrics: [
+          { id: 'orders', name: '订单数', unit: '笔', definition: '已结订单', path: ['orders'] },
+        ] }] } : assessRemote || usesQQMail ? { ...plan,
         ...(jsonRecords ? { deliverables: [{ ...plan.deliverables[0], path: reportPath, format: 'json' }] } : {}), assessmentItems: [
         { kind: 'file', title: '报告', source: fileClause, deliverableId: 'report', ...(assessRemote ? { contentCheck: fileClause } : {}) },
         usesQQMail ? { kind: 'external', title: '发送邮件', source: qqMailClause, target: recipient, action: 'message.send', tool: 'qqmail_execute' }
@@ -456,7 +462,7 @@ for (const mode of ['sent', '12:43', '13:24', 'generic-connector', 'remote-conne
     const input: ScheduleInput = { name: 'Report', goal: assessRemote || usesQQMail ? deliveryGoal : mode === 'redirect-log-only' ? 'Verify public sources and produce a report, without publishing it.'
       : python ? 'Run check.py locally' : mode === 'file-only' ? 'Produce a report' : mode === 'generic-connector'
       ? '用已连接的邮箱在原邮件线程里回复收到。' : mode === 'remote-connector' ? 'Publish the status update.'
-        : mode === 'table-search' ? '查找钉钉 AI 表格销售1，生成报告。' : mode === '12:43' || mode === '13:24' ? naturalGoals[mode] : dingtalkGoal,
+        : mode === 'table-search' ? '查找钉钉 AI 表格销售1，生成报告。' : mode === '12:43' || mode === '13:24' ? naturalGoals[mode] : metricReport ? `${dingtalkGoal}，${fileClause}` : dingtalkGoal,
       subscriptionId: 'sub', modelId: 'model', workDir: boundWorkspace?.path ?? root, scheduledAt, timezone: 'Asia/Shanghai',
       ...(boundWorkspace ? { workspaceIdentity: boundWorkspace.identity } : {}),
       ...(unknown || assessRemote ? { recurrence: { frequency: 'daily', interval: 1 } as const } : {}),
@@ -491,12 +497,30 @@ for (const mode of ['sent', '12:43', '13:24', 'generic-connector', 'remote-conne
       if (mode === 'report-only') {
         assert.equal(occurrence.plan.completionRequirements?.length ?? 0, 0)
         assert.match(occurrence.error!.message, /未完成必要的查询或外部操作/u)
+        const signal = new AbortController().signal
+        const result = await service.readRunResult(occurrence.id, signal)
+        assert.equal(result.issue?.code, 'SCHEDULED_OUTCOME_MISSING')
+        assert.deepEqual(result.metrics.map(metric => metric.value), [0])
+        assert.equal(result.reports?.[0]?.name, reportPath)
+        const file = await service.readRunResultFile(occurrence.id, 'employee-work', 'report', signal)
+        assert.equal(file.bytes.toString(), reportBody)
+        const options = { service, signal, isCurrent: () => true, readOnly: true,
+          conversationIds: async () => new Set<string>(), approve: async () => assert.fail('report reads never require write approval') }
+        const request = { tool: 'query_scheduled_tasks', input: { view: 'run_file', runId: occurrence.id,
+          nodeId: 'employee-work', deliverableId: 'report' } } as const
+        const detail = await bindConversationScheduleManagement({ ...options, readReports: {} })(request)
+        assert.partialDeepStrictEqual(detail, { status: 'ok', data: { text: reportBody, truncated: false } })
+        assert.equal((await bindConversationScheduleManagement(options)(request)).status, 'failed')
+        await assert.rejects(service.readRunResultFile(occurrence.id, 'different-node', 'report', signal), { code: 'NOT_FOUND' })
+        await tasks.setCurrentUser('other-member', scope.enterpriseId)
+        await assert.rejects(service.readRunResult(occurrence.id, signal), { code: 'NOT_FOUND' })
+        await tasks.setCurrentUser(scope.memberId, scope.enterpriseId)
       }
       if (!fileless) assert.equal((await checkpoints.get(scope, occurrence.taskId))?.state.nodes[0].delivery?.finalFiles[0]?.path, reportPath)
     } else if (mode !== 'stopped-before-submit') {
       assert.equal((await tasks.getTask(occurrence.taskId))?.status, 'completed')
       assert.equal(occurrence.error, null)
-      assert.equal(occurrence.contentEvidence, undefined)
+      assert.equal(occurrence.contentEvidence?.[0]?.count, jsonRecords && mode !== 'unsupported-json-shape' ? 2 : undefined)
       assert.equal(occurrence.attempts[0].status, 'completed')
       assert.equal(occurrence.attempts[0].error, null)
       assert.equal(occurrence.nextRetryAt, null)

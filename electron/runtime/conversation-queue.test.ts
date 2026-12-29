@@ -577,6 +577,7 @@ test('shared WeChat turns use the desktop queue, Pi history, and native scheduli
     },
     scheduledTaskManagement: {
       list: async () => ({ definitions: [definition, disabled], occurrences: [successful, failed], schedulerState: 'running' }),
+      readRunResult: unexpected, readRunOutput: unexpected, readRunResultFile: unexpected,
       pause: async () => { pauses++; return { ...definition, enabled: false, nextRunAt: null } },
       updateConversationSchedule: async (id, revision, changes, guard) => {
         guard()

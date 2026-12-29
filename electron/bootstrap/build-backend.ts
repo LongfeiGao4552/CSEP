@@ -942,6 +942,13 @@ class BackendRuntime {
         this.browserWorkspaceHost?.close(scope, scheduleLoginPrefix + id)
       },
       conversationFollowup: async taskId => (await this.taskManager.getTask(taskId))?.scheduledFollowup,
+      resultFiles: previewFiles,
+      readResultNodes: async (scope, run) => {
+        const checkpoint = await this.arrangementCheckpoints.get(scope, run.taskId, { readOnly: true })
+        return checkpoint?.planHash === `${run.id}:${run.revision}`
+          ? checkpoint.state.nodes.map(node => ({ id: node.nodeId, status: node.status, error: node.error, output: node.output }))
+          : []
+      },
       nativeScriptsForNewDefinitions: packagedNativeScripts()?.scheduled === true,
       connectorSnapshot: (scope, workspaceDir) => this.connectors.scheduledCatalog(scope, workspaceDir),
       isolatedDevelopmentProfile: !app.isPackaged && basename(userDataDir) === 'CSEP-Native-Development',

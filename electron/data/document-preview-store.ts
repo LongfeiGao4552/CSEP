@@ -57,10 +57,19 @@ export class DocumentPreviewStore {
 
   async scheduledDeliveries(scope: TaskOwnerScope, run: ScheduledOccurrence): Promise<RegisteredScheduledDelivery[]> {
     if (run.status !== 'completed') return []
+    return this.listScheduledDeliveries(scope, run, true)
+  }
+
+  async scheduledResultDeliveries(scope: TaskOwnerScope, run: ScheduledOccurrence): Promise<RegisteredScheduledDelivery[]> {
+    if (run.status !== 'completed' && run.status !== 'failed') return []
+    return this.listScheduledDeliveries(scope, run, false)
+  }
+
+  private async listScheduledDeliveries(scope: TaskOwnerScope, run: ScheduledOccurrence, requireCompleted: boolean): Promise<RegisteredScheduledDelivery[]> {
     const readOnly = { readOnly: true }
     const [plan, checkpoint] = await Promise.all([this.plans.get(scope, run.taskId, readOnly), this.checkpoints.get(scope, run.taskId, readOnly)])
     if (!plan || plan.mode === 'conversation' || plan.scheduledOrigin?.occurrenceId !== run.id || plan.scheduledOrigin.definitionId !== run.definitionId ||
-        plan.planHash !== `${run.id}:${run.revision}` || checkpoint?.planHash !== plan.planHash || checkpoint.state.status !== 'completed' || !plan.workspace.path) return []
+        plan.planHash !== `${run.id}:${run.revision}` || checkpoint?.planHash !== plan.planHash || (requireCompleted && checkpoint.state.status !== 'completed') || !plan.workspace.path) return []
     const workspace = plan.workspace.path
     return checkpoint.state.nodes.flatMap(node => node.status !== 'completed' ? [] : (node.delivery?.finalFiles ?? []).flatMap(file => {
       const planned = plan.nodes.find(item => item.id === node.nodeId)?.deliverables?.find(item => item.id === file.id)

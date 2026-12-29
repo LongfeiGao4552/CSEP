@@ -257,10 +257,34 @@ export type CreateWorkSchedule = z.infer<typeof createWorkScheduleSchema>
 export type EditWorkSchedule = z.infer<typeof editWorkScheduleSchema>
 export type WorkScheduleContext = z.infer<typeof workScheduleContextSchema>
 const assessmentText = z.string().trim().min(1).max(256).regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u)
+const metricId = z.string().regex(/^[\w.-]{1,96}$/u)
+const metricMetadata = {
+  id: metricId, name: assessmentText, unit: assessmentText.optional(), definition: assessmentText,
+}
+const metricFieldSchema = z.object({
+  ...metricMetadata, path: z.array(z.string().min(1).max(128)).min(1).max(16),
+}).strict()
+const scheduledMetricFieldsSchema = z.array(metricFieldSchema).max(16).refine(fields =>
+  new Set(fields.map(field => field.id)).size === fields.length, 'Metric IDs must be unique')
+export type ScheduledMetricField = z.infer<typeof metricFieldSchema>
+
+const metricSourceSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('query'), queryId: metricId, evidenceKey: z.string().regex(/^[a-f0-9]{64}$/u) }).strict(),
+  z.object({ kind: z.literal('report'), nodeId: scheduleIdentity, deliverableId: scheduleIdentity,
+    nodeRunId: sourceId, sha256: sourceHash }).strict(),
+])
+export const scheduledMetricsSchema = z.array(z.object({
+  ...metricMetadata,
+  value: z.union([z.number().finite().refine(value => !Number.isInteger(value) || Number.isSafeInteger(value)), z.string().regex(/^-?\d{1,32}(?:\.\d{1,18})?$/u)]),
+  attemptId: scheduleIdentity,
+  source: metricSourceSchema,
+}).strict()).max(64).optional().catch(undefined)
+export type ScheduledMetric = NonNullable<z.infer<typeof scheduledMetricsSchema>>[number]
+
 const assessmentBase = { title: assessmentText, source: assessmentText }
 export const scheduledAssessmentItemsSchema = z.array(z.discriminatedUnion('kind', [
   z.object({ ...assessmentBase, kind: z.literal('file'), nodeId: scheduleIdentity.optional(), deliverableId: scheduleIdentity,
-    contentCheck: assessmentText.optional() }).strict(),
+    contentCheck: assessmentText.optional(), metrics: scheduledMetricFieldsSchema.optional() }).strict(),
   z.object({ ...assessmentBase, kind: z.literal('external'), tool: z.string().regex(/^[a-z0-9_]{1,120}$/).optional(),
     action: assessmentText.optional(), target: assessmentText.optional(), includesFile: z.literal(true).optional(),
     attachment: z.object({ nodeId: scheduleIdentity.optional(), deliverableId: scheduleIdentity }).strict().optional() }).strict(),
@@ -271,6 +295,7 @@ const outcomeTool = z.string().regex(/^[a-zA-Z0-9_]{1,120}$/u)
 export const scheduledCompletionRequirementsSchema = z.array(z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('query'), id: outcomeId, tool: outcomeTool, action: assessmentText.optional(),
     args: z.array(z.string().max(64000)).min(1).max(128).optional(),
+    metrics: scheduledMetricFieldsSchema.optional(),
   }).strict(),
   z.object({ kind: z.literal('action'), id: outcomeId, tool: outcomeTool, action: assessmentText, target: assessmentText,
     attachment: z.object({ nodeId: outcomeId.optional(), deliverableId: outcomeId }).strict().optional(),
@@ -362,6 +387,7 @@ export type ScheduledRunNowRequest = z.infer<typeof scheduledRunNowRequestSchema
 export const scheduledManualRetryQueuedCode = 'MANUAL_RETRY_QUEUED'
 export interface ScheduledOccurrence {
   queryEvidence?: ScheduledQueryEvidence[]
+  metrics?: ScheduledMetric[]
   outputRequirements?: ScheduledOutputRequirement[]
   nativeScriptPolicy?: 'windows-v1'
   wechatIntent?: ScheduledWechatIntent

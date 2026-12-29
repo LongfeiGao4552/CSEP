@@ -266,6 +266,55 @@ function harness(overrides: Partial<ScheduledRunnerPort> = {}, serviceOverrides:
   return { service, get data() { return data }, get starts() { return starts }, get plans() { return plans }, advance(value: number) { now = value } }
 }
 
+test('follow-ups receive saved text without reports and can read every page of a longer result', async t => {
+  const rows = Array.from({ length: 25 }, (_, index) => `车次 T${3201 + index} 06:50→07:42 二等座 ¥66.0`).join('\n')
+  const tail = '\n最后一条明细'
+  const longer = '甲'.repeat(5999) + '🚆\nBearer private-token\n' + '乙'.repeat(2_500) + tail
+  const h = harness({}, { readResultNodes: async () => [
+    { id: 'employee-work', status: 'completed', error: null, output: rows },
+    { id: 'long-node', status: 'completed', error: null, output: longer },
+    { id: 'failed-node', status: 'failed', error: '执行失败', output: '未完成正文' },
+  ] })
+  t.after(() => h.service.stop())
+  const task = await h.service.create('train-details', input)
+  const planned = await h.service.plan(task.id, task.revision)
+  await h.service.confirm(planned.id, planned.revision)
+  h.advance(input.scheduledAt)
+  await h.service.scan()
+  const run = h.data.occurrences[0]!
+  run.status = 'completed'
+  const signal = new AbortController().signal
+  const binding = { occurrenceId: run.id, definitionId: task.id, taskId: run.taskId }
+  const result = await h.service.readRunResult(run.id, signal, binding)
+  assert.deepEqual(result.reports, [])
+  assert.deepEqual(result.outputs?.[0], { nodeId: 'employee-work', textLength: rows.length, text: rows })
+  assert.equal(result.outputs?.[1]?.text, undefined)
+  assert.equal(result.outputs?.length, 2)
+  const historical = await h.service.readRunResult(run.id, signal)
+  assert.deepEqual(historical.outputs?.[0], { nodeId: 'employee-work', textLength: rows.length })
+  const first = await h.service.readRunOutput(run.id, 'long-node', 0, signal)
+  assert.equal(first.nextOffset, 5999)
+  const rest = await h.service.readRunOutput(run.id, 'long-node', first.nextOffset, signal)
+  assert.equal(rest.nextOffset, null)
+  assert.equal(first.text + rest.text, longer.replace('private-token', '[redacted]'))
+  assert.equal(first.textLength, (first.text + rest.text).length)
+  for (const id of ['failed-node', 'unknown-node']) {
+    await assert.rejects(h.service.readRunOutput(run.id, id, 0, signal), { code: 'NOT_FOUND' })
+  }
+  await assert.rejects(h.service.readRunOutput(run.id, 'long-node', 6000, signal), { code: 'INVALID_ARGUMENT' })
+  await assert.rejects(h.service.readRunOutput(run.id, 'long-node', 0, AbortSignal.abort()), { name: 'AbortError' })
+  assert.deepEqual(await h.service.readRunOutput(run.id, 'employee-work', 0, signal), {
+    runId: run.id, nodeId: 'employee-work', text: rows, textLength: rows.length, nextOffset: null,
+  })
+  const options = { service: h.service, signal, readOnly: true, isCurrent: () => true,
+    conversationIds: async () => new Set<string>(), approve: async () => assert.fail('saved output reads must not request approval') }
+  const request = { tool: 'query_scheduled_tasks', input: { view: 'run_output', runId: run.id, nodeId: 'employee-work' } } as const
+  assert.equal((await bindConversationScheduleManagement(options)(request)).status, 'failed')
+  assert.equal((await bindConversationScheduleManagement({ ...options, readReports: {} })(request)).status, 'ok')
+  run.status = 'running'
+  await assert.rejects(h.service.readRunOutput(run.id, 'employee-work', 0, signal), { code: 'NOT_FOUND' })
+})
+
 test('editing the body keeps existing website access without granting a replacement origin', async t => {
   const h = harness()
   t.after(() => h.service.stop())
@@ -473,7 +522,7 @@ test('schedule queries separate execution from recorded operations without expos
   run.status = 'completed'
   run.error = null
   const manage = bindConversationScheduleManagement({ service: h.service, signal: new AbortController().signal, readOnly: true,
-    isCurrent: () => true, conversationIds: async () => new Set(), approve: async () => assert.fail('no approvals') })
+    isCurrent: () => true, readReports: {}, conversationIds: async () => new Set(), approve: async () => assert.fail('no approvals') })
   const query = async () => {
     const result = await manage({ tool: 'query_scheduled_tasks', input: { view: 'run', runId: run.id } })
     assert.equal(result.status, 'ok')
@@ -490,6 +539,33 @@ test('schedule queries separate execution from recorded operations without expos
     { key: '0'.repeat(64), tool: 'wechat_send', status: 'submitting' },
     { key: '1'.repeat(64), tool: 'dingtalk_execute', status: 'failed', impact: 'auxiliary' },
   ]
+  run.resolvedDataRange = { from: 500, until: 999 }
+  const attemptId = run.attempts.at(-1)!.id
+  run.metrics = [{ id: 'orders', name: '订单数', value: 0, unit: '笔', definition: '已结订单', attemptId,
+    source: { kind: 'query', queryId: 'order-count', evidenceKey: 'd'.repeat(64) } },
+  { id: 'orders', name: '旧次订单数', value: 99, definition: '已结订单', attemptId: 'older-attempt',
+    source: { kind: 'query', queryId: 'order-count', evidenceKey: 'e'.repeat(64) } }]
+  run.error = { code: 'SEND_FAILED', action: 'fail', message: '发送超时 Bearer example-failure-secret' }
+  run.status = 'failed'
+  const signal = new AbortController().signal
+  const source = { occurrenceId: run.id, definitionId: task.id, taskId: run.taskId }
+  const report = await h.service.readRunResult(run.id, signal, source)
+  assert.equal(report.status, 'failed')
+  assert.match(report.issue?.message ?? '', /发送超时/)
+  assert.doesNotMatch(JSON.stringify(report), /example-failure-secret|旧次订单数/)
+  assert.deepEqual(report.metrics.map(metric => metric.value), [0])
+  assert.deepEqual(report.dataRange, run.resolvedDataRange)
+  assert.partialDeepStrictEqual(await query(), { runResult: report })
+  await assert.rejects(h.service.readRunResult(run.id, signal, { ...source, taskId: 'different-task' }), { code: 'NOT_FOUND' })
+  await assert.rejects(h.service.readRunResult(run.id, AbortSignal.abort()), { name: 'AbortError' })
+  for (const [from, count] of [[450, 1], [999, 0]]) {
+    const result = await manage({ tool: 'query_scheduled_tasks', input: { view: 'runs', target: { id: task.id },
+      period: { field: 'dataRange', from, until: 1200 } } })
+    assert.equal(result.status, 'ok')
+    assert.equal((result.data as { total: number }).total, count)
+  }
+  run.status = 'completed'
+  run.error = null
   const before = structuredClone(run)
   const detail = await query()
   assert.equal(detail.status, 'completed')

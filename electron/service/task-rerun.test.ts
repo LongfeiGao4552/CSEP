@@ -470,7 +470,7 @@ test('discussion receives selected execution paths, independent node states and 
       assert.equal(hash, h.plan.planHash)
       return { status: 'failed', nodes: [{ nodeId: 'n1', status: 'completed', finalFiles: [finalFile(report),
         { ...finalFile(cover), sourceArtifact: { kind: 'image', artifactId: 'cover-asset', sha256: 'a'.repeat(64) } },
-        { ...finalFile(report), path: 'unregistered.md' }] }, { nodeId: 'n2', status: 'failed', finalFiles: [finalFile(second.deliverables[0]!)] }],
+        { ...finalFile(report), path: 'unregistered.md' }] }, { nodeId: 'n2', status: 'failed', error: '图片生成超时 Authorization: Bearer diagnostic-private-token', finalFiles: [finalFile(second.deliverables[0]!)] }],
       outputFiles: [{ id: 'duplicate', path: 'output/report.md', version: '1' }, { id: 'extra', path: 'extra/notes.md', version: '2' }],
       media: [{ nodeId: 'n1', nodeRunId: 'run-a', kind: 'image', operation: 'generate', jobId: 'job', phase: 'ready', generationStatus: 'SUCCEEDED', saveStatus: 'SAVED',
         inputs: [], outputs: [{ artifactId: 'cover-asset', status: 'saved' }], pendingActions: [] },
@@ -486,6 +486,8 @@ test('discussion receives selected execution paths, independent node states and 
   assert.equal(execution.taskId, h.original.id)
   assert.equal(execution.status, 'failed')
   assert.deepEqual(execution.nodes.map(({ state }) => state), ['completed', 'failed', null])
+  assert.match(execution.nodes[1]?.issue ?? '', /图片生成超时/)
+  assert.doesNotMatch(execution.nodes[1]?.issue ?? '', /diagnostic-private-token/)
   assert.deepEqual(execution.files, [
     { relativePath: 'output/report.md', verification: 'accepted-delivery', nodeId: 'n1' },
     { relativePath: 'output/cover.png', verification: 'accepted-delivery', nodeId: 'n1', artifactId: 'cover-asset' },

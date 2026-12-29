@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { basename } from 'node:path'
+import { isSpreadsheetFormat } from '../../src/shared/document-formats'
+import { redactModelTraceText, redactText } from '../common/redact'
+import { scheduledOperationName, scheduledOperationRows } from '../../src/shared/scheduled-operation-outcome'
+import type { DocumentPreviewStore } from '../data/document-preview-store'
 import { scheduledCompletionContractIssue, scheduledCompletionRemoteConnector } from '../domain/scheduled-task'
 import { connectorNames, type ConnectorId } from '../../src/shared/connectors'
 import { browserWorkspaceSourceUrls } from '../../src/shared/browser-workspace'
@@ -96,7 +101,16 @@ function assertWechatFileMatch(plan: NonNullable<ScheduledDefinition['plan']>, f
   if (mismatch) throw wechatPlanningError(mismatch)
 }
 
+const resultText = (value: string, maximum = 300) => redactText(redactModelTraceText(value), maximum)
+const resultFileName = (path: string) => resultText(basename(path.replaceAll('\\', '/')), 180)
+const RUN_OUTPUT_CONTEXT_BUDGET = 8_000
+const RUN_OUTPUT_PAGE_SIZE = 6_000
+type ResultSource = Pick<ScheduledFollowup, 'occurrenceId' | 'definitionId' | 'taskId'>
+type ResultNode = { id: string; status: string; error: string | null; output: string | null }
+
 export interface ScheduledServiceOptions {
+  resultFiles?: Pick<DocumentPreviewStore, 'scheduledResultDeliveries' | 'readScheduledDelivery'>
+  readResultNodes?(scope: TaskOwnerScope, run: ScheduledOccurrence): Promise<ResultNode[]>
   closeWebsiteLogin?(scope: TaskOwnerScope, id: string): void
   source?: ScheduledWorkSource
   conversationFollowup?(taskId: string): Promise<ScheduledFollowup | undefined>
@@ -139,6 +153,106 @@ export class ScheduledTaskService {
     const run = data.occurrences.find(item => item.taskId === taskId && canDiscussScheduledRun(item.status))
     if (!run) throw new AppError('NOT_FOUND', { message: '未找到可追问的定时执行记录。' })
     return { taskId: run.taskId, definitionId: run.definitionId, occurrenceId: run.id }
+  }
+
+  private async readResultOccurrence(runId: string, signal: AbortSignal, source?: ResultSource) {
+    const scope = this.scope(), generation = this.generation
+    const check = () => {
+      signal.throwIfAborted()
+      this.assertScope(scope, generation)
+    }
+    check()
+    const { occurrences } = await this.options.repository.read(scope)
+    check()
+    const run = occurrences.find(item => item.id === runId && terminalScheduledRuns.has(item.status) &&
+      (!source || (item.id === source.occurrenceId && item.definitionId === source.definitionId && item.taskId === source.taskId &&
+        canDiscussScheduledRun(item.status))))
+    if (!run) throw new AppError('NOT_FOUND', { message: '未找到对应的已结束定时执行。' })
+    return { scope, run, check }
+  }
+
+  async readRunResult(runId: string, signal: AbortSignal, source?: ResultSource) {
+    const { scope, run, check } = await this.readResultOccurrence(runId, signal, source)
+    const [nodes, deliveries] = await Promise.all([
+      this.options.readResultNodes?.(scope, run).catch(() => null) ?? [],
+      this.options.resultFiles?.scheduledResultDeliveries(scope, run).catch(() => null) ?? [],
+    ])
+    check()
+    const planNodes = run.plan.kind === 'arrangement' ? run.plan.nodes : [{ id: 'employee-work', title: '执行任务' }]
+    const attemptId = run.attempts.at(-1)?.id
+    const metrics = (run.metrics ?? []).filter(metric => metric.attemptId === attemptId).slice(0, 24).map(metric => ({
+      id: metric.id, name: resultText(metric.name, 96), value: metric.value, unit: metric.unit && resultText(metric.unit, 48),
+      definition: resultText(metric.definition, 160),
+      source: metric.source.kind === 'query' ? { kind: 'query' as const, queryId: metric.source.queryId }
+        : { kind: 'report' as const, nodeId: metric.source.nodeId, deliverableId: metric.source.deliverableId },
+    }))
+    const operations = scheduledOperationRows(run).filter(row => !row.superseded)
+    let remainingOutputBudget = RUN_OUTPUT_CONTEXT_BUDGET
+    const outputs = nodes?.flatMap(node => {
+      if (node.status !== 'completed' || !node.output) return []
+      const text = redactModelTraceText(node.output)
+      const contextLength = JSON.stringify(text).length
+      const inline = !!source && contextLength <= remainingOutputBudget
+      if (inline) remainingOutputBudget -= contextLength
+      return [{ nodeId: node.id, textLength: text.length, ...(inline ? { text } : {}) }]
+    }) ?? null
+    return {
+      runId: run.id, title: resultText(run.input.name, 180), status: run.status, scheduledAt: run.scheduledAt,
+      startedAt: run.startedAt, finishedAt: run.finishedAt, timezone: run.input.timezone, dataRange: run.resolvedDataRange ?? null,
+      issue: run.error && { code: resultText(run.error.code, 96), message: resultText(run.error.message, 400),
+        outcomeUncertain: run.error.outcomeUncertain === true },
+      attempts: run.attempts.slice(-5).map(attempt => ({ number: attempt.number, status: attempt.status,
+        startedAt: attempt.startedAt, finishedAt: attempt.finishedAt, issue: attempt.error && resultText(attempt.error.message, 240) })),
+      metrics,
+      reportCounts: (run.contentEvidence ?? []).map(({ nodeId, deliverableId, count }) => ({ nodeId, deliverableId, count })),
+      steps: nodes?.slice(0, 12).map(node => ({ id: node.id, name: resultText(planNodes.find(plan => plan.id === node.id)?.title ?? node.id, 120),
+        status: node.status, issue: node.error && resultText(node.error, 280) })) ?? null,
+      outputs,
+      operations: operations.slice(-20).map(({ operation, outcome }) => ({
+        name: scheduledOperationName(operation), outcome, reason: operation.reason, impact: operation.impact,
+      })),
+      reports: deliveries?.slice(0, 24).map(({ nodeId, file }) => ({
+        nodeId, deliverableId: file.id, name: resultFileName(file.path), format: file.format, size: file.snapshot?.size ?? file.size,
+      })) ?? null,
+    }
+  }
+
+  async readRunOutput(runId: string, nodeId: string, offset: number, signal: AbortSignal) {
+    const { scope, run, check } = await this.readResultOccurrence(runId, signal)
+    const nodes = await this.options.readResultNodes?.(scope, run)
+    check()
+    const node = nodes?.find(item => item.id === nodeId && item.status === 'completed')
+    if (!node?.output) throw new AppError('NOT_FOUND', { message: '本次执行没有可读取的对应节点正文。' })
+    // Redact before paging so a credential spanning a page boundary is never exposed.
+    const output = redactModelTraceText(node.output)
+    if (offset > output.length || /[\uDC00-\uDFFF]/u.test(output.charAt(offset))) {
+      throw new AppError('INVALID_ARGUMENT', { message: '正文读取位置无效，请使用上一页返回的 nextOffset。' })
+    }
+    const text = output.slice(offset, offset + RUN_OUTPUT_PAGE_SIZE).replace(/[\uD800-\uDBFF]$/u, '')
+    const end = offset + text.length
+    return { runId: run.id, nodeId: node.id, text, textLength: output.length, nextOffset: end < output.length ? end : null }
+  }
+
+  async readRunResultFile(runId: string, nodeId: string, deliverableId: string, signal: AbortSignal) {
+    const { scope, run, check } = await this.readResultOccurrence(runId, signal)
+    const store = this.options.resultFiles
+    const candidate = store && (await store.scheduledResultDeliveries(scope, run))
+      .find(delivery => delivery.nodeId === nodeId && delivery.file.id === deliverableId)
+    check()
+    if (!store || !candidate) throw new AppError('NOT_FOUND', { message: '本次执行没有可读取的对应报表。' })
+    const format = candidate.file.format.toLowerCase()
+    const spreadsheet = isSpreadsheetFormat(format)
+    if (!spreadsheet && !['txt', 'md', 'markdown', 'json'].includes(format)) {
+      throw new AppError('INVALID_ARGUMENT', { message: '该报表格式暂不支持在对话里读取明细。' })
+    }
+    try {
+      const { bytes } = await store.readScheduledDelivery(scope, run.taskId, candidate, signal, spreadsheet ? 16 * 1024 * 1024 : 256 * 1024)
+      check()
+      return { bytes, format, name: resultFileName(candidate.file.path) }
+    } catch {
+      check()
+      throw new AppError('INVALID_STATE', { message: '报表原件不可用、超出读取上限或内容校验失败。' })
+    }
   }
 
   async applyOutputRequirements(raw: ApplyScheduledOutputRequirements): Promise<ScheduledDefinition> {
