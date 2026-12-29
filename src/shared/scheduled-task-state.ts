@@ -13,6 +13,10 @@ export type ScheduledTaskState =
 
 export const terminalScheduledRuns: ReadonlySet<ScheduledRunStatus> = new Set(['completed', 'failed', 'cancelled', 'timed_out', 'missed', 'review'])
 
+export function canDiscussScheduledRun(status: ScheduledRunStatus): boolean {
+  return status === 'completed' || status === 'failed'
+}
+
 export function scheduledRunOutcomeUncertain(run: Pick<ScheduledOccurrence, 'status' | 'error'>): boolean {
   return run.status === 'review' || run.error?.action === 'review' || run.error?.outcomeUncertain === true
 }

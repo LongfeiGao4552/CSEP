@@ -47,6 +47,7 @@ import { ScheduledFollowupSource } from '../../components/enterprise/scheduled/S
 import { ScheduledRunTimepoints } from '../../components/enterprise/scheduled/ScheduledRunTimepoints';
 import { ScheduledTaskConfiguration } from '../../components/enterprise/scheduled/ScheduledTaskConfiguration';
 import * as scheduledTaskModel from '../../features/enterprise/scheduled-task-model';
+import * as scheduledTaskState from '../../shared/scheduled-task-state';
 import type { ScheduledOccurrence } from '../../shared/scheduled-tasks';
 
 let scheduledRecord: (Pick<ScheduledOccurrence, 'id' | 'definitionId' | 'taskId' | 'status' | 'finishedAt' | 'error' | 'operations'> & { plan: Pick<ScheduledOccurrence['plan'], 'assessmentItems'> }) | undefined;
@@ -100,6 +101,7 @@ const dependencies: Record<string, unknown> = {
   '../../components/feedback/use-operation-feedback': { useOperationFeedback },
   '../../features/enterprise/use-scheduled-tasks': { useScheduledTasks: () => ({ data: scheduledRecord ? { occurrences: [scheduledRecord], definitions: [] } : null, taskCommands: new Map(), error: null, loading: !scheduledRecord }) },
   '../../features/enterprise/scheduled-task-model': scheduledTaskModel,
+  '../../shared/scheduled-task-state': scheduledTaskState,
   '../../components/enterprise/scheduled/ScheduledAssessment': { ScheduledAssessment },
   '../../components/enterprise/scheduled/ScheduledResultFollowup': { ScheduledFollowupSource },
   '../../components/enterprise/scheduled/ScheduledRunTimepoints': { ScheduledRunTimepoints },
@@ -305,6 +307,20 @@ it('embeds the execution record in the discussion for a regular arrangement', ()
   assert.ok(discussion >= 0 && transcript > discussion)
   assert.match(html, /class="ent-arrangement-transcript embedded"/)
 });
+
+it('shows the discussion after the whole arrangement fails', () => {
+  const arrangement: WorkItem = { ...work, kind: 'flow', workType: { state: 'resolved', kind: 'arrangement' } }
+  const failedStep: WorkItem['steps'][number] = {
+    id: 'node-a', title: '制作商品图片', employeeId: 'employee-a', employeeName: '电商员工', state: 'failed',
+    input: '', output: '', dependsOn: [], needsConfirm: false,
+  }
+  const partialFailure = renderDetail({ ...arrangement, status: 'running', isActive: true, steps: [failedStep] })
+  assert.doesNotMatch(partialFailure, /aria-label="编排会话"/)
+  assert.match(partialFailure, /aria-label="编排执行过程".*>终止<\/button>/)
+  const failed = renderDetail({ ...arrangement, status: 'failed', steps: [failedStep], stopReason: '图片生成超时' })
+  assert.match(failed, /图片生成超时/)
+  assert.match(failed, /aria-label="编排会话".*aria-label="编排执行过程"/)
+})
 
 it('keeps pending media visible but removes delivery status after final acceptance including historical files', () => {
   const previousReact = Reflect.get(globalThis, 'React');
@@ -754,6 +770,7 @@ describe('WorkDetailPage media entry', () => {
       assert.match(activeHtml, /aria-label="定时任务详情" aria-controls="work-run-history-work-media" aria-expanded="false"><svg[^>]*lucide-panel-right-open/);
       assert.match(activeHtml, /aria-label="查看本次执行记录"[^>]*><svg[^>]*lucide-history/);
       assert.doesNotMatch(activeHtml, /操作执行记录|钉钉操作|定时执行异常|aria-label="(?:工作对话|编排会话)"/);
+      assert.doesNotMatch(activeHtml, /本次定时执行的对话|对本次产物的修改意见/);
       const settlingHtml = renderDetail(scheduledWork);
       assert.match(settlingHtml, /正在结束任务/);
       assert.doesNotMatch(settlingHtml, /data-work-status="completed"|aria-label="(?:工作对话|编排会话)"/);
@@ -765,6 +782,7 @@ describe('WorkDetailPage media entry', () => {
       assert.match(html, /aria-label="定时执行异常".*未能交付报表.*aria-label="查看执行记录"/);
       assert.doesNotMatch(html, /成果核对/);
       assert.match(html, /aria-label="编排执行过程"/);
+      assert.match(html, /aria-label="本次定时执行的对话".*aria-label="对本次产物的修改意见"/);
       assert.doesNotMatch(html, /aria-label="(?:工作对话|编排会话)"/);
       assert.doesNotMatch(html, /操作执行记录|重试此节点|定时计划已完成|全部工作已完成/);
       const routes: unknown[] = [];
@@ -777,14 +795,16 @@ describe('WorkDetailPage media entry', () => {
       assert.match(uncertain, /data-work-status="failed"/);
       assert.match(uncertain, />执行失败</);
       assert.match(uncertain, /aria-label="定时执行异常".*发送结果尚未确认.*aria-label="查看执行记录"/);
+      assert.match(uncertain, /aria-label="本次定时执行的对话".*aria-label="对本次产物的修改意见"/);
       assert.doesNotMatch(uncertain, /重试此节点|>需要核查</);
       scheduledRecord = { ...record, status: 'completed', finishedAt: 5 };
       const completedHtml = renderDetail(scheduledWork);
       assert.match(completedHtml, />已完成</);
       assert.match(completedHtml, /aria-label="编排执行过程"/);
+      assert.match(completedHtml, /aria-label="本次定时执行的对话".*aria-label="对本次产物的修改意见"/);
       assert.doesNotMatch(completedHtml, /aria-label="(?:工作对话|编排会话)"/);
       scheduledRecord = { ...record, id: 'another-occurrence', status: 'completed', finishedAt: 5 };
-      assert.doesNotMatch(renderDetail(scheduledWork), /aria-label="编排会话"/);
+      assert.doesNotMatch(renderDetail(scheduledWork), /aria-label="(?:编排会话|本次定时执行的对话)"/);
       scheduledRecord = { ...record, status: 'completed', finishedAt: 5 };
       scheduledRecord = { ...scheduledRecord, error: { code: 'SCHEDULED_OUTCOMES_VERIFIED_WITH_WARNINGS', action: 'warn', message: '必要成果已核验，辅助操作未执行。' } };
       const warning = renderDetail(scheduledWork);

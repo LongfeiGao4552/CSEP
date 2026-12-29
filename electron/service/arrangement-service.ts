@@ -1388,7 +1388,7 @@ export class ArrangementService {
     }
     const source = await this.deps.scheduledFollowupSource?.(sourceTaskId)
     checkScope()
-    if (!source) throw new AppError('NOT_FOUND', { message: '未找到已完成的定时执行。' })
+    if (!source) throw new AppError('NOT_FOUND', { message: '未找到可追问的定时执行记录。' })
     const tasks = await this.deps.taskManager.getAllTasks()
     for (const task of tasks) {
       if (task.scheduledFollowup?.taskId !== sourceTaskId) continue

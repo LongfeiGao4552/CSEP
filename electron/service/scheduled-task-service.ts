@@ -25,7 +25,7 @@ import type { ScheduledWorkSource } from './scheduled-work-source'
 import { parseScheduledAssessment } from '../domain/scheduled-assessment'
 import { missingScheduledConnectors, scheduledConnectorDependencies } from '../domain/scheduled-connector-intent'
 import { ownsScheduledDefinition } from '../../src/shared/scheduled-creation'
-import { manualExecutionConfigRestriction, manualRetryRestriction, scheduledRetryMessages, scheduledRunNowRestriction, terminalScheduledRuns } from '../../src/shared/scheduled-task-state'
+import { canDiscussScheduledRun, manualExecutionConfigRestriction, manualRetryRestriction, scheduledRetryMessages, scheduledRunNowRestriction, terminalScheduledRuns } from '../../src/shared/scheduled-task-state'
 import { applyScheduledOutputRequirementsSchema, supportsScheduledOutputRequirement, type ApplyScheduledOutputRequirements, type ScheduledFollowup } from '../../src/shared/scheduled-output-requirements'
 
 const log = logger.child('scheduled-tasks')
@@ -132,8 +132,8 @@ export class ScheduledTaskService {
       return this.options.repository.read(scope)
     })
     this.assertScope(scope, generation)
-    const run = data.occurrences.find(item => item.taskId === taskId && item.status === 'completed')
-    if (!run) throw new AppError('NOT_FOUND', { message: '未找到已完成的定时执行。' })
+    const run = data.occurrences.find(item => item.taskId === taskId && canDiscussScheduledRun(item.status))
+    if (!run) throw new AppError('NOT_FOUND', { message: '未找到可追问的定时执行记录。' })
     return { taskId: run.taskId, definitionId: run.definitionId, occurrenceId: run.id }
   }
 

@@ -1842,10 +1842,13 @@ test('applies confirmed output rules only to future recurring occurrences and pr
   const historical = h.data.occurrences[0]!
   assert.equal(historical.status, 'running')
   await assert.rejects(h.service.followupSource(historical.taskId), { code: 'NOT_FOUND' })
-  historical.status = 'completed'
   historical.finishedAt = historical.startedAt
+  const expectedSource = { taskId: historical.taskId, definitionId: enabled.id, occurrenceId: historical.id }
+  historical.status = 'failed'
+  assert.deepEqual(await h.service.followupSource(historical.taskId), expectedSource)
+  historical.status = 'completed'
   const source = await h.service.followupSource(historical.taskId)
-  assert.deepEqual(source, { taskId: historical.taskId, definitionId: enabled.id, occurrenceId: historical.id })
+  assert.deepEqual(source, expectedSource)
 
   h.advance(h.data.definitions[0]!.nextRunAt!)
   await h.service.scan()
