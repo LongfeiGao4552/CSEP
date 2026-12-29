@@ -60,6 +60,10 @@ type ManualRunRequest =
   | { kind: 'rerun'; runId: string; requestId: string; inputStrategy: 'current' | 'snapshot'; approval?: ManualRunApproval & { expectedSourceStatus: ScheduledOccurrence['status'] } }
   | { kind: 'retry'; runId: string }
 
+function hasAutomaticOccurrence(occurrences: readonly ScheduledOccurrence[], definitionId: string, scheduledAt: number): boolean {
+  return occurrences.some(run => !run.manualRetry && run.definitionId === definitionId && run.scheduledAt === scheduledAt)
+}
+
 function requirementMatchesPlan(rule: NonNullable<ScheduledDefinition['outputRequirements']>[number], plan: ScheduledDefinition['plan']): boolean {
   if (!plan) return false
   const nodes = plan.kind === 'arrangement' ? plan.nodes : [{ id: 'employee-work', deliverables: plan.deliverables }]
@@ -305,7 +309,7 @@ export class ScheduledTaskService {
       this.assertCreationAccess(data, id, creation)
       if (item.plan?.kind === 'arrangement' && item.plan.source) throw new AppError('INVALID_STATE', { message: '从工作复制的定时任务只能修改标题和时间。' })
       if (data.occurrences.some(run => run.definitionId === id && !terminalScheduledRuns.has(run.status))) throw new AppError('INVALID_STATE', { message: '请先处理或停止当前执行，再修改任务。' })
-      if (data.occurrences.some(run => run.definitionId === id && run.scheduledAt === input.scheduledAt)) throw new AppError('INVALID_ARGUMENT', { message: '这个时间点已经生成过执行记录，请选择新的执行时间。' })
+      if (hasAutomaticOccurrence(data.occurrences, id, input.scheduledAt)) throw new AppError('INVALID_ARGUMENT', { message: '这个时间点已经生成过执行记录，请选择新的执行时间。' })
       if (input.scheduledAt <= this.now()) throw new AppError('INVALID_ARGUMENT')
       const localIdentity = item.input.localWorkspaceIdentity
       const workspaceIdentity = item.input.workspaceIdentity
@@ -569,7 +573,7 @@ export class ScheduledTaskService {
       const item = this.definition(data, request.id, request.expectedRevision)
       if (item.plan?.kind !== 'arrangement' || !item.plan.source) throw new AppError('INVALID_STATE')
       if (data.occurrences.some(run => run.definitionId === item.id && !terminalScheduledRuns.has(run.status))) throw new AppError('INVALID_STATE', { message: '请先处理或停止当前执行，再修改时间。' })
-      if (request.scheduledAt <= this.now() || data.occurrences.some(run => run.definitionId === item.id && run.scheduledAt === request.scheduledAt)) throw new AppError('INVALID_ARGUMENT', { message: '请选择尚未执行过的未来时间。' })
+      if (request.scheduledAt <= this.now() || hasAutomaticOccurrence(data.occurrences, item.id, request.scheduledAt)) throw new AppError('INVALID_ARGUMENT', { message: '请选择尚未执行过的未来时间。' })
       const input = scheduleInputSchema.parse({ ...item.input, name: request.name, scheduledAt: request.scheduledAt, recurrence: request.recurrence, timezone: request.timezone })
       const wechatIntent = confirmedWechatIntent(input.goal, item.plan)
       if (wechatIntent) item.wechatIntent = wechatIntent
@@ -633,7 +637,7 @@ export class ScheduledTaskService {
       if (data.occurrences.some(run => run.definitionId === id && !terminalScheduledRuns.has(run.status))) throw new AppError('INVALID_STATE')
       let nextRunAt: number | null = item.input.scheduledAt
       if (recurrence.frequency === 'once') {
-        if (data.occurrences.some(run => !run.manualRetry && run.definitionId === id && run.scheduledAt === item.input.scheduledAt)) throw new AppError('INVALID_STATE')
+        if (hasAutomaticOccurrence(data.occurrences, id, item.input.scheduledAt)) throw new AppError('INVALID_STATE')
         if (item.input.scheduledAt <= this.now()) throw new AppError('INVALID_ARGUMENT', { message: '单次任务的计划时间已过，请先改到未来时间再启用。' })
       } else if (recurrence.frequency === 'cron') {
         nextRunAt = item.input.scheduledAt > this.now() ? item.input.scheduledAt : nextScheduledAt(this.now(), recurrence, item.input.timezone)
@@ -665,7 +669,8 @@ export class ScheduledTaskService {
       if (data.occurrences.some(run => run.definitionId === id && !terminalScheduledRuns.has(run.status))) {
         throw new AppError('INVALID_STATE', { message: '请先处理或停止当前执行，再修改任务。' })
       }
-      if (changes.timing && (changes.timing.scheduledAt <= this.now() || data.occurrences.some(run => run.definitionId === id && run.scheduledAt === changes.timing?.scheduledAt))) {
+      if (changes.timing && (changes.timing.scheduledAt <= this.now() ||
+          hasAutomaticOccurrence(data.occurrences, id, changes.timing.scheduledAt))) {
         throw new AppError('INVALID_ARGUMENT', { message: '请选择尚未执行过的未来时间。' })
       }
       return item

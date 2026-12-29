@@ -633,6 +633,59 @@ test('a conversation can query and immediately run a schedule before its first t
   assert.equal(h.data.occurrences[1]?.manualRetry, undefined)
 })
 
+test('editing keeps the original daily trigger after ended manual runs', async t => {
+  let outcome: 'failed' | 'completed' = 'failed'
+  const h = harness({ async inspect() { return { state: outcome } } })
+  t.after(() => h.service.stop())
+  const scheduledAt = Date.parse('2026-12-30T07:00:00+08:00')
+  const recurrence = { frequency: 'cron', interval: 1, expression: '0 7 * * *', preset: 'daily' } as const
+  h.advance(scheduledAt - 60_000)
+  const task = await h.service.createAndEnable('edit-after-manual', { ...input, scheduledAt, recurrence })
+  await h.service.resume()
+  const runNow = await h.service.runScheduledTaskNow('run-now', {
+    definitionId: task.id, expectedRevision: task.revision, expectedRequirementsRevision: 0,
+  })
+  const changed = { ...task.input, name: 'Updated report' }
+  await assert.rejects(h.service.editAndEnable(task.id, task.revision, changed), /请先处理或停止当前执行/u)
+
+  await h.service.scan()
+  await h.service.scan()
+  assert.equal(h.data.occurrences.find(run => run.id === runNow)?.status, 'failed')
+
+  outcome = 'completed'
+  const retry = await h.service.retryFailedRun(runNow)
+  await h.service.scan()
+  await h.service.scan()
+  const rerun = await h.service.rerunScheduledRun(retry, 'rerun')
+  await h.service.scan()
+  await h.service.scan()
+  assert.deepEqual(h.data.occurrences.map(run => [run.id, run.status, run.scheduledAt]), [
+    [runNow, 'failed', scheduledAt], [retry, 'completed', scheduledAt], [rerun, 'completed', scheduledAt],
+  ])
+
+  const edited = await h.service.editAndEnable(task.id, task.revision, changed)
+  assert.equal(edited.nextRunAt, scheduledAt)
+  const updated = await h.service.updateConversationSchedule(edited.id, edited.revision, {
+    timing: { scheduledAt, recurrence },
+  }, () => {})
+  assert.equal(updated.nextRunAt, scheduledAt)
+  h.advance(scheduledAt)
+  await h.service.scan()
+  await h.service.scan()
+  const automatic = h.data.occurrences.filter(run => !run.manualRetry)
+  assert.equal(automatic.length, 1)
+  assert.equal(automatic[0]?.status, 'completed')
+  assert.equal(automatic[0]?.scheduledAt, scheduledAt)
+  assert.equal(automatic[0]?.input.name, changed.name)
+  assert.equal(h.starts, 4)
+
+  h.advance(scheduledAt - 1)
+  await assert.rejects(h.service.editAndEnable(updated.id, updated.revision, changed), /这个时间点已经生成过执行记录/u)
+  await assert.rejects(h.service.updateConversationSchedule(updated.id, updated.revision, {
+    timing: { scheduledAt, recurrence },
+  }, () => {}), /请选择尚未执行过的未来时间/u)
+})
+
 test('conversation manual execution fails closed for invalid, stale, or unauthorized requests', async t => {
   const h = harness()
   t.after(() => h.service.stop())
