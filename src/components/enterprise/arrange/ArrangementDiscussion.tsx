@@ -48,7 +48,8 @@ export function ArrangementDiscussion({ work, workspace, execution }: Props) {
   const savedMessages = view?.messages ?? []
   const displayedMessages = pendingMessage ? [...savedMessages, pendingMessage] : savedMessages
   const hasMessages = displayedMessages.length > 0
-  const hasFailure = work.status === 'failed' || work.steps.some(step => step.state === 'failed')
+  const executionFailed = work.status === 'failed' || work.arrangementExecution?.status === 'failed'
+  const hasFailure = executionFailed || work.steps.some(step => step.state === 'failed')
   const prompts = [resultPrompt, hasFailure ? failurePrompt : executionPrompt, work.scheduledOrigin ? scheduledRerunPrompt : rerunPrompt]
   const latestMessage = displayedMessages.at(-1)?.id
   const latestRerun = savedMessages.filter(message => message.role === 'assistant' && message.action?.kind === 'rerun').at(-1)
@@ -189,7 +190,7 @@ export function ArrangementDiscussion({ work, workspace, execution }: Props) {
       {error && <p className="ent-arr-discussion-error" role="alert">{error}</p>}
       <ResultFollowupComposer work={work} workspace={workspace} resultFiles={work.isActive ? [] : scheduledResultFiles(work)}
         disabled={!canCompose || sending} followup={{ label: '编排会话消息', maxLength: 4000, prompts,
-          placeholder: work.isActive ? '执行结束后可继续交流' : undefined }}
+          placeholder: work.isActive ? '执行结束后可继续交流' : executionFailed ? '询问本次编排的失败原因或下一步' : undefined }}
         onSubmit={(subscriptionId, message, { modelId, knowledge, attachmentSessionId, attachmentRefs }) =>
           send(message, work.scheduledOrigin ? {} : { subscriptionId: subscriptionId === GENERAL_ASSISTANT_ID ? null : subscriptionId, modelId, knowledge,
             ...(attachmentSessionId ? { attachmentSessionId, attachmentRefs } : {}) })} />

@@ -32,6 +32,7 @@ export function scheduledFollowupConversation(source: WorkItem, works: readonly 
 export function scheduledWorkRecords(works: readonly WorkItem[]): {
   records: WorkItem[]
   sourceByFollowupId: ReadonlyMap<string, WorkItem>
+  followupBySourceId: ReadonlyMap<string, WorkItem>
 } {
   const byId = new Map(works.map(work => [work.id, work]))
   const sourceByFollowupId = new Map<string, WorkItem>()
@@ -54,7 +55,7 @@ export function scheduledWorkRecords(works: readonly WorkItem[]): {
       updatedAt: Math.max(work.updatedAt, followup.updatedAt),
     }
   })
-  return { records, sourceByFollowupId }
+  return { records, sourceByFollowupId, followupBySourceId }
 }
 
 export function scheduledHistoryRoute(source: Pick<ScheduledFollowup, 'definitionId' | 'occurrenceId'>): AppRoute {

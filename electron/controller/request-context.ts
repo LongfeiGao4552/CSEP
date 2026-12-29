@@ -22,6 +22,8 @@ export interface RequestContext {
   /** 服务层句柄。任务类路由只该用这几个。 */
   readonly notifications: Backend['notifications']
   readonly skills: Backend['skills']
+  readonly skillCreation?: Backend['skillCreation']
+  readonly standaloneSkills: Backend['standaloneSkills']
   readonly tasks: Backend['tasks']
   readonly conversations: Backend['conversations']
   readonly arrangements: Backend['arrangements']
@@ -66,6 +68,8 @@ export function createRequestContext(
     knowledge: backend.knowledge,
     notifications: backend.notifications,
     skills: backend.skills,
+    standaloneSkills: backend.standaloneSkills,
+    skillCreation: backend.skillCreation,
     tasks: backend.tasks,
     conversations: backend.conversations,
     arrangements: backend.arrangements,

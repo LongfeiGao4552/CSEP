@@ -1,6 +1,7 @@
 import type { TaskExecutionEvent } from '../../src/shared/types'
 import { hasSideEffects } from '../common/constants'
 import { CONVERSATION_SCHEDULE_EVENT } from '../../src/shared/scheduled-creation'
+import { CONVERSATION_PRIVACY_EVENT } from '../../src/shared/conversation-privacy'
 
 export type TaskEventVisibility = 'stream' | 'important' | 'internal'
 
@@ -17,6 +18,7 @@ const INTERNAL_EVENT_TYPES = new Set([
 
 const IMPORTANT_EVENT_TYPES = new Set([
   CONVERSATION_SCHEDULE_EVENT,
+  CONVERSATION_PRIVACY_EVENT,
   'context_usage',
   'model_commentary',
   'model_thinking',

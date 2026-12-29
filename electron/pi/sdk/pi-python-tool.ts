@@ -8,7 +8,7 @@ import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../../src/shared/python
 import { NATIVE_EXECUTION_FIXTURE_OPERATIONS, type NativeExecutionFixture } from '../../domain/native-execution-fixture'
 import { redactText } from '../../common/redact'
 import { logger } from '../../common/logger'
-import { boundOriginal, canRequestManagedFileWrite, managedFilePath, managedPythonOutputPath, managedReadPath, managedWriteTarget } from '../../../pi-extension/guard'
+import { boundOriginal, canRequestManagedFileWrite, externalFileCandidate, isManagedReadException, managedFilePath, managedPythonOutputPath, managedReadPath, managedWriteTarget } from '../../../pi-extension/guard'
 import { prepareOfficeInputBytes } from '../../runtime/original-document-formats'
 import { PYTHON_CODE_LIMIT, PYTHON_FILE_LIMIT, PYTHON_TIMEOUT_SECONDS, pythonGuestFilename, readPythonFile, runPython } from '../../runtime/python-runtime'
 import type { PythonResult } from '../../runtime/python-runtime'
@@ -174,7 +174,8 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
         if (!canRead || !canWrite || policy?.unattended) throw new Error('File access denied by task policy.')
         throw new Error('No original document is bound for replacement in this turn. Reselect or drop the target original in this conversation.')
       }
-      if (inputs.some(file => file.path.startsWith('@original/'))) throw new Error('Use conversation_attachment readOnlyPath for Python inputs. Attachment original identifiers are only for replaceOriginal.')
+      if (inputs.some(file => file.path.startsWith('@original/') && file.path.slice('@original/'.length) !== replaceOriginal?.path.slice('@original/'.length)))
+        throw new Error('An original attachment can be read only under its existing local file permission.')
       if ([output, outputDir, replaceOriginal].filter(Boolean).length > 1) throw new Error('Choose a directory output, a single output, or an original replacement.')
       if (resumeExport ? !output && !outputDir || code || inputs.length || inputDirs.length : !code) throw new Error(`Provide ${language} code, or a resume receipt and its destination without code.`)
       const inputNames = [...inputs, ...inputDirs].map(file => file.name).concat(replaceOriginal ? [replaceOriginal.name] : [])
@@ -239,7 +240,18 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
             continue
           }
           const activePolicy = policy!
-          const path = managedReadPath(file.path, activePolicy, 'file')
+          const inputRef = file.path.startsWith('@attachment/')
+          const inputPath = inputRef ? activePolicy.attachmentInputsByRef?.get(file.path)
+            : file.path.startsWith('@original/') ? activePolicy.originalFiles?.get(file.path)?.path : file.path
+          if (!inputPath || inputRef && !isManagedReadException(inputPath, activePolicy)) throw denied()
+          let path = managedReadPath(inputPath, activePolicy, 'file')
+          if (!path) {
+            const candidate = externalFileCandidate(file.path, activePolicy)
+            if (candidate && managedFilePath(candidate, { ...activePolicy, fileAccess: 'local' }) && (await lstat(candidate)).isFile() &&
+              await config.authorizeTool({ toolName: 'file_select_original', input: { path: candidate } })) {
+              path = managedFilePath(candidate, { ...activePolicy, fileAccess: 'local' })
+            }
+          }
           signal?.throwIfAborted()
           if (!path) throw new Error(`${language} input was denied by task policy.`)
           const extension = extname(activePolicy.attachmentNamesByPath?.get(path) ?? path).toLowerCase()

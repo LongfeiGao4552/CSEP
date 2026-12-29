@@ -69,13 +69,14 @@ export function ArrangeWorkPage({ workspace, templateId, employeeId, mode, onWor
     ? defaultAutoRunSettings() : defaultRunSettings());
   const { preset: defaultConversationPermission } = useConversationPermissionPreference();
   const [chatPermissions, setChatPermissions] = useState<RunSettings['permissions']>();
+  const [chatSkillIds, setChatSkillIds] = useState<string[]>([]);
   const [chatEmployeeId, setChatEmployeeId] = useState(initialChatEmployeeId);
   const { defaultModelId } = useModelPreference();
   const sceneModels = activeMode === 'chat'
     ? chatEmployees.find(employee => employee.id === chatEmployeeId)?.allowedModels ?? []
     : orchestrationModels;
   const taskModel = useTaskModel(`${mode}:${employeeId ?? ''}:${chatEmployeeId}`, sceneModels, defaultModelId);
-  const settings = { ...runSettings, permissions: activeMode === 'chat' ? chatPermissions ?? defaultConversationRunSettings(defaultConversationPermission).permissions : runSettings.permissions,
+  const settings = { ...runSettings, standaloneSkillIds: activeMode === 'chat' ? chatSkillIds : runSettings.standaloneSkillIds, permissions: activeMode === 'chat' ? chatPermissions ?? defaultConversationRunSettings(defaultConversationPermission).permissions : runSettings.permissions,
     modelId: planningDraftId ? runSettings.modelId || saved?.draft.planningModelId || saved?.progress?.modelId || ''
     : activeMode === 'manual' ? runSettings.modelId : taskModel.modelId };
   useEffect(() => {
@@ -83,13 +84,15 @@ export function ArrangeWorkPage({ workspace, templateId, employeeId, mode, onWor
     hydrated.current = true;
     setSettings({ ...runSettings, workDir: saved.draft.workspace.path ?? '', permissions: { ...saved.draft.permissions, preset: saved.draft.permissions.preset === 'full-local' ? 'workspace-edit' : saved.draft.permissions.preset, approvalMode: 'confirm-each' },
       knowledge: saved.draft.knowledge ?? defaultAutoRunSettings().knowledge,
+      standaloneSkillIds: saved.draft.standaloneSkillIds,
       modelId: saved.draft.planningModelId ?? saved.progress?.modelId ?? '' });
   }, [saved, runSettings]);
   const changeSettings = (patch: Partial<RunSettings>): void => {
     if (activeMode !== 'manual' && patch.modelId !== undefined) taskModel.select(patch.modelId);
     if (activeMode === 'chat') {
-      const { permissions, ...other } = patch;
+      const { permissions, standaloneSkillIds, ...other } = patch;
       if (permissions) setChatPermissions(permissions);
+      if (standaloneSkillIds) setChatSkillIds(standaloneSkillIds);
       setSettings(current => ({ ...current, ...other }));
       return;
     }
@@ -161,6 +164,7 @@ export function ArrangeWorkPage({ workspace, templateId, employeeId, mode, onWor
           workDir: settings.workDir.trim() || null,
           permissions: { ...settings.permissions },
           knowledge: settings.knowledge,
+          standaloneSkillIds: settings.standaloneSkillIds ?? [],
           nodeKnowledge: draft.nodes.map(node => ({ nodeId: node.id, knowledge: node.knowledge ?? null })),
         },
       });
@@ -194,13 +198,15 @@ export function ArrangeWorkPage({ workspace, templateId, employeeId, mode, onWor
     void workspace.arrangeWork({ ...draft, knowledge: settings.knowledge, templateId: template?.id, workDir: settings.workDir, modelId: settings.modelId, permissions: settings.permissions, sharedSkillIds: [], attachmentSessionId: draft.attachmentSession?.sessionId, attachmentCandidates: draft.attachmentRefs?.map(item => ({ attachment: { attachmentId: item.attachmentId, sha256: item.sha256 }, mustUse: draft.mustUseAttachments ?? true })) }).then(created => { if (created) onWorkCreated?.(); });
   };
 
-  const startChat = (id: string, text: string, attachments: AttachmentView[], session: AttachmentImportSession | null) => {
-    if (!settings.modelId || !sceneModels.includes(settings.modelId)) return;
+  const startChat = async (id: string, text: string, attachments: AttachmentView[], session: AttachmentImportSession | null) => {
+    if (!settings.modelId || !sceneModels.includes(settings.modelId)) return false;
     taskModel.commit();
-    void workspace.startConversation(id, text, { knowledge: settings.knowledge, modelId: settings.modelId,
+    const created = await workspace.startConversation(id, text, { knowledge: settings.knowledge, modelId: settings.modelId, standaloneSkillIds: settings.standaloneSkillIds,
       workDir: settings.workDir, permissions: settings.permissions,
       attachmentSessionId: session?.sessionId, attachmentRefs: attachments.map(item => ({ attachmentId: item.attachmentId, sha256: item.sha256 })),
-    }).then(created => { if (created) onWorkCreated?.(); });
+    });
+    if (created) onWorkCreated?.();
+    return created;
   };
 
   if (!workspace.myEmployees.length && !planningDraftId) {

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { CreationProgress } from './scheduled/CreationProgress'
 import { ArrowRight, CalendarClock, Clock, FileText, LoaderCircle, MessageCircle, Paperclip, RotateCcw, X } from 'lucide-react'
+import { MessagePrivacyStatus } from '../feedback/ClientPrivacyDialog'
 import type { SiliconEmployee, WorkItem, WorkMessage } from '../../features/enterprise/types'
 import { useArrangementTranscript } from '../../features/enterprise/use-arrangement-transcript'
 import { buildConversationReplies, buildConversationTranscript, selectConversationTranscriptEvent, type ConversationRunTranscript } from '../../features/enterprise/conversation-transcript'
@@ -90,12 +91,19 @@ export function ConversationMessagesView({ work, employees, preparing, runs, loa
       const message = item.message
       if (message.role === 'system') return <p className="ent-talk-sys" key={item.id}>{message.content}</p>
       const hasText = !!message.content.trim()
+      const privacyStatus = message.runId ? byRun.get(message.runId)?.privacyStatus : undefined
       return <div className="ent-say user" key={item.id}>
         {hasText ? <p tabIndex={0} {...textCopyHandlers(showMenu, message.content)}>{message.content}</p> : null}
-        {message.attachments?.length ? <div className="ent-message-attachments" aria-label="本轮附件">{message.attachments.map(attachment =>
-          <MessageAttachment key={`${work.id}:${attachment.attachmentId}:${attachment.sha256}`} taskId={work.id} attachment={attachment} compact={!hasText} onCopyMenu={showMenu} />,
-        )}</div> : null}
-        <MessageTime createdAt={message.createdAt} today={today} />
+        {message.attachments?.length ? <div className="ent-message-attachments" aria-label="本轮附件">{message.attachments.map(attachment => {
+          const key = `${work.id}:${attachment.attachmentId}:${attachment.sha256}`
+          const file = <MessageAttachment taskId={work.id} attachment={attachment} compact={!hasText} onCopyMenu={showMenu} />
+          return privacyStatus?.unsentAttachmentIds.includes(attachment.attachmentId)
+            ? <div className="ent-message-attachment-with-note" key={key}>{file}<small className="ent-attachment-privacy-omission">本次附件读取未提供正文</small></div>
+            : <React.Fragment key={key}>{file}</React.Fragment>
+        })}</div> : null}
+        {privacyStatus?.masked ? <div className="ent-message-meta"><MessageTime createdAt={message.createdAt} today={today} />
+          <MessagePrivacyStatus />
+        </div> : <MessageTime createdAt={message.createdAt} today={today} />}
       </div>
     }
     const first = item.messages[0]

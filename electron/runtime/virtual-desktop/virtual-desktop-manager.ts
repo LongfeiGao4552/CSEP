@@ -27,6 +27,7 @@ import {
 import {
   VirtualDesktopBlockedError,
   VirtualDesktopBusyError,
+  VirtualDesktopChildSessionsDisabledError,
   VirtualDesktopCredentialRequiredError,
   VirtualDesktopStopped,
   type VirtualDesktopAgent,
@@ -94,8 +95,10 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   private errorMessage: string | null = null
   private diagnostics: VirtualDesktopDiagnostics | null = null
   private authPrompt: VirtualDesktopAuthPrompt | null = null
+  private awaitingSystemElevation = false
   private frameSequence = 0
   private lastFrame: VirtualDesktopFrame | null = null
+  private lastFrameStale = false
   private connected = false
   private starting: Promise<void> | null = null
   private pauseBarrier: PauseBarrier | null = null
@@ -103,6 +106,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   private activeTurnAbort: AbortController | null = null
   private sessionGeneration = 0
   private opChain: Promise<unknown> = Promise.resolve()
+  private opInFlight = 0
   private previewCaptureInFlight = false
   private streamServer: LocalVirtualDesktopStreamServer | null = null
   private driverStreamActive = false
@@ -147,6 +151,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       config: { ...this.config, blockedApps: [...this.config.blockedApps] },
       diagnostics: this.diagnostics ? { ...this.diagnostics } : null,
       authPrompt: this.authPrompt ? { ...this.authPrompt } : null,
+      ...(this.awaitingSystemElevation ? { awaitingSystemElevation: true } : {}),
       stream: this.connected && this.streamServer ? this.streamServer.endpoint : null,
     }
   }
@@ -158,7 +163,15 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   }
 
   private enqueueOp<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.opChain.then(work, work)
+    this.opInFlight++
+    const run = async (): Promise<T> => {
+      try {
+        return await work()
+      } finally {
+        this.opInFlight = Math.max(0, this.opInFlight - 1)
+      }
+    }
+    const next = this.opChain.then(run, run)
     this.opChain = next.then(() => undefined, () => undefined)
     return next
   }
@@ -212,7 +225,10 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         this.errorMessage = null
 
         if (disabledNow || modeOrSizeChanged) {
-          await this.stopSession(disabledNow ? new VirtualDesktopStopped('已在设置中关闭虚拟桌面操控。') : undefined)
+          await this.stopSession(
+            disabledNow ? new VirtualDesktopStopped('已在设置中关闭虚拟桌面操控。') : undefined,
+            { preserveApps: !disabledNow },
+          )
         } else if (!this.connected) {
           this.status = nextConfig.enabled ? 'idle' : 'disabled'
         }
@@ -296,7 +312,13 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         this.status = 'takeover'
         this.currentActivity = '人工接管中'
         this.errorMessage = null
-        return { state: this.notify(), frame: this.lastFrame }
+        this.notify()
+        const frame = this.streamServer?.hasActiveIngest
+          ? null
+          : this.lastFrameStale
+            ? (this.opInFlight === 0 ? await this.refreshFrame().catch(() => this.lastFrame) : null)
+            : this.lastFrame
+        return { state: this.buildState(), frame }
       }
 
       case 'resume': {
@@ -309,7 +331,8 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           barrier?.resolve(true)
           this.notify()
         }
-        return { state: this.buildState(), frame: this.lastFrame }
+        const frame = this.streamServer?.hasActiveIngest || this.lastFrameStale ? null : this.lastFrame
+        return { state: this.buildState(), frame }
       }
 
       case 'cancelHandoff': {
@@ -527,6 +550,10 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         this.claimTask(taskId, turnAbort)
         await this.ensureConnected(taskId, opSignal)
         opSignal.throwIfAborted()
+        if (!this.streamServer?.hasActiveIngest) {
+          await this.refreshFrame(opSignal).catch(() => undefined)
+        }
+        opSignal.throwIfAborted()
         const safeReason = redactText(reason.trim() || '请人工完成登录、验证或敏感确认。', 360)
         if (!this.pauseBarrier) this.pauseBarrier = createBarrier()
         const barrier = this.pauseBarrier
@@ -566,6 +593,10 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           ...(observation.ui ? { ui: observation.ui } : {}),
           note: '用户已完成人工操作并交还控制权，请根据最新虚拟桌面截图核对状态后再继续。',
         }
+      },
+      release: async () => {
+        if (this.activeTaskId !== taskId || this.activeTurnAbort !== turnAbort) return
+        await this.releaseTask(taskId)
       },
     }
   }
@@ -637,7 +668,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       this.notify()
       try {
         const credential = await this.options.settings.readCredential()
-        const info = await this.options.driver.start({
+        const startDriver = () => this.options.driver.start({
           width: this.config.width,
           height: this.config.height,
           mode,
@@ -647,6 +678,46 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           credential,
           blockedApps: this.config.blockedApps,
         }, signal)
+        let info: { width: number; height: number; transport: string }
+        try {
+          info = await startDriver()
+        } catch (startError) {
+          if (
+            startError instanceof VirtualDesktopChildSessionsDisabledError &&
+            this.options.driver.enableWindowsChildSessions
+          ) {
+            if (this.sessionGeneration !== gen) throw new VirtualDesktopStopped()
+            signal?.throwIfAborted()
+            this.awaitingSystemElevation = true
+            this.currentActivity = '正在启用 Windows 本地子会话，请在系统弹窗中确认授权'
+            this.notify()
+            let enableDiag: VirtualDesktopDiagnostics
+            try {
+              enableDiag = await this.options.driver.enableWindowsChildSessions()
+            } catch (enableError) {
+              this.awaitingSystemElevation = false
+              if (this.sessionGeneration !== gen || signal?.aborted) throw enableError
+              const errMsg = enableError instanceof Error ? enableError.message : '启用 Windows 本地子会话失败，请重试。'
+              await this.disableLegacyChildSessionConfig(errMsg)
+              throw enableError
+            } finally {
+              this.awaitingSystemElevation = false
+            }
+            if (this.sessionGeneration !== gen) throw new VirtualDesktopStopped()
+            signal?.throwIfAborted()
+            this.diagnostics = enableDiag
+            if (enableDiag.childSessionsEnabled !== true) {
+              const msg = '尚未完成管理员授权，Windows 本地子会话未启用；请前往「设置 → 电脑操控」重新打开开关并确认系统授权。'
+              await this.disableLegacyChildSessionConfig(msg)
+              throw new VirtualDesktopChildSessionsDisabledError(msg)
+            }
+            this.currentActivity = 'Windows 本地子会话已启用，正在连接虚拟桌面'
+            this.notify()
+            info = await startDriver()
+          } else {
+            throw startError
+          }
+        }
         if (this.sessionGeneration !== gen) {
           try { await this.options.driver.stop() } catch { /* ignore */ }
           throw new VirtualDesktopStopped()
@@ -697,6 +768,13 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           log.info('virtual desktop credential required', { mode, isMicrosoftAccount: error.isMicrosoftAccount })
           throw error
         }
+        if (!this.config.enabled) {
+          log.warn('virtual desktop disabled after child session enable did not complete', {
+            mode,
+            cause: describeError(error),
+          })
+          throw error
+        }
         this.authPrompt = null
         this.status = 'error'
         this.currentActivity = null
@@ -712,6 +790,26 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     })
     this.starting = tracked
     await tracked
+  }
+
+  private async disableLegacyChildSessionConfig(message: string): Promise<void> {
+    const nextConfig: VirtualDesktopConfig = {
+      ...this.config,
+      enabled: false,
+    }
+    try {
+      await this.options.settings.writeConfig(nextConfig)
+    } catch (writeErr) {
+      log.warn('failed to persist disabled state after child session check', { cause: describeError(writeErr) })
+    }
+    this.config = nextConfig
+    this.authPrompt = null
+    this.activeTaskId = null
+    this.activeTurnAbort = null
+    this.status = 'disabled'
+    this.currentActivity = null
+    this.errorMessage = redactText(message, 360)
+    this.notify()
   }
 
   private async refreshFrame(signal?: AbortSignal): Promise<VirtualDesktopFrame> {
@@ -736,9 +834,12 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     const isNativeFullFrame = !options?.crop && frame.width === this.width && frame.height === this.height
     if (isNativeFullFrame) {
       this.lastFrame = frame
-      if (!this.driverStreamActive && this.streamServer && frame.mimeType === 'image/jpeg' && frame.data) {
+      this.lastFrameStale = false
+      if (this.streamServer && !this.streamServer.hasActiveIngest && frame.mimeType === 'image/jpeg' && frame.data) {
         this.streamServer.pushFrame(frame.width, frame.height, Buffer.from(frame.data, 'base64'))
       }
+    } else {
+      this.lastFrameStale = true
     }
     return { unchanged: false, frame }
   }
@@ -1014,13 +1115,14 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     await this.options.driver.performAction(nativeAction, opSignal)
   }
 
-  private async stopSession(reason?: Error): Promise<void> {
+  private async stopSession(reason?: Error, options?: { preserveApps?: boolean }): Promise<void> {
     this.sessionGeneration++
     const turnAbort = this.activeTurnAbort
     this.activeTurnAbort = null
     this.activeTaskId = null
     this.handoffReason = null
     this.authPrompt = null
+    this.awaitingSystemElevation = false
     this.currentActivity = null
     const barrier = this.pauseBarrier
     this.pauseBarrier = null
@@ -1033,6 +1135,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     }
     this.connected = false
     this.lastFrame = null
+    this.lastFrameStale = false
     this.lastNativeUiSnapshot = null
     this.activeCoordWidth = this.width
     this.activeCoordHeight = this.height
@@ -1043,7 +1146,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       try { await streamServer.close() } catch { /* ignore */ }
     }
     try {
-      await this.options.driver.stop()
+      await this.options.driver.stop({ preserveApps: options?.preserveApps !== false })
     } catch (error) {
       log.warn('virtual desktop stop error', { cause: describeError(error) })
     }
@@ -1064,6 +1167,17 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       onClientsChanged: count => {
         if (count > 0) this.startDriverStream()
         else this.stopDriverStream()
+      },
+      onIngestClosed: () => {
+        if (!this.driverStreamActive) return
+        this.driverStreamActive = false
+        if (this.connected && this.streamServer === server && server.clientCount > 0) {
+          setTimeout(() => {
+            if (this.connected && this.streamServer === server && server.clientCount > 0 && !this.driverStreamActive) {
+              this.startDriverStream()
+            }
+          }, 300)
+        }
       },
     })
     try {

@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { attachmentRefSchema } from '../../src/shared/attachment-contracts'
 import { knowledgeSelectionSchema } from '../../src/shared/knowledge-selection'
+import { standaloneSkillSelection } from '../../src/shared/standalone-skill'
 import { conversationQueueItemSchema } from '../../src/shared/conversation-queue'
 import { conversationScheduleDraftActionSchema } from '../../src/shared/scheduled-creation'
 import { diagnoseJsonWithBackup, writeJsonAtomic } from './atomic-file'
@@ -14,6 +15,7 @@ const entrySchema = conversationQueueItemSchema.extend({
   status: z.enum(['waiting', 'active', 'completed', 'failed', 'cancelled']),
   attachmentRefs: z.array(attachmentRefSchema).optional(),
   knowledge: knowledgeSelectionSchema.optional(),
+  standaloneSkillIds: standaloneSkillSelection.optional(),
   scheduleDraftAction: conversationScheduleDraftActionSchema.optional(),
   mode: z.enum(['strict', 'confirm_rebuild', 'auto_rebuild_from_task_history']).optional(),
   confirmed: z.boolean().optional(),

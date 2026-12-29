@@ -17,6 +17,7 @@ export interface ApprovedSkillReadPath {
   readonly entryPath: string
   readonly packageRoot?: string
   readonly packageManifestSha256?: string
+  readonly standalone?: true
   readonly sha256?: string
   readonly label?: Readonly<{ name: string; description: string }>
 }
@@ -50,6 +51,9 @@ export interface ToolPolicy {
   /** Exact host-verified attachment snapshot files; read-only only. */
   readableAttachmentPaths?: readonly string[]
   attachmentVersionsByPath?: ReadonlyMap<string, string>
+  /** Restricted only for direct model-facing file reads, not for local processing or write-back. */
+  protectedAttachmentPaths?: readonly string[]
+  attachmentInputsByRef?: ReadonlyMap<string, string>
   /** Display names keyed by canonical attachment snapshot path; metadata only. */
   attachmentNamesByPath?: ReadonlyMap<string, string>
 }
@@ -111,7 +115,7 @@ export function evaluateToolCall(
     if (path && (writing ? writePath && managedFileWriteAccess(writePath, policy,
       { tool: toolName, allowSinglePathApproval: true }) :
       managedReadPath(path, policy, toolName === 'read' ? 'file' : 'entry') ||
-      toolName === 'read' && isMissingScheduledWorkspacePath(path, policy))) {
+      READ_ONLY_TOOLS.has(toolName) && isMissingScheduledWorkspacePath(path, policy))) {
       return { allowed: true, requiresApproval: false }
     }
     return { allowed: false, requiresApproval: false, reason: 'path-not-allowed' }

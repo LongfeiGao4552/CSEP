@@ -16,6 +16,7 @@ import { WriteChain } from './write-chain'
 import { TaskPersistenceError } from './task-store'
 import type { AttachmentView } from '../../src/shared/attachment-contracts'
 import { knowledgeSelectionSchema, type KnowledgeSelection } from '../../src/shared/knowledge-selection'
+import { standaloneRunSkill, standaloneRunSkills, type StandaloneRunSkill } from '../../src/shared/standalone-skill'
 
 export type { ConversationSessionPaths, TaskRunPaths } from './scope-path'
 
@@ -54,6 +55,8 @@ export interface TaskRunRecord {
   replyAuthor?: ConversationReplyAuthor
   attachmentMetadata?: AttachmentView[]
   knowledge?: KnowledgeSelection
+  standaloneSkill?: StandaloneRunSkill
+  standaloneSkills?: StandaloneRunSkill[]
 }
 
 export interface CreateTaskRunInput {
@@ -72,6 +75,8 @@ export interface CreateTaskRunInput {
   replyAuthor?: ConversationReplyAuthor
   attachmentMetadata?: AttachmentView[]
   knowledge?: KnowledgeSelection
+  standaloneSkill?: StandaloneRunSkill
+  standaloneSkills?: StandaloneRunSkill[]
 }
 
 export interface TaskRunStorePort {
@@ -139,6 +144,8 @@ export class TaskRunStore implements TaskRunStorePort {
       ...(input.replyAuthor ? { replyAuthor: structuredClone(input.replyAuthor) } : {}),
       ...(input.inputKind !== 'script-summary' && input.attachmentMetadata?.length ? { attachmentMetadata: structuredClone(input.attachmentMetadata) } : {}),
       ...(input.knowledge ? { knowledge: structuredClone(input.knowledge) } : {}),
+      ...(input.standaloneSkill ? { standaloneSkill: standaloneRunSkill.parse(input.standaloneSkill) } : {}),
+      ...(input.standaloneSkills ? { standaloneSkills: standaloneRunSkills.parse(input.standaloneSkills) } : {}),
     }
     await Promise.all([
       mkdir(join(paths.taskDir, 'runs'), { recursive: true }),
@@ -299,6 +306,8 @@ export class TaskRunStore implements TaskRunStorePort {
       record &&
       (record.inputKind === undefined || record.inputKind === 'user' || record.inputKind === 'script-summary') &&
       (record.knowledge === undefined || knowledgeSelectionSchema.safeParse(record.knowledge).success) &&
+      (record.standaloneSkill === undefined || standaloneRunSkill.safeParse(record.standaloneSkill).success) &&
+      (record.standaloneSkills === undefined || standaloneRunSkills.safeParse(record.standaloneSkills).success) &&
       record.version === 3 &&
       record.id === runId &&
       record.taskId === taskId &&

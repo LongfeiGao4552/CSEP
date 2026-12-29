@@ -536,17 +536,17 @@ test('failed persistence never acknowledges or launches a message; restored comp
 
 test('damaged session recovery requires confirmation for the failed message and preserves FIFO inputs after restart', async () => {
   const f = await fixture()
-  const attempts: Array<{ id: string; confirmed?: boolean; attachmentRefs?: unknown; knowledge?: unknown }> = []
+  const attempts: Array<{ id: string; confirmed?: boolean; attachmentRefs?: unknown; knowledge?: unknown; standaloneSkillIds?: string[] }> = []
   const refs = [{ attachmentId: 'image', sha256: 'a'.repeat(64) }]
   const knowledge = { mode: 'none' as const, knowledgeBaseIds: [] }
   const options = { ...f.options, start: async (_id: string, entry: import('../data/conversation-queue-store').ConversationQueueEntry, signal: AbortSignal) => {
-    attempts.push({ id: entry.id, confirmed: entry.confirmed, attachmentRefs: entry.attachmentRefs, knowledge: entry.knowledge })
+    attempts.push({ id: entry.id, confirmed: entry.confirmed, attachmentRefs: entry.attachmentRefs, knowledge: entry.knowledge, standaloneSkillIds: entry.standaloneSkillIds })
     if (!entry.confirmed) throw new ConversationRecoveryError('RECOVERY_CONFIRMATION_REQUIRED', 'damaged session')
     await f.options.start(_id, entry, signal)
   } }
   const service = new ConversationQueueService(options)
   try {
-    await service.enqueue('task', { id: 'one', prompt: 'one' }, async () => ({ attachmentRefs: refs, knowledge }))
+    await service.enqueue('task', { id: 'one', prompt: 'one' }, async () => ({ attachmentRefs: refs, knowledge, standaloneSkillIds: ['orders', 'returns'] }))
     await service.enqueue('task', { id: 'two', prompt: 'two' }, async () => ({ confirmed: true }))
     f.task.lastRunId = 'initial'; f.task.activeRunId = null; f.task.status = 'completed'
     await service.settled('task', 'initial')
@@ -559,7 +559,7 @@ test('damaged session recovery requires confirmation for the failed message and 
     assert.equal(attempts.length, 1)
     await restored.resume('task', { messageId: 'one', confirmed: true })
     assert.equal((await restored.view('task')).failed, null)
-    assert.deepEqual(attempts[1], { id: 'one', confirmed: true, attachmentRefs: refs, knowledge })
+    assert.deepEqual(attempts[1], { id: 'one', confirmed: true, attachmentRefs: refs, knowledge, standaloneSkillIds: ['orders', 'returns'] })
     assert.deepEqual(f.started, ['one'])
     const runId = f.task.activeRunId!
     f.task.lastRunId = runId; f.task.activeRunId = null; f.task.status = 'completed'

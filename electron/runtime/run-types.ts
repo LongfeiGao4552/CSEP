@@ -26,6 +26,8 @@ export interface TaskToolPolicy {
   /** Exact host-verified attachment snapshots; read-only grants only. */
   readableAttachmentPaths?: readonly string[]
   attachmentVersionsByPath?: ReadonlyMap<string, string>
+  protectedAttachmentPaths?: readonly string[]
+  attachmentInputsByRef?: ReadonlyMap<string, string>
   /** Display names keyed by canonical attachment snapshot path; metadata only. */
   attachmentNamesByPath?: ReadonlyMap<string, string>
 }
@@ -51,7 +53,7 @@ export type SessionRecoveryMode = 'strict' | 'confirm_rebuild' | 'auto_rebuild_f
 export type ControlIntent = 'none' | 'pause' | 'cancel' | 'stop' | 'interrupt' | 'priority-interrupt' | 'discard-interrupt'
 
 export interface TaskWorkerPort {
-  run(prompt: string): Promise<void>
+  run(prompt: string, turnContext?: string): Promise<void>
   abort(): Promise<void>
   discardCurrentTurnFromContext?(): Promise<void>
   preserveInterruptedTurnInContext?(partialText?: string, options?: { reason?: 'interrupted' | 'cancelled' }): Promise<void>
@@ -65,6 +67,7 @@ export interface ScheduledNativeAdmission {
 }
 
 export interface QueuedRun {
+  standaloneSkillIds?: string[]
   scheduledNativeAdmission?: ScheduledNativeAdmission
   remainingScheduledTime?: () => number
   fullFileAccess?: boolean

@@ -23,7 +23,8 @@ export interface PiAgentSession {
   getContextCheckpoint?(): string | null
   restoreContextCheckpoint?(checkpoint: string | null): Promise<void>
   preserveInterruptedTurnInContext?(checkpoint: string | null, partialText?: string, options?: { reason?: 'interrupted' | 'cancelled' }): Promise<void>
-  prompt(text: string, options?: { images?: readonly { type: 'image'; data: string; mimeType: string }[]; scriptSummary?: { jobId: string } }): Promise<void>
+  /** turnContext enriches only the outgoing copy and is never appended to the Pi history. */
+  prompt(text: string, options?: { images?: readonly { type: 'image'; data: string; mimeType: string }[]; scriptSummary?: { jobId: string }; turnContext?: string; privacyFeedback?: { historyPrefix?: string; inlineAttachmentContext?: string } }): Promise<void>
   abort(): Promise<void>
   subscribe(listener: (event: PiAgentEvent) => void): () => void
   dispose(): Promise<void>
@@ -44,7 +45,7 @@ export interface McpServerConfig {
   redactUrlPath?: true
 }
 
-export type PiSessionDiagnostics = Pick<PiAgentSessionConfig, 'runId' | 'taskTitle' | 'tracePhase' | 'nodeTitle' | 'modelTrace' | 'timing' | 'conversationProgress'>
+export type PiSessionDiagnostics = Pick<PiAgentSessionConfig, 'runId' | 'taskTitle' | 'tracePhase' | 'nodeTitle' | 'modelTrace' | 'timing' | 'conversationProgress' | 'reportConversationPrivacy'>
 
 export interface PiAgentSessionConfig {
   timing?: { taskId: string; modelRequests: number; modelMs: number; validationMs: number; validations: number;
@@ -56,6 +57,7 @@ export interface PiAgentSessionConfig {
   resolveInteractiveConnector?: PiAgentSessionConfig['resolveConnectorBindingFor']
   resolveConnectorBindingFor?: (id: import('../../../src/shared/connectors').ConnectorId, signal?: AbortSignal) => Promise<import('../../domain/connectors').ConnectorBinding | undefined>
   modelTrace?: import('../../domain/model-trace').ModelTraceRecorder
+  reportConversationPrivacy?: (status: Partial<import('../../../src/shared/conversation-privacy').ConversationPrivacyStatus>) => void
   taskTitle?: string
   tracePhase?: string
   /** Enable the public progress timeline for interactive desktop conversations. */
@@ -75,6 +77,10 @@ export interface PiAgentSessionConfig {
   onPlanSubmission?: (submission: PlanSubmission) => void
   scheduledPlanSubmission?: boolean
   gatewayUrl: string
+  /** Task correlation for the personal SEP loopback gateway only. */
+  privacyTaskId?: string
+  /** Host-owned in-memory privacy state for a shared desktop conversation. */
+  prepareClientPrivacy?: ReturnType<typeof import('./client-privacy').createClientPrivacySession>
   workspaceDir: string
   agentDir: string
   sessionDir: string
@@ -91,6 +97,8 @@ export interface PiAgentSessionConfig {
   mediaTools?: import('../../domain/media-tools').MediaHostTools
   videoTools?: import('../../domain/video-tools').VideoHostTools
   conversationAttachments?: import('../../domain/attachment-input').ConversationAttachmentReader
+  /** Per-task reversible attachment aliases; never serialized to the model. */
+  conversationAttachmentAliasLookup?: import('./gateway-egress-privacy').PrivacyAliasLookup
   workspaceXlsx?: import('../../domain/xlsx-analysis').RunXlsxQuery
   convertSpreadsheet?: import('../../domain/xlsx-analysis').ConvertSpreadsheet
   sendWechatFile?: import('../../runtime/conversation-wechat-files').SendWechatFile

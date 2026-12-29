@@ -20,7 +20,7 @@ export function ScheduledFollowupComposer({ work, workspace, resultFiles, rerunD
 
 type FollowupOptions = {
   modelId: string; knowledge: RunSettings['knowledge']; permissions: RunSettings['permissions'];
-  attachmentSessionId?: string; attachmentRefs: Array<{ attachmentId: string; sha256: string }>;
+  standaloneSkillIds?: string[]; attachmentSessionId?: string; attachmentRefs: Array<{ attachmentId: string; sha256: string }>;
 }
 
 export function ResultFollowupComposer({ work, workspace, resultFiles, followup, disabled, onSubmit }: {
@@ -38,9 +38,10 @@ export function ResultFollowupComposer({ work, workspace, resultFiles, followup,
   const [settings, setSettings] = useState(() => defaultConversationRunSettings('workspace-edit'))
   const { defaultModelId } = useModelPreference()
   const taskModel = useTaskModel(employee.id, employee.allowedModels, defaultModelId)
-  const changeSettings = ({ modelId, knowledge }: Partial<RunSettings>) => {
+  const changeSettings = ({ modelId, knowledge, standaloneSkillIds }: Partial<RunSettings>) => {
     if (modelId !== undefined) taskModel.select(modelId)
     if (knowledge) setSettings(current => ({ ...current, knowledge }))
+    if (standaloneSkillIds) setSettings(current => ({ ...current, standaloneSkillIds }))
   }
   return <ChatArrange key={turn} employees={chatEmployees} busy={workspace.busy || Boolean(disabled)} employeeId={employee.id}
     onEmployeeChange={setEmployeeId} models={employee.allowedModels} settings={{ ...settings, modelId: taskModel.modelId }}
@@ -49,6 +50,7 @@ export function ResultFollowupComposer({ work, workspace, resultFiles, followup,
       const accepted = await onSubmit(employeeId, text, {
         permissions: settings.permissions, modelId: taskModel.modelId, knowledge: settings.knowledge,
         ...(attachments.length && session ? { attachmentSessionId: session.sessionId } : {}),
+        standaloneSkillIds: settings.standaloneSkillIds,
         attachmentRefs: attachments.map(({ attachmentId, sha256 }) => ({ attachmentId, sha256 })),
       })
       if (accepted) {

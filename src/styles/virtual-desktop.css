@@ -662,6 +662,11 @@
   margin-bottom: 0;
 }
 
+.ent-wk-detail-main > .ent-vd-auth-card {
+  flex: 0 0 auto;
+  margin: 10px max(20px, calc((100% - 800px) / 2)) 16px;
+}
+
 .ent-vd-auth-head {
   display: flex;
   align-items: center;

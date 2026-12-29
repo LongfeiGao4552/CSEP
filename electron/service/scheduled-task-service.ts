@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { basename } from 'node:path'
+import { isSpreadsheetFormat } from '../../src/shared/document-formats'
+import { redactModelTraceText, redactText } from '../common/redact'
+import { scheduledOperationName, scheduledOperationRows } from '../../src/shared/scheduled-operation-outcome'
+import type { DocumentPreviewStore } from '../data/document-preview-store'
 import { scheduledCompletionContractIssue, scheduledCompletionRemoteConnector } from '../domain/scheduled-task'
-import { connectorNames } from '../../src/shared/connectors'
+import { connectorNames, type ConnectorId } from '../../src/shared/connectors'
 import { browserWorkspaceSourceUrls } from '../../src/shared/browser-workspace'
 import { sameLoginSite } from '../common/browser-workspace-navigation'
 import type { ArrangementWorkPlan, EmployeeWorkPlan, ScheduleInput, ScheduledConnectorCatalog, ScheduledDefinition, ScheduledOccurrence, ScheduledSnapshot } from '../../src/shared/scheduled-tasks'
@@ -25,7 +30,7 @@ import type { ScheduledWorkSource } from './scheduled-work-source'
 import { parseScheduledAssessment } from '../domain/scheduled-assessment'
 import { missingScheduledConnectors, scheduledConnectorDependencies } from '../domain/scheduled-connector-intent'
 import { ownsScheduledDefinition } from '../../src/shared/scheduled-creation'
-import { manualExecutionConfigRestriction, manualRetryRestriction, scheduledRetryMessages, scheduledRunNowRestriction, terminalScheduledRuns } from '../../src/shared/scheduled-task-state'
+import { canDiscussScheduledRun, manualExecutionConfigRestriction, manualRetryRestriction, scheduledRetryMessages, scheduledRunNowRestriction, terminalScheduledRuns } from '../../src/shared/scheduled-task-state'
 import { applyScheduledOutputRequirementsSchema, supportsScheduledOutputRequirement, type ApplyScheduledOutputRequirements, type ScheduledFollowup } from '../../src/shared/scheduled-output-requirements'
 
 const log = logger.child('scheduled-tasks')
@@ -43,12 +48,26 @@ const planningTimeoutMs = 300_000
 const modelPlanningOperations = new Set(['employee-planning', 'scheduled-general-planning', 'scheduled-arrangement-planning'])
 type CreationReference = { id: string; revision: number; guard?: () => void }
 type ReportCorrection = import('../../src/shared/scheduled-creation').ReportCorrection
-type CreationDeliveryReference = CreationReference & { wechatGoal?: string; onCorrection?: ReportCorrection }
+type CreationDeliveryReference = CreationReference & {
+  wechatGoal?: string
+  onCorrection?: ReportCorrection
+  requestConnector?(id: ConnectorId, signal: AbortSignal): Promise<boolean>
+}
+
+class ScheduledConnectorAuthorizationError extends AppError {
+  constructor(readonly connectors: ConnectorId[], message: string) {
+    super('INVALID_STATE', { message, details: { stage: 'connector-authorization' } })
+  }
+}
 type ManualRunApproval = { definitionId: string; expectedRevision: number; expectedRequirementsRevision: number; guard?(): void }
 type ManualRunRequest =
   | { kind: 'run-now'; requestId: string; approval: ManualRunApproval }
   | { kind: 'rerun'; runId: string; requestId: string; inputStrategy: 'current' | 'snapshot'; approval?: ManualRunApproval & { expectedSourceStatus: ScheduledOccurrence['status'] } }
   | { kind: 'retry'; runId: string }
+
+function hasAutomaticOccurrence(occurrences: readonly ScheduledOccurrence[], definitionId: string, scheduledAt: number): boolean {
+  return occurrences.some(run => !run.manualRetry && run.definitionId === definitionId && run.scheduledAt === scheduledAt)
+}
 
 function requirementMatchesPlan(rule: NonNullable<ScheduledDefinition['outputRequirements']>[number], plan: ScheduledDefinition['plan']): boolean {
   if (!plan) return false
@@ -82,7 +101,16 @@ function assertWechatFileMatch(plan: NonNullable<ScheduledDefinition['plan']>, f
   if (mismatch) throw wechatPlanningError(mismatch)
 }
 
+const resultText = (value: string, maximum = 300) => redactText(redactModelTraceText(value), maximum)
+const resultFileName = (path: string) => resultText(basename(path.replaceAll('\\', '/')), 180)
+const RUN_OUTPUT_CONTEXT_BUDGET = 8_000
+const RUN_OUTPUT_PAGE_SIZE = 6_000
+type ResultSource = Pick<ScheduledFollowup, 'occurrenceId' | 'definitionId' | 'taskId'>
+type ResultNode = { id: string; status: string; error: string | null; output: string | null }
+
 export interface ScheduledServiceOptions {
+  resultFiles?: Pick<DocumentPreviewStore, 'scheduledResultDeliveries' | 'readScheduledDelivery'>
+  readResultNodes?(scope: TaskOwnerScope, run: ScheduledOccurrence): Promise<ResultNode[]>
   closeWebsiteLogin?(scope: TaskOwnerScope, id: string): void
   source?: ScheduledWorkSource
   conversationFollowup?(taskId: string): Promise<ScheduledFollowup | undefined>
@@ -122,9 +150,109 @@ export class ScheduledTaskService {
       return this.options.repository.read(scope)
     })
     this.assertScope(scope, generation)
-    const run = data.occurrences.find(item => item.taskId === taskId && item.status === 'completed')
-    if (!run) throw new AppError('NOT_FOUND', { message: '未找到已完成的定时执行。' })
+    const run = data.occurrences.find(item => item.taskId === taskId && canDiscussScheduledRun(item.status))
+    if (!run) throw new AppError('NOT_FOUND', { message: '未找到可追问的定时执行记录。' })
     return { taskId: run.taskId, definitionId: run.definitionId, occurrenceId: run.id }
+  }
+
+  private async readResultOccurrence(runId: string, signal: AbortSignal, source?: ResultSource) {
+    const scope = this.scope(), generation = this.generation
+    const check = () => {
+      signal.throwIfAborted()
+      this.assertScope(scope, generation)
+    }
+    check()
+    const { occurrences } = await this.options.repository.read(scope)
+    check()
+    const run = occurrences.find(item => item.id === runId && terminalScheduledRuns.has(item.status) &&
+      (!source || (item.id === source.occurrenceId && item.definitionId === source.definitionId && item.taskId === source.taskId &&
+        canDiscussScheduledRun(item.status))))
+    if (!run) throw new AppError('NOT_FOUND', { message: '未找到对应的已结束定时执行。' })
+    return { scope, run, check }
+  }
+
+  async readRunResult(runId: string, signal: AbortSignal, source?: ResultSource) {
+    const { scope, run, check } = await this.readResultOccurrence(runId, signal, source)
+    const [nodes, deliveries] = await Promise.all([
+      this.options.readResultNodes?.(scope, run).catch(() => null) ?? [],
+      this.options.resultFiles?.scheduledResultDeliveries(scope, run).catch(() => null) ?? [],
+    ])
+    check()
+    const planNodes = run.plan.kind === 'arrangement' ? run.plan.nodes : [{ id: 'employee-work', title: '执行任务' }]
+    const attemptId = run.attempts.at(-1)?.id
+    const metrics = (run.metrics ?? []).filter(metric => metric.attemptId === attemptId).slice(0, 24).map(metric => ({
+      id: metric.id, name: resultText(metric.name, 96), value: metric.value, unit: metric.unit && resultText(metric.unit, 48),
+      definition: resultText(metric.definition, 160),
+      source: metric.source.kind === 'query' ? { kind: 'query' as const, queryId: metric.source.queryId }
+        : { kind: 'report' as const, nodeId: metric.source.nodeId, deliverableId: metric.source.deliverableId },
+    }))
+    const operations = scheduledOperationRows(run).filter(row => !row.superseded)
+    let remainingOutputBudget = RUN_OUTPUT_CONTEXT_BUDGET
+    const outputs = nodes?.flatMap(node => {
+      if (node.status !== 'completed' || !node.output) return []
+      const text = redactModelTraceText(node.output)
+      const contextLength = JSON.stringify(text).length
+      const inline = !!source && contextLength <= remainingOutputBudget
+      if (inline) remainingOutputBudget -= contextLength
+      return [{ nodeId: node.id, textLength: text.length, ...(inline ? { text } : {}) }]
+    }) ?? null
+    return {
+      runId: run.id, title: resultText(run.input.name, 180), status: run.status, scheduledAt: run.scheduledAt,
+      startedAt: run.startedAt, finishedAt: run.finishedAt, timezone: run.input.timezone, dataRange: run.resolvedDataRange ?? null,
+      issue: run.error && { code: resultText(run.error.code, 96), message: resultText(run.error.message, 400),
+        outcomeUncertain: run.error.outcomeUncertain === true },
+      attempts: run.attempts.slice(-5).map(attempt => ({ number: attempt.number, status: attempt.status,
+        startedAt: attempt.startedAt, finishedAt: attempt.finishedAt, issue: attempt.error && resultText(attempt.error.message, 240) })),
+      metrics,
+      reportCounts: (run.contentEvidence ?? []).map(({ nodeId, deliverableId, count }) => ({ nodeId, deliverableId, count })),
+      steps: nodes?.slice(0, 12).map(node => ({ id: node.id, name: resultText(planNodes.find(plan => plan.id === node.id)?.title ?? node.id, 120),
+        status: node.status, issue: node.error && resultText(node.error, 280) })) ?? null,
+      outputs,
+      operations: operations.slice(-20).map(({ operation, outcome }) => ({
+        name: scheduledOperationName(operation), outcome, reason: operation.reason, impact: operation.impact,
+      })),
+      reports: deliveries?.slice(0, 24).map(({ nodeId, file }) => ({
+        nodeId, deliverableId: file.id, name: resultFileName(file.path), format: file.format, size: file.snapshot?.size ?? file.size,
+      })) ?? null,
+    }
+  }
+
+  async readRunOutput(runId: string, nodeId: string, offset: number, signal: AbortSignal) {
+    const { scope, run, check } = await this.readResultOccurrence(runId, signal)
+    const nodes = await this.options.readResultNodes?.(scope, run)
+    check()
+    const node = nodes?.find(item => item.id === nodeId && item.status === 'completed')
+    if (!node?.output) throw new AppError('NOT_FOUND', { message: '本次执行没有可读取的对应节点正文。' })
+    // Redact before paging so a credential spanning a page boundary is never exposed.
+    const output = redactModelTraceText(node.output)
+    if (offset > output.length || /[\uDC00-\uDFFF]/u.test(output.charAt(offset))) {
+      throw new AppError('INVALID_ARGUMENT', { message: '正文读取位置无效，请使用上一页返回的 nextOffset。' })
+    }
+    const text = output.slice(offset, offset + RUN_OUTPUT_PAGE_SIZE).replace(/[\uD800-\uDBFF]$/u, '')
+    const end = offset + text.length
+    return { runId: run.id, nodeId: node.id, text, textLength: output.length, nextOffset: end < output.length ? end : null }
+  }
+
+  async readRunResultFile(runId: string, nodeId: string, deliverableId: string, signal: AbortSignal) {
+    const { scope, run, check } = await this.readResultOccurrence(runId, signal)
+    const store = this.options.resultFiles
+    const candidate = store && (await store.scheduledResultDeliveries(scope, run))
+      .find(delivery => delivery.nodeId === nodeId && delivery.file.id === deliverableId)
+    check()
+    if (!store || !candidate) throw new AppError('NOT_FOUND', { message: '本次执行没有可读取的对应报表。' })
+    const format = candidate.file.format.toLowerCase()
+    const spreadsheet = isSpreadsheetFormat(format)
+    if (!spreadsheet && !['txt', 'md', 'markdown', 'json'].includes(format)) {
+      throw new AppError('INVALID_ARGUMENT', { message: '该报表格式暂不支持在对话里读取明细。' })
+    }
+    try {
+      const { bytes } = await store.readScheduledDelivery(scope, run.taskId, candidate, signal, spreadsheet ? 16 * 1024 * 1024 : 256 * 1024)
+      check()
+      return { bytes, format, name: resultFileName(candidate.file.path) }
+    } catch {
+      check()
+      throw new AppError('INVALID_STATE', { message: '报表原件不可用、超出读取上限或内容校验失败。' })
+    }
   }
 
   async applyOutputRequirements(raw: ApplyScheduledOutputRequirements): Promise<ScheduledDefinition> {
@@ -295,7 +423,7 @@ export class ScheduledTaskService {
       this.assertCreationAccess(data, id, creation)
       if (item.plan?.kind === 'arrangement' && item.plan.source) throw new AppError('INVALID_STATE', { message: '从工作复制的定时任务只能修改标题和时间。' })
       if (data.occurrences.some(run => run.definitionId === id && !terminalScheduledRuns.has(run.status))) throw new AppError('INVALID_STATE', { message: '请先处理或停止当前执行，再修改任务。' })
-      if (data.occurrences.some(run => run.definitionId === id && run.scheduledAt === input.scheduledAt)) throw new AppError('INVALID_ARGUMENT', { message: '这个时间点已经生成过执行记录，请选择新的执行时间。' })
+      if (hasAutomaticOccurrence(data.occurrences, id, input.scheduledAt)) throw new AppError('INVALID_ARGUMENT', { message: '这个时间点已经生成过执行记录，请选择新的执行时间。' })
       if (input.scheduledAt <= this.now()) throw new AppError('INVALID_ARGUMENT')
       const localIdentity = item.input.localWorkspaceIdentity
       const workspaceIdentity = item.input.workspaceIdentity
@@ -333,6 +461,30 @@ export class ScheduledTaskService {
     return this.confirm(planned.id, planned.revision, guard)
   }
   async plan(id: string, revision: number, signal?: AbortSignal, guard?: () => void, creation?: CreationDeliveryReference): Promise<ScheduledDefinition> {
+    const requestConnector = creation?.requestConnector
+    const requested = new Set<ConnectorId>()
+    while (true) {
+      try {
+        return await this.planOnce(id, revision, signal, guard, creation)
+      } catch (error) {
+        if (!(error instanceof ScheduledConnectorAuthorizationError) || !requestConnector || !signal) throw error
+        // Connector approval has its own deadline. Start a fresh planning budget after approval.
+        if (error.connectors.some(connector => requested.has(connector))) throw error
+        for (const connector of error.connectors) {
+          signal.throwIfAborted()
+          guard?.()
+          creation?.guard?.()
+          requested.add(connector)
+          const approved = await requestConnector(connector, signal)
+          signal.throwIfAborted()
+          guard?.()
+          creation?.guard?.()
+          if (!approved) throw error
+        }
+      }
+    }
+  }
+  private async planOnce(id: string, revision: number, signal?: AbortSignal, guard?: () => void, creation?: CreationDeliveryReference): Promise<ScheduledDefinition> {
     const scope = this.scope()
     const generation = this.generation
     const data = await this.options.repository.read(scope)
@@ -343,17 +495,23 @@ export class ScheduledTaskService {
     if (snapshot.enabled) throw new AppError('INVALID_STATE')
     const wechatFile = (snapshot.wechatIntent ?? (snapshot.pausedAt == null
       ? previewScheduledWechatIntent(creation?.wechatGoal ?? snapshot.input.goal).intent : undefined))?.file
-    const connectorCatalog = snapshot.plan && await this.completionConnectorCatalog(scope, snapshot.input, snapshot.plan)
+    const checkConnectors = !!creation?.requestConnector && !!signal
+    const connectorCatalog = snapshot.plan && (checkConnectors && !snapshot.input.localWorkspaceIdentity
+      ? (await this.options.connectorSnapshot?.(scope, snapshot.input.workDir))?.catalog
+      : await this.completionConnectorCatalog(scope, snapshot.input, snapshot.plan))
     this.assertScope(scope, generation)
     guard?.()
     creation?.guard?.()
     signal?.throwIfAborted()
+    if (checkConnectors && snapshot.plan && snapshot.planInputKey === planInputKey(snapshot.input) && connectorCatalog) {
+      this.assertConnectorAuthorization(snapshot.input, snapshot.plan, connectorCatalog)
+    }
     if (snapshot.plan && snapshot.planInputKey === planInputKey(snapshot.input) && !scheduledCompletionContractIssue(snapshot.plan, connectorCatalog ?? snapshot.connectorCatalog) &&
       !missingScheduledImageContract(snapshot.input.goal, snapshot.plan) &&
       !scheduledClientImageMismatch(snapshot.input.clientImages, snapshot.plan) &&
       (!wechatFile || !scheduledWechatFileMismatch(snapshot.plan, wechatFile))) return snapshot
     return this.withPlanning(id, signal, async planningSignal => {
-      const plan = await this.generatePlan(snapshot.input, scope, generation, planningSignal, creation?.onCorrection)
+      const plan = await this.generatePlan(snapshot.input, scope, generation, planningSignal, creation?.onCorrection, checkConnectors)
       assertWechatFileMatch(plan, wechatFile)
       return this.options.repository.update(scope, data => {
         this.assertScope(scope, generation)
@@ -390,7 +548,7 @@ export class ScheduledTaskService {
       if (this.planning.get(id) === controller) this.planning.delete(id)
     }
   }
-  private async generatePlan(raw: ScheduleInput, scope: TaskOwnerScope, generation: number, signal: AbortSignal, report?: ReportCorrection): Promise<NonNullable<ScheduledDefinition['plan']>> {
+  private async generatePlan(raw: ScheduleInput, scope: TaskOwnerScope, generation: number, signal: AbortSignal, report?: ReportCorrection, checkConnectors = false): Promise<NonNullable<ScheduledDefinition['plan']>> {
     const check = () => { this.assertScope(scope, generation); signal.throwIfAborted() }
     check()
     const input = { ...raw, goal: scheduledWorkspaceGoal(raw), outputDirectory: undefined }
@@ -426,8 +584,9 @@ export class ScheduledTaskService {
     }
     check()
     if (result.status === 'blocked') throw new AppError('INVALID_ARGUMENT', { message: result.reasons.join('；') })
+    if (checkConnectors && connectorCatalog) this.assertConnectorAuthorization(raw, result, connectorCatalog)
     const completionIssue = scheduledCompletionContractIssue(result, connectorCatalog)
-    if (completionIssue) throw new AppError('PLANNING_FAILED', { message: completionIssue })
+    if (completionIssue) throw new AppError('PLANNING_FAILED', { message: completionIssue, details: { stage: 'completion-contract' } })
     if (scheduledReadOnlyOutputDenied(raw, result)) throw new AppError('INVALID_ARGUMENT', { message: scheduledReadOnlyOutputIssue.message })
     const deliveryCount = result.kind === 'arrangement' ? result.nodes.reduce((count, node) => count + node.deliverables.length, 0) : result.deliverables.length
     if (raw.requiredFiles?.length && !deliveryCount) throw new AppError('PLANNING_FAILED', { message: '执行计划遗漏了用户明确要求的文件，请重新生成。' })
@@ -457,7 +616,7 @@ export class ScheduledTaskService {
     const profile = this.options.isolatedDevelopmentProfile ? '开发版与安装版的授权相互独立。' : ''
     const expired = (input.recurrence?.frequency ?? 'once') === 'once' && input.scheduledAt <= this.now()
     const retry = expired ? '单次任务的时间已过，请改到未来时间后再确认。' : '连接后请返回任务重新确认。'
-    throw new AppError('INVALID_STATE', { message: `当前账号在此客户端没有可用的${names}授权。${profile}请在本窗口的「连接器」中连接${names}。${retry}`, details: { stage: 'connector-authorization' } })
+    throw new ScheduledConnectorAuthorizationError(missing, `当前账号在此客户端没有可用的${names}授权。${profile}请在本窗口的「连接器」中连接${names}。${retry}`)
   }
   async confirm(id: string, revision: number, guard?: () => void): Promise<ScheduledDefinition> {
     return this.enable(id, revision, undefined, guard)
@@ -528,7 +687,7 @@ export class ScheduledTaskService {
       const item = this.definition(data, request.id, request.expectedRevision)
       if (item.plan?.kind !== 'arrangement' || !item.plan.source) throw new AppError('INVALID_STATE')
       if (data.occurrences.some(run => run.definitionId === item.id && !terminalScheduledRuns.has(run.status))) throw new AppError('INVALID_STATE', { message: '请先处理或停止当前执行，再修改时间。' })
-      if (request.scheduledAt <= this.now() || data.occurrences.some(run => run.definitionId === item.id && run.scheduledAt === request.scheduledAt)) throw new AppError('INVALID_ARGUMENT', { message: '请选择尚未执行过的未来时间。' })
+      if (request.scheduledAt <= this.now() || hasAutomaticOccurrence(data.occurrences, item.id, request.scheduledAt)) throw new AppError('INVALID_ARGUMENT', { message: '请选择尚未执行过的未来时间。' })
       const input = scheduleInputSchema.parse({ ...item.input, name: request.name, scheduledAt: request.scheduledAt, recurrence: request.recurrence, timezone: request.timezone })
       const wechatIntent = confirmedWechatIntent(input.goal, item.plan)
       if (wechatIntent) item.wechatIntent = wechatIntent
@@ -562,7 +721,7 @@ export class ScheduledTaskService {
     }
     const connectorSnapshot = snapshot.input.localWorkspaceIdentity ? undefined : await this.options.connectorSnapshot?.(scope, snapshot.input.workDir)
     const completionIssue = snapshot.plan && scheduledCompletionContractIssue(snapshot.plan, connectorSnapshot?.catalog)
-    if (completionIssue) throw new AppError('INVALID_STATE', { message: completionIssue })
+    if (completionIssue) throw new AppError('INVALID_STATE', { message: completionIssue, details: { stage: 'completion-contract' } })
     if (snapshot.plan && connectorSnapshot) this.assertConnectorAuthorization(snapshot.input, snapshot.plan, connectorSnapshot.catalog)
     const connectorRevision = snapshot.input.localWorkspaceIdentity ? null : connectorSnapshot?.revision ?? null
     this.assertScope(scope, generation)
@@ -592,7 +751,7 @@ export class ScheduledTaskService {
       if (data.occurrences.some(run => run.definitionId === id && !terminalScheduledRuns.has(run.status))) throw new AppError('INVALID_STATE')
       let nextRunAt: number | null = item.input.scheduledAt
       if (recurrence.frequency === 'once') {
-        if (data.occurrences.some(run => !run.manualRetry && run.definitionId === id && run.scheduledAt === item.input.scheduledAt)) throw new AppError('INVALID_STATE')
+        if (hasAutomaticOccurrence(data.occurrences, id, item.input.scheduledAt)) throw new AppError('INVALID_STATE')
         if (item.input.scheduledAt <= this.now()) throw new AppError('INVALID_ARGUMENT', { message: '单次任务的计划时间已过，请先改到未来时间再启用。' })
       } else if (recurrence.frequency === 'cron') {
         nextRunAt = item.input.scheduledAt > this.now() ? item.input.scheduledAt : nextScheduledAt(this.now(), recurrence, item.input.timezone)
@@ -624,7 +783,8 @@ export class ScheduledTaskService {
       if (data.occurrences.some(run => run.definitionId === id && !terminalScheduledRuns.has(run.status))) {
         throw new AppError('INVALID_STATE', { message: '请先处理或停止当前执行，再修改任务。' })
       }
-      if (changes.timing && (changes.timing.scheduledAt <= this.now() || data.occurrences.some(run => run.definitionId === id && run.scheduledAt === changes.timing?.scheduledAt))) {
+      if (changes.timing && (changes.timing.scheduledAt <= this.now() ||
+          hasAutomaticOccurrence(data.occurrences, id, changes.timing.scheduledAt))) {
         throw new AppError('INVALID_ARGUMENT', { message: '请选择尚未执行过的未来时间。' })
       }
       return item

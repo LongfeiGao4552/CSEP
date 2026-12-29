@@ -8,10 +8,12 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { TaskStatus, type ClientTask, type ClientTaskStatus, type ToolAuthorizationRequest } from '../../src/shared/types'
+import type { VirtualDesktopState } from '../../src/shared/virtual-desktop'
 import { logger } from '../common/logger'
 import { redactText } from '../common/redact'
 
 const log = logger.child('task-desktop-notifier')
+const VIRTUAL_DESKTOP_NOTIFICATION_KEY = '__virtual_desktop__'
 
 export interface DesktopNotificationPayload {
   title: string
@@ -145,6 +147,7 @@ export class TaskDesktopNotifier {
   private readonly tracked = new Map<string, TrackedTask>()
   private readonly activeNotifications = new Map<string, DesktopNotificationHandle>()
   private currentScope: string | null = null
+  private lastVirtualDesktopPromptKey: string | null = null
   private disposed = false
 
   constructor(private readonly options: TaskDesktopNotifierOptions) {}
@@ -194,6 +197,58 @@ export class TaskDesktopNotifier {
       body: host ? formatBody(host, '定时任务需要完成网站登录或验证后继续') : '定时任务需要完成网站登录或验证后继续',
     }
     this.present(loginId, this.currentScope, content, () => this.options.onFocusWindow?.())
+  }
+
+  virtualDesktopChanged(state: VirtualDesktopState): void {
+    if (this.disposed) return
+    const promptKind = state.status === 'auth_required'
+      ? 'auth_required'
+      : state.status === 'handoff'
+        ? 'handoff'
+        : state.awaitingSystemElevation === true
+          ? 'elevation'
+          : null
+    if (!promptKind) {
+      this.lastVirtualDesktopPromptKey = null
+      this.closeTaskNotification(VIRTUAL_DESKTOP_NOTIFICATION_KEY)
+      return
+    }
+    if (this.currentScope === null) return
+
+    const taskId = state.activeTaskId ?? ''
+    const promptKey = `${promptKind}:${taskId}`
+    if (this.lastVirtualDesktopPromptKey === promptKey) return
+    this.lastVirtualDesktopPromptKey = promptKey
+
+    const taskTitle = taskId ? formatTaskTitle(this.tracked.get(taskId)?.title ?? '') : ''
+    const isMac = state.platform === 'darwin'
+    const content = promptKind === 'auth_required'
+      ? {
+          title: isMac ? '虚拟桌面需要验证密码' : '虚拟桌面需要验证登录密码',
+          body: taskTitle
+            ? formatBody(taskTitle, isMac ? '请返回应用输入屏幕共享密码后继续' : '请返回应用输入电脑登录密码后继续')
+            : isMac ? '请返回应用输入屏幕共享密码后继续' : '请返回应用输入电脑登录密码后继续',
+        }
+      : promptKind === 'elevation'
+        ? {
+            title: '虚拟桌面需要系统管理员授权',
+            body: taskTitle
+              ? formatBody(taskTitle, '请确认 Windows 管理员授权弹窗以启用虚拟桌面，仅需确认一次')
+              : '请确认 Windows 管理员授权弹窗以启用虚拟桌面，仅需确认一次',
+          }
+        : {
+            title: '虚拟桌面需要人工操作',
+            body: taskTitle
+              ? formatBody(taskTitle, state.handoffReason || '请返回应用在虚拟桌面中完成登录或验证后继续')
+              : collapseText(state.handoffReason || '', MAX_DETAIL_LENGTH) || '请返回应用在虚拟桌面中完成登录或验证后继续',
+          }
+
+    this.present(
+      VIRTUAL_DESKTOP_NOTIFICATION_KEY,
+      this.currentScope,
+      content,
+      taskId ? () => this.options.onOpenTask(taskId) : () => this.options.onFocusWindow?.(),
+    )
   }
 
   taskUpdated(task: ClientTask): void {
@@ -292,6 +347,7 @@ export class TaskDesktopNotifier {
 
   private resetScope(nextScope: string | null): void {
     this.currentScope = nextScope
+    this.lastVirtualDesktopPromptKey = null
     this.tracked.clear()
     for (const handle of this.activeNotifications.values()) {
       try { handle.close() } catch { /* ignore OS close errors */ }

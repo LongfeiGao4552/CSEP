@@ -1,5 +1,6 @@
-import { CalendarClock, Pencil, Pin, PinOff, RotateCcw, Trash2 } from 'lucide-react'
+import { CalendarClock, Pencil, Pin, PinOff, RotateCcw, StopCircle, Trash2, X } from 'lucide-react'
 import { useEffect, useRef, type KeyboardEvent } from 'react'
+import { usePlanningCancellation } from '../../features/enterprise/auto-planning-scope'
 import type { WorkItem } from '../../features/enterprise/types'
 
 export interface WorkMenuRequest {
@@ -17,16 +18,20 @@ interface Props {
   onRename: (workId: string, title?: string) => Promise<boolean>
   onPin: (workId: string, pinned: boolean) => Promise<boolean>
   onRetry: (workId: string) => Promise<void>
+  stopTargetId?: string
+  onStop: (workId: string, reason: string) => Promise<boolean>
   onDelete: (workId: string) => Promise<boolean>
   onSchedule: (work: WorkItem) => void
 }
 
 /** Workspace actions own their shared confirmation and feedback dialogs. */
-export function WorkListActions({ works, request, busy, onDismiss, onRename, onPin, onRetry, onDelete, onSchedule }: Props) {
+export function WorkListActions({ works, request, busy, onDismiss, onRename, onPin, onRetry, stopTargetId, onStop, onDelete, onSchedule }: Props) {
   const menuRef = useRef<HTMLDivElement | null>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
   const returnFallbacks = useRef<HTMLElement[]>([])
   const menuWork = works.find(work => work.id === request?.workId)
+  const planningDraft = menuWork?.planningDraft
+  const { cancellable, cancelling, cancel } = usePlanningCancellation(planningDraft)
   const isConversation = menuWork?.workType?.state === 'resolved' && menuWork.workType.kind === 'conversation'
   const cannotDelete = (work: WorkItem) => Boolean(work.isActive || work.status === 'running' || work.planningDraft?.status === 'planning')
   const cannotRetry = (work: WorkItem) => Boolean(busy || work.isActive || work.status === 'running' || work.status === 'arranging' || work.planningDraft
@@ -108,8 +113,17 @@ export function WorkListActions({ works, request, busy, onDismiss, onRename, onP
           {!menuWork.planningDraft && <button type="button" role="menuitem" disabled={cannotRetry(menuWork)} onClick={() => { closeMenu(); void onRetry(menuWork.id) }}><RotateCcw size={16} aria-hidden />重新执行</button>}
           <button type="button" role="menuitem" disabled={busy || Boolean(menuWork.planningDraft) || menuWork.workType?.state !== 'resolved' || menuWork.workType.kind !== 'arrangement'} onClick={() => { closeMenu(); onSchedule(menuWork) }}><CalendarClock size={16} aria-hidden />加入定时任务</button>
         </>}
+        {planningDraft?.status === 'planning' && <button type="button" role="menuitem" disabled={!cancellable || Boolean(cancelling)} onClick={() => {
+          closeMenu()
+          void cancel()
+        }}><X size={16} aria-hidden />{cancelling ? '正在取消编排…' : '取消编排'}</button>}
+        {!menuWork.planningDraft && <button type="button" role="menuitem" disabled={busy || !stopTargetId} onClick={() => {
+          if (busy || !stopTargetId) return
+          closeMenu()
+          void onStop(stopTargetId, '用户终止了这项工作')
+        }}><StopCircle size={16} aria-hidden />停止任务</button>}
         <button type="button" role="menuitem" className="danger" disabled={busy || cannotDelete(menuWork)} aria-describedby={cannotDelete(menuWork) ? 'ent-work-delete-reason' : undefined} onClick={() => { void deleteWork(menuWork.id) }}><Trash2 size={16} aria-hidden />删除</button>
-        {cannotDelete(menuWork) && <p id="ent-work-delete-reason">执行中的工作需先终止，再删除记录。</p>}
+        {cannotDelete(menuWork) && <p id="ent-work-delete-reason">{planningDraft?.status === 'planning' ? '请先取消编排，再删除记录。' : '执行中的工作需先终止，再删除记录。'}</p>}
       </>}
     </div>
   </>

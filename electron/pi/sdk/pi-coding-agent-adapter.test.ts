@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { ConnectorStore } from '../../data/connector-store'
 import { CustomMcpService } from '../../service/custom-mcp-service'
+import { ConversationMcpDrafts } from '../../service/conversation-mcp-drafts'
 import { inspectCustomMcp } from './pi-custom-mcp'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { PiCodingAgentAdapter, normalizeEvent, normalizeGatewayPayload, sessionToolOptions, classifyToolFailure, buildGatewayRequestLogFields, buildGatewayThinkingLogFields } from './pi-coding-agent-adapter'
@@ -40,6 +41,11 @@ import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../../src/shared/python
 import { CAD_BUILD_TOOL_NAME } from '../../../src/shared/tool-approval'
 import { PDF_EXPORT_TOOL } from './pi-managed-file-tools'
 import { queryXlsx } from '../../runtime/xlsx-analyzer'
+import { extractAttachment } from '../../runtime/attachment-extractor'
+import { createConversationAttachmentPrivacy } from '../../runtime/conversation-attachments'
+import { clientPrivacySettings, createClientPrivacySession, installClientPrivacy, setClientPrivacySettings } from './client-privacy'
+import { configureClientPrivacyModel, scanClientPrivacy, stopClientPrivacyModel, type ModelSpan } from './client-privacy-model'
+import { tokenPattern } from './gateway-egress-privacy'
 import { summarizeResponsesInput } from './responses-call-id'
 import { ToolBatch } from './pi-tool-batch'
 
@@ -655,6 +661,7 @@ async function mediaSession(
   continueSession?: (session: Awaited<ReturnType<PiCodingAgentAdapter['createSession']>>) => Promise<void>,
   includeImage = false,
   prompt = 'Run the requested operation.',
+  turnContext?: string,
 ) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'sep-pi-media-'))
   await prepare?.(root)
@@ -705,8 +712,9 @@ async function mediaSession(
       ...(overrides.toolPolicy ? { toolPolicy: { ...overrides.toolPolicy, workspaceDir: root } } : {}),
     })
     session.subscribe(event => events.push(event))
-    await session.prompt(prompt, includeImage ? {
-      images: [{ type: 'image', data: 'aW1hZ2UtZGF0YQ==', mimeType: 'image/png' }],
+    await session.prompt(prompt, includeImage || turnContext ? {
+      ...(includeImage ? { images: [{ type: 'image', data: 'aW1hZ2UtZGF0YQ==', mimeType: 'image/png' }] as const } : {}),
+      turnContext,
     } : undefined)
     await continueSession?.(session)
     return { bodies, executions, approvals, literalPrompt, events }
@@ -852,6 +860,26 @@ it('calls enabled custom MCP tools without per-call approval and blocks revoked 
     }, step => step === 1 ? connect : step === 2 && importedTool ? { name: importedTool, input: {} } : undefined)
     assert.ok(imported.bodies[1]?.tools?.some(tool => tool.function.name === importedTool))
     assert.equal(toolCalls, 4)
+
+    const drafts = new ConversationMcpDrafts(() => revision, (...args) => service.createFromConversation(...args))
+    const source = { initialDraftId: 'draft-a' }
+    const message = drafts.prepare(owner, JSON.stringify({ mcpServers: {
+      '会话服务': { type: 'http', url: origin + '/mcp', headers: authorization },
+    } }))
+    message.stage(source)
+    const mcpCreation = drafts.take(owner, source, message.prompt, () => {})
+    assert.ok(mcpCreation)
+    const [savedMcp] = await mcpCreation.create()
+    const operation = `mcp__custom-${savedMcp.id.replaceAll('-', '').slice(0, 13)}__search_records`
+    const created = await mediaSession({ customMcp: await resolveCustomMcp(), resolveCustomMcp,
+      toolPolicy: { ...readOnlyPolicy, preset: 'workspace-edit', approvalMode: 'confirm-each' },
+    }, step => step === 1 ? { name: operation, input: {} } : undefined,
+    undefined, undefined, undefined, false, message.prompt)
+    assert.ok(created.bodies[0]?.tools?.some(tool => tool.function.name === operation))
+    assert.equal(created.approvals, 1)
+    assert.equal(toolCalls, 4)
+    assert.ok((await service.manage({ action: 'list' })).some(item => item.name === '会话服务' && item.enabled))
+    assert.doesNotMatch(JSON.stringify(created.bodies), new RegExp(token))
   } finally {
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))
@@ -1341,6 +1369,32 @@ print('Report written')`
 })
 
 describe('conversation attachments through the real Pi SDK', () => {
+  it('sends only the protected text copy on initial dispatch and tool read', async () => {
+    const { createConversationAttachmentPrivacy, prepareConversationAttachments } = await import('../../runtime/conversation-attachments')
+    const body = '客户姓名：林小禾\n手机号：13900001234\n订单号：ORDER-001'
+    const file = { attachmentId: 'protected-attachment', sha256: 'a'.repeat(64), displayName: '林小禾.txt',
+      mediaType: 'text/plain', byteLength: Buffer.byteLength(body), extractionStatus: 'ready', extractedText: body, readPath: '/local/林小禾.txt',
+      originalFile: { path: '/source/林小禾.txt', identity: 'fixture-id' } }
+    const signal = new AbortController().signal
+    const privacy = createConversationAttachmentPrivacy(signal, async () => ({ enabled: true, nerEnabled: false,
+      types: ['person', 'phone'], nerStatus: 'missing', modelConfigured: false, mappingAvailable: false }))
+    const { reader } = await prepareConversationAttachments({ current: [file], messages: [], taskId: 'fixture',
+      scope: { memberId: 'member', enterpriseId: 'enterprise' }, canRead: () => true, assertActive: s => s?.throwIfAborted(), allowsImages: false, privacy,
+      store: { describeTaskInputs: async () => [], resolvePlannerMaterials: async () => [],
+        resolveTaskInputs: async () => ({ attachments: [file], images: [], digest: '' }) } })
+    const context = await privacy.inlineContext([file])
+    const call = { name: 'conversation_attachment', input: { operation: 'read', attachmentId: file.attachmentId } }
+    const { bodies } = await mediaSession({ conversationAttachments: reader, mediaTools: undefined }, call,
+      undefined, undefined, undefined, false, '请查看附件。', context)
+    assert.equal(bodies.length, 2)
+    for (const request of bodies) assert.doesNotMatch(JSON.stringify(request), /林小禾|13900001234/u)
+    assert.match(JSON.stringify(bodies[0]), /\[\[SEP_PERSON_[a-f0-9_]+\]\]/u)
+    const result = JSON.parse(messageText(bodies[1].messages.find(message => message.role === 'tool')!.content))
+    assert.equal(result.readOnlyPath, `@attachment/${file.attachmentId}`)
+    assert.match(result.text, /\[\[SEP_PHONE_[a-f0-9_]+\]\].*ORDER-001/su)
+    assert.equal(file.extractedText, body)
+  })
+
   it('advertises only the scoped reader and returns the selected document to the model', async () => {
     const conversationAttachments: NonNullable<PiAgentSessionConfig['conversationAttachments']> = {
       list: () => ({ files: [{ attachmentId: 'attachment-doc', name: 'notes.txt', mediaType: 'text/plain', messageNumber: 1 }], nextOffset: null }),
@@ -1383,6 +1437,165 @@ describe('conversation attachments through the real Pi SDK', () => {
     assert.match(text, /^\{/, text)
     assert.equal(JSON.parse(text).includedRows, 8000)
     assert.equal(approvals, 0)
+  })
+
+  it('uses identical workbook context for attachment and paged tool results on the local HTTP wire', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sep-sheet-wire-'))
+    const fixture = process.env.SEP_TEST_PRIVATE_CONTACT_FIXTURE
+    const modelDir = process.env.SEP_TEST_BUNDLED_NER_DIR
+    const privateCase = Boolean(fixture && modelDir)
+    const workbook = createRequire(import.meta.url)('xlsx') as typeof import('xlsx')
+    const synthetic = workbook.utils.book_new()
+    const name = '林小禾', neighbor = 'LOCAL_CONTEXT_ONLY_54'
+    workbook.utils.book_append_sheet(synthetic, workbook.utils.aoa_to_sheet([['联系人', '备注'], [name, neighbor]]), 'Contacts')
+    const bytes = privateCase ? await readFile(fixture!) : Buffer.from(workbook.write(synthetic, { type: 'buffer', bookType: 'xlsx' }))
+    const sheet = privateCase ? '客户名单' : 'Contacts'
+    const rangeParts = privateCase ? ['C2:C19', 'C2:C9', 'C10:C19'] : ['A2:A2']
+    const scan = privateCase ? scanClientPrivacy : async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => {
+      const at = text.indexOf(name)
+      return at >= 0 && text.includes(neighbor) && text.includes('联系人') ? [[at, at + name.length, 'person']] : []
+    })
+    const restorePrivacy = installClientPrivacy(dir, () => {})
+    try {
+      if (privateCase) configureClientPrivacyModel(modelDir!, true)
+      await setClientPrivacySettings({ types: ['person'], nerEnabled: true })
+      const mediaType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      const extraction = await extractAttachment(mediaType, bytes)
+      const attachment = createConversationAttachmentPrivacy(new AbortController().signal, clientPrivacySettings, undefined)
+      const fakeAttachment = privateCase ? await attachment.draft({ attachmentId: 'fixture', sha256: 'fixture', displayName: 'contacts.xlsx', mediaType,
+        byteLength: bytes.length, extractionStatus: extraction.status, extractedText: extraction.text,
+        privacyFields: extraction.privacyFields, privacyScanRanges: extraction.privacyScanRanges }) : undefined
+      const calls = rangeParts.map(range => ({ name: 'xlsx_file', input: { path: 'contacts.xlsx', operation: 'xlsx_read_range', sheet, range } }))
+      const toolDispatches: number[] = []
+      let requests = 0
+      const { bodies } = await mediaSession({ disableSkills: true,
+        prepareClientPrivacy: createClientPrivacySession('sheet-wire', scan),
+        reportConversationPrivacy: () => toolDispatches.push(requests),
+        toolPolicy: { ...readOnlyPolicy, fileAccess: 'workspace' }, mediaTools: undefined,
+        workspaceXlsx: async (contents, input) => queryXlsx(contents, input),
+      }, step => { requests = step; return calls[step - 1] }, undefined, root => writeFile(join(root, 'contacts.xlsx'), bytes))
+      const expectedCounts = privateCase ? [18, 8, 10] : [1]
+      assert.equal(bodies.length, calls.length + 1)
+      assert.equal(toolDispatches.length, calls.length)
+      for (const [index, body] of bodies.slice(1).entries()) {
+        const result = messageText(body.messages.filter(message => message.role === 'tool').at(-1)!.content)
+        const parsed = JSON.parse(result) as { cells: { address: string; value: string }[] }
+        const addresses = parsed.cells.filter(cell => /\[\[SEP_PERSON_/.test(cell.value)).map(cell => cell.address)
+        assert.equal(addresses.length, expectedCounts[index])
+        assert.ok(!result.includes(neighbor) && !result.includes('privacyScanBlocks'))
+        if (fakeAttachment?.text) for (const address of addresses) assert.ok(new RegExp(`(?:^|\\t)${address}: \\[\\[SEP_PERSON_`, 'm').test(fakeAttachment.text))
+      }
+      if (privateCase) assert.equal([...fakeAttachment!.text!.matchAll(tokenPattern)].filter(match => match[1] === 'PERSON').length, 18)
+    } finally {
+      restorePrivacy()
+      if (privateCase) {
+        stopClientPrivacyModel()
+        configureClientPrivacyModel(join(dir, 'not-configured'), false)
+      }
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('uses one workbook column sample even when a local HTTP tool page contains only missed values', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sep-column-wire-'))
+    const uninstall = installClientPrivacy(dir, () => {})
+    const workbook = createRequire(import.meta.url)('xlsx') as typeof import('xlsx')
+    const book = workbook.utils.book_new()
+    const names = '林小禾 沈云舟 白沐 许知遥 周沐辰 顾安宁 陈洛 江宁 袁小雨 夏朝阳 赵子昂 梁书言 程一诺 韩见秋 唐清 和雨 苏行 宁夕'.split(' ')
+    names[17] = '宁'
+    const neighbor = 'LOCAL_COLUMN_CONTEXT_ONLY'
+    workbook.utils.book_append_sheet(book, workbook.utils.aoa_to_sheet([['经办', '事项'], ...names.map(name => [name, neighbor])]), 'Records')
+    const bytes = Buffer.from(workbook.write(book, { type: 'buffer', bookType: 'xlsx' }))
+    const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => names.slice(0, 8).flatMap(name => {
+      const start = text.indexOf(name)
+      return start >= 0 ? [[start, start + name.length, 'person']] : []
+    }))
+    try {
+      await setClientPrivacySettings({ types: ['person'], nerEnabled: true })
+      const calls = ['A10:A19', 'A2:A9'].map(range => ({ name: 'xlsx_file', input: { path: 'records.xlsx', operation: 'xlsx_read_range', sheet: 'Records', range } }))
+      const { bodies } = await mediaSession({ disableSkills: true, mediaTools: undefined,
+        prepareClientPrivacy: createClientPrivacySession('column-wire', scan),
+        toolPolicy: { ...readOnlyPolicy, fileAccess: 'workspace' }, workspaceXlsx: async (input, query) => queryXlsx(input, query),
+      }, calls, undefined, root => writeFile(join(root, 'records.xlsx'), bytes))
+      assert.equal(bodies.length, 3)
+      for (const [index, body] of bodies.slice(1).entries()) {
+        const output = messageText(body.messages.filter(message => message.role === 'tool').at(-1)?.content)
+        const cells = (JSON.parse(output) as { cells: { value: string }[] }).cells
+        assert.equal(cells.length, index === 0 ? 10 : 8)
+        assert.ok(cells.every(cell => /^\[\[SEP_PERSON_/.test(cell.value)))
+        assert.ok(!output.includes(neighbor) && !output.includes('privacyScanBlocks') && !output.includes('samples'))
+      }
+    } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
+  })
+
+  it('masks financial accounts from the bank statement fixture on attachment and paged HTTP paths', { skip: !process.env.SEP_TEST_PRIVATE_BANK_FIXTURE }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sep-bank-wire-'))
+    const restorePrivacy = installClientPrivacy(dir, () => {})
+    const modelDir = process.env.SEP_TEST_BUNDLED_NER_DIR
+    try {
+      if (modelDir) configureClientPrivacyModel(modelDir, true)
+      await setClientPrivacySettings({ types: ['bank', 'person'], nerEnabled: !!modelDir })
+      const bytes = await readFile(process.env.SEP_TEST_PRIVATE_BANK_FIXTURE!)
+      const mediaType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      const sheet = '流水明细'
+      const extraction = await extractAttachment(mediaType, bytes)
+      assert.equal(extraction.status, 'ready')
+      const attachment = createConversationAttachmentPrivacy(new AbortController().signal, clientPrivacySettings)
+      const draft = await attachment.draft({ attachmentId: 'bank-fixture', sha256: 'bank-fixture', displayName: 'bank.xlsx', mediaType,
+        byteLength: bytes.length, extractionStatus: extraction.status, extractedText: extraction.text,
+        privacyFields: extraction.privacyFields, privacyScanRanges: extraction.privacyScanRanges })
+      const matched = new Set<number>()
+      for (let row = 2; row <= 41; row++) if (new RegExp(`(?:^|\\t)D${row}: \\[\\[SEP_BANK_`, 'm').test(draft.text ?? '')) matched.add(row)
+      assert.equal(matched.size, 40)
+      assert.equal((draft.text?.match(/(?:^|\t)I\d+: [A-Za-z]{2}\d{12}(?=\r?$|\t)/gm) ?? []).length, 40)
+      const calls = ['D2:D41', 'D2:D21', 'D22:D41'].map(range => ({ name: 'xlsx_file', input: { path: 'bank.xlsx', operation: 'xlsx_read_range', sheet, range } }))
+      const { bodies } = await mediaSession({ disableSkills: true, mediaTools: undefined,
+        toolPolicy: { ...readOnlyPolicy, fileAccess: 'workspace' }, workspaceXlsx: async (input, query) => queryXlsx(input, query),
+      }, calls, undefined, root => writeFile(join(root, 'bank.xlsx'), bytes))
+      assert.equal(bodies.length, 4)
+      for (const [i, body] of bodies.slice(1).entries()) {
+        const output = messageText(body.messages.filter(message => message.role === 'tool').at(-1)?.content)
+        const cells = (JSON.parse(output) as { cells: { address: string; value: string }[] }).cells
+        assert.equal(cells.length, i === 0 ? 40 : 20)
+        assert.ok(cells.every(cell => matched.has(Number(cell.address.slice(1))) && /^\[\[SEP_BANK_/.test(cell.value)))
+        assert.ok(!output.includes('privacyScanBlocks'))
+      }
+    } finally {
+      restorePrivacy()
+      if (modelDir) configureClientPrivacyModel(join(dir, 'not-configured'), false)
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reports live masking in each new prompt but not for replayed history on the local HTTP wire', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sep-privacy-turn-wire-'))
+    const restorePrivacy = installClientPrivacy(dir, () => {})
+    const notices: string[] = []
+    const phone = '13900001234'
+    const prompt = `请核对手机号：${phone}`
+    try {
+      await setClientPrivacySettings({ types: ['phone'], nerEnabled: false })
+      const { bodies } = await mediaSession({ disableSkills: true, reportConversationPrivacy: () => notices.push('first') },
+        undefined, undefined, undefined, async session => {
+          session.setDiagnostics?.({ runId: 'run-b', reportConversationPrivacy: () => notices.push('followup') })
+          const history = '历史附件信息：手机号：13900003333'
+          await session.prompt('继续核对，不提供新信息。', { turnContext: history })
+          session.setDiagnostics?.({ runId: 'run-c', reportConversationPrivacy: () => notices.push('repeat') })
+          await session.prompt(prompt)
+          session.setDiagnostics?.({ runId: 'run-d', reportConversationPrivacy: () => notices.push('next') })
+          await session.prompt(prompt)
+        }, false, prompt)
+      assert.deepEqual(notices, ['first', 'repeat', 'next'])
+      assert.equal(bodies.length, 4)
+      for (const body of bodies) {
+        const wire = JSON.stringify(body)
+        assert.match(wire, /\[\[SEP_PHONE_/)
+        assert.ok(!wire.includes(phone) && !wire.includes('13900003333'))
+      }
+    } finally {
+      restorePrivacy()
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('advertises scheduled XLSX analysis and sums authorized workbooks', async t => {

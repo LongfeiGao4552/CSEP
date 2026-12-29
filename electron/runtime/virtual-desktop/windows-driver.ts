@@ -16,6 +16,7 @@ import {
   type VirtualDesktopUiSnapshot,
 } from '../../../src/shared/virtual-desktop'
 import {
+  VirtualDesktopChildSessionsDisabledError,
   VirtualDesktopCredentialRequiredError,
   type VirtualDesktopCaptureOptions,
   type VirtualDesktopCapturedFrame,
@@ -343,7 +344,9 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
                 accountName: typeof msg.accountName === 'string' ? msg.accountName : '',
                 isMicrosoftAccount: msg.isMicrosoftAccount === true,
               })
-            : new Error(errMsg)
+            : msg.code === 'CHILD_SESSIONS_DISABLED'
+              ? new VirtualDesktopChildSessionsDisabledError(errMsg)
+              : new Error(errMsg)
           if (!settled) {
             settled = true
             clearTimeout(timer)
@@ -524,14 +527,15 @@ export class WindowsVirtualDesktopDriver implements VirtualDesktopDriver {
     proc.stdin.write(`${JSON.stringify({ cmd: 'stream_stop' })}\n`)
   }
 
-  async stop(): Promise<void> {
+  async stop(options?: { preserveApps?: boolean }): Promise<void> {
     const proc = this.hostProc
     this.hostProc = null
     this.rejectAll(new Error('本地虚拟桌面已断开。'))
     if (!proc) return
+    const preserveApps = options?.preserveApps !== false
     try {
       if (proc.stdin.writable) {
-        proc.stdin.write(`${JSON.stringify({ id: 'shutdown', cmd: 'shutdown' })}\n`)
+        proc.stdin.write(`${JSON.stringify({ id: 'shutdown', cmd: 'shutdown', preserveApps })}\n`)
       }
     } catch { /* ignore */ }
     await new Promise<void>(resolve => {
