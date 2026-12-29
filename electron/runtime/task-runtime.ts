@@ -208,6 +208,7 @@ export class TaskRuntime {
   private readonly createModelTrace: ModelTraceFactory | undefined
   private readonly conversationExecutor: ConversationExecutor
   private readonly browserWorkspace: TaskRuntimeOptions['browserWorkspace']
+  private readonly virtualDesktop: TaskRuntimeOptions['virtualDesktop']
   private readonly pendingFileTools = new Map<string, PendingFileToolState>()
   private readonly nodeParticipations = new Map<string, { taskId: string; parentRunId: string; participation: MonitorParticipation }>()
   private readonly pendingArrangementApprovals = new Map<string, Set<string>>()
@@ -217,6 +218,7 @@ export class TaskRuntime {
 
   constructor(options: TaskRuntimeOptions) {
     this.browserWorkspace = options.browserWorkspace
+    this.virtualDesktop = options.virtualDesktop
     this.scheduledScriptBackends = options.scheduledScriptBackends
     this.conversationPythonBackend = options.conversationPythonBackend
     this.conversationPowerShellBackend = options.conversationPowerShellBackend
@@ -1302,6 +1304,7 @@ export class TaskRuntime {
         ? this.wechatOutbound(scope, queued.signal) : undefined
       arrangement = new ArrangementExecutor({
         browserWorkspace: this.browserWorkspace,
+        virtualDesktop: this.virtualDesktop,
         scheduledScripts,
         interactiveScripts,
         remainingScheduledTime: queued.remainingScheduledTime,

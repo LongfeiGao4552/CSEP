@@ -151,6 +151,8 @@ export interface VirtualDesktopAgent {
     options?: VirtualDesktopScreenshotOptions,
   ): Promise<VirtualDesktopSequenceResult>
   requestHandoff(reason: string, signal?: AbortSignal): Promise<{ resumed: boolean; frame?: VirtualDesktopFrame; note: string; ui?: VirtualDesktopUiSnapshot | null }>
+  /** Releases only if this specific agent handle currently owns the active virtual desktop session. */
+  release?(): Promise<void>
 }
 
 export interface VirtualDesktopRuntimePort {

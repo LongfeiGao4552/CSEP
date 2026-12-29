@@ -114,7 +114,10 @@ if (deepLinks.primary) app.whenReady().then(async () => {
     const virtualDesktop = createVirtualDesktopRuntime({
       userDataDir: app.getPath('userData'),
       isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
-      onStateChanged: state => bridge.virtualDesktopChanged(state),
+      onStateChanged: state => {
+        bridge.virtualDesktopChanged(state);
+        taskDesktopNotifier?.virtualDesktopChanged(state);
+      },
     });
     const backend = await createBackend({
       browserWorkspace,

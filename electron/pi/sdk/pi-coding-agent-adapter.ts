@@ -98,7 +98,7 @@ import { CONVERSATION_ATTACHMENT_TOOL, conversationAttachmentTool, omitDuplicate
 import { LOCAL_MEDIA_TOOL } from '../../domain/local-media-tools'
 import { localMediaTool } from './pi-local-media'
 import { isVirtualDesktopTool } from '../../../src/shared/virtual-desktop'
-import { compactVirtualDesktopHistory, VIRTUAL_DESKTOP_DISABLED_GUIDELINES, VIRTUAL_DESKTOP_GUIDELINES, virtualDesktopToolDefinitions, virtualDesktopToolNames } from './pi-virtual-desktop-tools'
+import { compactVirtualDesktopHistory, VIRTUAL_DESKTOP_DISABLED_GUIDELINES, VIRTUAL_DESKTOP_GUIDELINES, VIRTUAL_DESKTOP_SCHEDULED_GUIDELINES, virtualDesktopToolDefinitions, virtualDesktopToolNames } from './pi-virtual-desktop-tools'
 import { wechatSendFileTool } from './pi-wechat-file'
 import { wechatSendTool } from './pi-wechat-send'
 import { WECHAT_SEND_FILE_TOOL, WECHAT_SEND_TOOL } from '../../../src/shared/wechat-connector'
@@ -2609,7 +2609,10 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
         : mcp.browserUnavailable ? '本轮内置浏览器工具初始化失败。可以继续处理无需浏览器的工作；若必须获取网页资料而无其他授权来源，请明确说明未能核实，不要编造。' : undefined
       const virtualDesktopPrompt = !config.disableTools
         ? config.virtualDesktop
-          ? VIRTUAL_DESKTOP_GUIDELINES.join('\n')
+          ? [
+              ...VIRTUAL_DESKTOP_GUIDELINES,
+              ...(config.toolPolicy?.unattended ? VIRTUAL_DESKTOP_SCHEDULED_GUIDELINES : []),
+            ].join('\n')
           : config.virtualDesktopAvailable
             ? VIRTUAL_DESKTOP_DISABLED_GUIDELINES.join('\n')
             : undefined

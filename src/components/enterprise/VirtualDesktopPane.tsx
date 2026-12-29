@@ -1008,7 +1008,7 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
             {state?.status === 'auth_required' && (
               <div className="ent-vd-onboarding-status warn" role="status">
                 <Lock size={15} aria-hidden />
-                <span>请在左侧对话框上方的验证卡片中输入一次本机账户密码（加密保存后后续免输）。</span>
+                <span>请在左侧底部的验证卡片中输入一次本机账户密码（加密保存后后续免输）。</span>
               </div>
             )}
 

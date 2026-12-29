@@ -94,6 +94,10 @@ export interface ArrangementExecutionOptions {
   remainingScheduledTime?: () => number
   scheduledTools?: import('../domain/connectors').ScheduledToolExecution
   browserWorkspace?: import('../domain/browser-workspace').BrowserWorkspaceRuntimePort
+  virtualDesktop?: {
+    acquireAgent: (taskId: string, signal: AbortSignal) => Promise<import('../domain/virtual-desktop').VirtualDesktopAgent | undefined>
+    releaseTask: (taskId: string) => Promise<void> | void
+  }
   wechatOutbound?: WechatOutboundPort
   resolveConnectorBinding?: import('../pi/sdk/pi-task-worker').PiTaskWorkerContext['resolveConnectorBinding']
   resolveConnectorBindingFor?: import('../pi/sdk/pi-task-worker').PiTaskWorkerContext['resolveConnectorBindingFor']
@@ -562,6 +566,7 @@ export class ArrangementExecutor {
     let prompt = structured ? '开始你的工作。' : buildArrangementNodePrompt(plan, node, dependencies)
     let output = ''
     let worker: TaskWorkerPort | null = null
+    let virtualDesktop: import('../domain/virtual-desktop').VirtualDesktopAgent | undefined
     const localOnly = plan.scheduledOrigin?.localOnly === true
     const scheduledScripts = plan.scheduledOrigin && !localOnly ? this.options.scheduledScripts : undefined
     const scripts = plan.scheduledOrigin ? scheduledScripts : plan.permissions.preset === 'workspace-edit' ? this.options.interactiveScripts : undefined
@@ -967,12 +972,18 @@ export class ArrangementExecutor {
       const browserWorkspace = nodeTools && this.options.scope && !localOnly
         ? this.options.browserWorkspace?.scheduledAgent?.(this.options.scope, nodeRunId, browserSources,
           plan.scheduledOrigin?.manualWebsiteLogin) : undefined
+      const virtualDesktopEligible = Boolean(
+        plan.scheduledOrigin && this.options.scope && !localOnly && employee.vision !== false && this.options.virtualDesktop,
+      )
+      virtualDesktop = virtualDesktopEligible && this.options.virtualDesktop
+        ? await this.options.virtualDesktop.acquireAgent(taskId, signal) : undefined
       const identityPrompt = buildAssistantIdentityPrompt(plan.scheduledOrigin?.execution === 'general' ? 'general' : 'employee', employee, node.modelId)
       worker = this.options.createWorker({
         context: {
           taskId, runId: nodeRunId, subscriptionId: node.subscriptionId, modelId: node.modelId,
           scheduledTools: nodeTools,
           browserWorkspace,
+          virtualDesktop,
           workspaceXlsx: workspaceXlsx ? async (bytes, query, toolSignal, format) => {
             checkControl()
             const result = await workspaceXlsx(bytes, query, toolSignal ? AbortSignal.any([toolSignal, signal]) : signal, format)
@@ -1302,6 +1313,13 @@ export class ArrangementExecutor {
       scriptNode?.abort()
       signal.removeEventListener('abort', abortWorker)
       await cleanupRun(taskId, nodeRunId, [
+        ['virtual-desktop', () => (virtualDesktop
+          ? withTimeout(
+              Promise.resolve(virtualDesktop.release ? virtualDesktop.release() : this.options.virtualDesktop?.releaseTask(taskId)),
+              5_000,
+              'virtual-desktop-release',
+            )
+          : undefined)],
         ['video', () => video?.finishRun?.(taskId, nodeRunId)],
         ['registry', () => this.activeWorkers.delete(nodeRunId)],
         ['worker', () => worker?.dispose()],

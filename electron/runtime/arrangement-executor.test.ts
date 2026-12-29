@@ -1879,4 +1879,110 @@ describe('TaskRuntime arrangement controls', () => {
     assert.equal((runtime as unknown as { pendingFileTools: Map<string, unknown> }).pendingFileTools.size, 0)
     await assert.rejects(() => arrangementRetryApi(runtime).retryTask(task.id, { conversation: false, nodeId: 'node-a' }))
   })
+
+  it('injects virtualDesktop into non-localOnly scheduled nodes and releases on completion, excluding localOnly and ordinary arrangements', async () => {
+    const userDataDir = await mkdtemp(join(tmpdir(), 'sep-arrangement-vd-'))
+    directories.push(userDataDir)
+    const runStore = new TaskRunStore(userDataDir)
+    const manager = new TaskManager(userDataDir, null, undefined, runStore)
+    await manager.initialize()
+    await manager.setCurrentUser(scope.memberId, scope.enterpriseId)
+
+    const runCase = async (label: string, scheduledOrigin?: WorkPlan['scheduledOrigin']) => {
+      const task = await manager.createTask(
+        label,
+        'goal',
+        userDataDir,
+        employee.subscriptionId,
+        scheduledOrigin ? { id: `task-${label}`, origin: { definitionId: scheduledOrigin.definitionId, occurrenceId: scheduledOrigin.occurrenceId } } : undefined,
+      )
+      const workPlan: WorkPlan = {
+        ...plan(task.id),
+        workspace: { mode: 'shared', path: userDataDir },
+        ...(scheduledOrigin ? { scheduledOrigin } : {}),
+        nodes: [{
+          ...plan(task.id).nodes[0]!,
+          deliverables: [],
+        }],
+      }
+      const acquired: string[] = []
+      const releasedByAgent: string[] = []
+      const releasedByTask: string[] = []
+      let sawVirtualDesktop = false
+      const runtime = new TaskRuntime({
+        taskManager: manager,
+        taskRunStore: runStore,
+        workPlanStore: new MemoryPlanStore(workPlan),
+        arrangementCheckpointStore: new MemoryCheckpointStore(),
+        getRefreshToken: () => 'refresh-token',
+        onAuthenticationRequired: () => {},
+        onEvent: () => {},
+        onApprovalRequest: () => {},
+        resolveEmployee: () => employee,
+        authorizeEmployee: async () => employee,
+        authorizeScheduledEmployee: async () => employee,
+        virtualDesktop: {
+          acquireAgent: async taskId => {
+            acquired.push(taskId)
+            return {
+              width: 1280,
+              height: 800,
+              screenshot: async () => { throw new Error('unused') },
+              act: async () => { throw new Error('unused') },
+              actSequence: async () => { throw new Error('unused') },
+              requestHandoff: async () => ({ resumed: false, note: 'unused' }),
+              release: async () => { releasedByAgent.push(taskId) },
+            }
+          },
+          releaseTask: taskId => { releasedByTask.push(taskId) },
+        },
+        createWorker: options => ({
+          async run() {
+            sawVirtualDesktop = Boolean(options.context.virtualDesktop)
+            const text = JSON.stringify({ nodeId: 'node-a', summary: 'done', finalDeliverables: [] })
+            await options.onEvent({
+              taskId: options.context.taskId,
+              runId: options.context.runId,
+              subscriptionId: options.context.subscriptionId,
+              sequence: 1,
+              type: 'text_delta',
+              occurredAt: Date.now(),
+              data: { text },
+            })
+            await options.onResponseSettled?.({ text, stopReason: 'stop' })
+          },
+          async abort() {},
+          async dispose() {},
+        }),
+        monitor: silentTaskMonitor,
+      })
+
+      await runtime.executeTask(task.id, scheduledOrigin ? { beforeAdmission: () => {} } : undefined)
+      await waitFor(async () => (await manager.getTask(task.id))?.status === TaskStatus.COMPLETED)
+      return { taskId: task.id, acquired, releasedByAgent, releasedByTask, sawVirtualDesktop }
+    }
+
+    const scheduled = await runCase('scheduled-desktop', {
+      definitionId: 'def-1',
+      occurrenceId: 'occ-1',
+      requestedGoal: '打开桌面软件核对数据',
+    })
+    assert.deepEqual(scheduled.acquired, [scheduled.taskId])
+    assert.equal(scheduled.sawVirtualDesktop, true)
+    assert.deepEqual(scheduled.releasedByAgent, [scheduled.taskId])
+    assert.deepEqual(scheduled.releasedByTask, [])
+
+    const wechatLocal = await runCase('scheduled-wechat-local', {
+      definitionId: 'def-2',
+      occurrenceId: 'occ-2',
+      requestedGoal: '微信本地文件汇总',
+      localOnly: true,
+    })
+    assert.deepEqual(wechatLocal.acquired, [])
+    assert.equal(wechatLocal.sawVirtualDesktop, false)
+
+    const ordinary = await runCase('ordinary-arrangement')
+    assert.deepEqual(ordinary.acquired, [])
+    assert.equal(ordinary.sawVirtualDesktop, false)
+  })
 })

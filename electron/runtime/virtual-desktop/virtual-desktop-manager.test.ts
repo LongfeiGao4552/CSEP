@@ -990,4 +990,30 @@ describe('VirtualDesktopManager', () => {
     const persisted = await settings.read()
     assert.equal(persisted.config.enabled, false)
   })
+
+  it('scoped agent.release() only releases the active session owned by that handle', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    const { driver, getStats } = createFakeDriver()
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+
+    const abort1 = new AbortController()
+    const abort2 = new AbortController()
+    const ownerAgent = await manager.acquireAgent('sched-task-1', abort1.signal)
+    const siblingAgent = await manager.acquireAgent('sched-task-1', abort2.signal)
+    assert.ok(ownerAgent && siblingAgent)
+
+    await ownerAgent.screenshot()
+    assert.equal(getStats().started, 1)
+    assert.equal(getStats().stopped, 0)
+
+    // Sibling handle from a parallel node must not tear down the owner's active session.
+    await siblingAgent.release?.()
+    assert.equal(getStats().stopped, 0)
+    assert.equal((await manager.getState()).activeTaskId, 'sched-task-1')
+
+    // Releasing the owning handle cleanly closes the session.
+    await ownerAgent.release?.()
+    assert.equal(getStats().stopped, 1)
+    assert.equal((await manager.getState()).activeTaskId, null)
+  })
 })

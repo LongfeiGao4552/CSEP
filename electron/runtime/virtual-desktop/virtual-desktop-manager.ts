@@ -568,6 +568,10 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           note: '用户已完成人工操作并交还控制权，请根据最新虚拟桌面截图核对状态后再继续。',
         }
       },
+      release: async () => {
+        if (this.activeTaskId !== taskId || this.activeTurnAbort !== turnAbort) return
+        await this.releaseTask(taskId)
+      },
     }
   }
 
