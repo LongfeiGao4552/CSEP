@@ -1,13 +1,13 @@
 import { createContext } from 'react'
 import type { RetainedAttachmentState } from './use-attachment-composer'
 import type { KnowledgeSelection } from '../../shared/knowledge-selection'
-import type { ConnectorId } from '../../shared/connectors'
+import type { ComposerConnectorSelection } from './composer-connectors'
 
 export interface ConversationSessionState {
   draft: string
   knowledge?: KnowledgeSelection
   standaloneSkillIds?: string[]
-  connectorId?: ConnectorId
+  connectorId?: ComposerConnectorSelection
   attachment: RetainedAttachmentState
   scrollTop: number
   followsLatest: boolean
@@ -19,7 +19,7 @@ export interface ConversationSessionState {
   setDraft: (draft: string) => void
   setKnowledge: (knowledge: KnowledgeSelection) => void
   setStandaloneSkillIds: (ids: string[]) => void
-  setConnector: (connectorId?: ConnectorId) => void
+  setConnector: (connectorId?: ComposerConnectorSelection) => void
   acceptSend: (sentDraft: string) => void
   beginSend: (fingerprint: string) => string | null
   finishSend: () => void

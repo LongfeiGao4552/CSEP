@@ -4,7 +4,7 @@ import type { KnowledgeSelection } from '../../shared/knowledge-selection'
 import type { AttachmentRef } from '../../shared/attachment-contracts'
 import { operationFailure, recoverDraftRevisionConflict, responseError } from '../../shared/arrangement-feedback'
 import { useOperationFeedback } from '../../components/feedback/use-operation-feedback'
-import { usePlanningController } from './auto-planning-scope'
+import { usePlanningCancellation, usePlanningController } from './auto-planning-scope'
 const EMPTY_EVENTS: ArrangementPlanningProgress[] = []
 
 export function useAutoPlanning(bindingKey = '', recordId?: string, onRecorded?: (draftId: string) => void) {
@@ -14,7 +14,6 @@ export function useAutoPlanning(bindingKey = '', recordId?: string, onRecorded?:
   const [submitting, setSubmitting] = useState(false)
   const [probeSubmission, setProbeSubmission] = useState(false)
   const probe = import.meta.env?.DEV && probeSubmission ? { probeSubmission: true } : {}
-  const [cancelling, setCancelling] = useState<'requesting' | 'waiting' | null>(null)
   const submittingRef = useRef(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const { capture } = useOperationFeedback(bindingKey)
@@ -26,10 +25,7 @@ export function useAutoPlanning(bindingKey = '', recordId?: string, onRecorded?:
   const draft = snapshot?.draft ?? null
   const events = snapshot?.progress?.events ?? EMPTY_EVENTS
   const planning = submitting || draft?.status === 'planning'
-  const cancellable = draft?.status === 'planning' && Boolean(draft.lastPlanning?.planningId)
-  useEffect(() => {
-    if (!cancellable) setCancelling(null)
-  }, [cancellable, draft?.lastPlanning?.planningId])
+  const { cancellable, cancelling, cancel } = usePlanningCancellation(draft)
   const reload = useCallback(async () => {
     if (!id || !controller) return
     const notice = capture()
@@ -65,17 +61,6 @@ export function useAutoPlanning(bindingKey = '', recordId?: string, onRecorded?:
       onRecorded?.(result.draft.id)
     } catch (error) { notice.fail(error, 'planning') }
     finally { submittingRef.current = false; if (notice.isCurrent()) setSubmitting(false) }
-  }
-  const cancel = async (): Promise<void> => {
-    if (!draft?.lastPlanning || draft.status !== 'planning' || cancelling) return
-    const notice = capture()
-    setCancelling('requesting')
-    try {
-      const result = await window.electronAPI.cancelArrangementPlanning({ draftId: draft.id, planningId: draft.lastPlanning.planningId })
-      if (!result.success) throw responseError(result, 'cancel')
-      setCancelling(result.cancelled ? 'waiting' : null)
-      await controller?.load(draft.id)
-    } catch (error) { setCancelling(null); notice.fail(error, 'cancel') }
   }
   const recheckDraft = async (target: ArrangementDraft, modelId: string): Promise<void> => {
     if (submittingRef.current || !controller) return

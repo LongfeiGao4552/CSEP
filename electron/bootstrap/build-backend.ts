@@ -39,6 +39,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path'
 import { app, safeStorage, shell, systemPreferences } from 'electron'
 import { ConnectorService } from '../service/connector-service'
 import { CustomMcpService } from '../service/custom-mcp-service'
+import { ConversationMcpDrafts } from '../service/conversation-mcp-drafts'
 import { ConnectorStore } from '../data/connector-store'
 import { WechatBindingService } from '../service/wechat-binding-service'
 import { WechatBindingStore } from '../data/wechat-binding-store'
@@ -184,6 +185,7 @@ class BackendRuntime {
   private arrangementDiscussionLifetime = new AbortController()
   readonly connectors: ConnectorService
   readonly customMcp: CustomMcpService
+  private readonly conversationMcpDrafts: ConversationMcpDrafts
   readonly wechat: WechatBindingService
   private readonly scheduledOperations: ScheduledOperations
   private readonly connectorRuntime: LazyAsync<ConnectorRegistryPort>
@@ -321,14 +323,16 @@ class BackendRuntime {
     })
     this.authSession = new AuthSessionManager()
     this.customMcp = new CustomMcpService(this, () => this.authSession.getSessionRevision(),
-      new ConnectorStore(userDataDir, wechatEncryption, 'custom-mcp'), async (server, accessToken) => {
+      new ConnectorStore(userDataDir, wechatEncryption, 'custom-mcp'), async (server, accessToken, signal) => {
         const { inspectCustomConnector } = await import('../runtime/custom-mcp')
-        return inspectCustomConnector(server, accessToken)
+        return inspectCustomConnector(server, accessToken, signal)
       }, {
         inspect: async (...args) => (await import('../runtime/custom-mcp')).inspectRegistryMcp(...args),
         refresh: async (...args) => (await import('../runtime/custom-mcp')).refreshCustomMcpOAuth(...args),
         open: url => shell.openExternal(url),
       })
+    this.conversationMcpDrafts = new ConversationMcpDrafts(() => this.authSession.getSessionRevision(),
+      (owner, json, assertActive, signal) => this.customMcp.createFromConversation(owner, json, assertActive, signal))
     this.standaloneSkills = new StandaloneSkillService(this, () => this.authSession.getSessionRevision(),
       new StandaloneSkillApi(force => this.authSession.getValidAccessToken(force)), new StandaloneSkillStore(new ScopePath(userDataDir)))
     const skillCreationRuntime = loadOnce(async () => {
@@ -354,12 +358,18 @@ class BackendRuntime {
     this.knowledge = new KnowledgeService({
       scope: this,
       api: new KnowledgeApi({ getAccessToken: force => this.authSession.getValidAccessToken(force) }),
+      privacyEnabled: async () => (await (await import('../pi/sdk/client-privacy')).clientPrivacySettings()).enabled,
+      prepareDocument: async (file, signal) => {
+        const { prepareKnowledgeMarkdown } = await import('../runtime/knowledge-document-privacy')
+        return prepareKnowledgeMarkdown(file, await this.attachmentExtractionRuntime.get(), signal)
+      },
       onAuthenticationRequired: () => this.invalidateAuthentication(),
     })
     this.authSession.subscribeAccessToken(token => {
       if (token === null) {
         this.knowledge.clear()
         this.customMcp.cancelRegistryRequests()
+        this.conversationMcpDrafts.clear()
       }
     })
     const realMediaGateway = mediaGateway ?? new SepRealMediaGateway({
@@ -711,7 +721,8 @@ class BackendRuntime {
       const auth = this.authSession.getMeta()
       return scope && auth?.memberId === scope.memberId && auth.enterpriseId === scope.enterpriseId ? scope : null
     }, () => this.authSession.getSessionRevision())
-    this.conversations = new ConversationService({ ...shared, tasks: this.tasks, workPlans: this.workPlans, queue: this.conversationQueue, wechat: this.wechat })
+    this.conversations = new ConversationService({ ...shared, tasks: this.tasks, workPlans: this.workPlans, queue: this.conversationQueue, wechat: this.wechat,
+      conversationMcpDrafts: this.conversationMcpDrafts })
     const previewFiles = this.previewFiles = new DocumentPreviewStore(userDataDir, this.workPlans, this.arrangementCheckpoints)
     this.resultArchive = new ResultArchiveService(archiveStore, this, () => app.getPath('documents'), () => this.authSession.getSessionRevision())
     const layout = new StorageLayout(new ScopePath(userDataDir))
@@ -803,6 +814,7 @@ class BackendRuntime {
       creationGate,
       confirmations: arrangementConfirmations,
       conversationQueue: this.conversationQueue,
+      conversationMcpDrafts: this.conversationMcpDrafts,
       execution: () => this.getTaskRuntime(),
       planner: {
         plan: input => this.arrangementPlanner.get().then(planner => planner.plan(input)),
@@ -959,6 +971,13 @@ class BackendRuntime {
         this.browserWorkspaceHost?.close(scope, scheduleLoginPrefix + id)
       },
       conversationFollowup: async taskId => (await this.taskManager.getTask(taskId))?.scheduledFollowup,
+      resultFiles: previewFiles,
+      readResultNodes: async (scope, run) => {
+        const checkpoint = await this.arrangementCheckpoints.get(scope, run.taskId, { readOnly: true })
+        return checkpoint?.planHash === `${run.id}:${run.revision}`
+          ? checkpoint.state.nodes.map(node => ({ id: node.nodeId, status: node.status, error: node.error, output: node.output }))
+          : []
+      },
       nativeScriptsForNewDefinitions: packagedNativeScripts()?.scheduled === true,
       connectorSnapshot: (scope, workspaceDir) => this.connectors.scheduledCatalog(scope, workspaceDir),
       isolatedDevelopmentProfile: !app.isPackaged && basename(userDataDir) === 'CSEP-Native-Development',
@@ -1025,6 +1044,7 @@ class BackendRuntime {
     this.connectorRuntime.peek()?.cancel()
     this.skills.cancelAllRewrites()
     this.conversationQueue.stop()
+    this.conversationMcpDrafts.clear()
     this.scheduledCreations.stop()
     this.scheduledTasks.stop()
     this.arrangements.cancelAllPlanning()
@@ -1226,6 +1246,7 @@ class BackendRuntime {
       localMedia,
       connectorBinding: owner => this.connectors.binding(owner),
       customMcpBinding: owner => this.customMcp.binding(owner),
+      takeConversationMcp: (owner, source, prompt, assertActive) => this.conversationMcpDrafts.take(owner, source, prompt, assertActive),
       connectorBindingFor: (id, owner) => this.connectors.bindingFor(id, owner),
       scheduledConnectorBinding: (owner, entry, signal) => this.connectors.scheduledBinding(owner, entry, signal),
       scheduledConnectorTools: (owner, catalog) => this.connectors.withCachedTools(owner, catalog),

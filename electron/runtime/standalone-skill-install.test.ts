@@ -69,13 +69,14 @@ test('the SDK loads just the verified entry and a bad update leaves the previous
       return id === input.id ? installed : second
     },
     createWorker: ({ context, onSessionCreated }) => ({
-      async run(prompt) {
+      async run(prompt, turnContext) {
         assert.equal(context.employeeProfile, undefined)
         if (ran === 0) {
           assert.equal(context.disableSkills, false)
           assert.deepEqual(context.additionalSkillPaths, [installed.directory, second.directory])
           assert.deepEqual(context.toolPolicy?.approvedSkillPaths, [installed.grant, second.grant])
-          assert.match(prompt, /已选择的 Skill/)
+          assert.doesNotMatch(prompt, /已选择的 Skill/)
+          assert.match(turnContext ?? '', /已选择的 Skill/)
           await mkdir(context.sessionDir, { recursive: true })
           const sessionFile = join(context.sessionDir, 'session.jsonl')
           await writeFile(sessionFile, '{}\n')
@@ -85,6 +86,7 @@ test('the SDK loads just the verified entry and a bad update leaves the previous
           assert.deepEqual(context.additionalSkillPaths, [])
           assert.ok(!context.toolPolicy?.approvedSkillPaths?.some(grant => grant.standalone))
           assert.doesNotMatch(prompt, /已选择的 Skill/)
+          assert.doesNotMatch(turnContext ?? '', /已选择的 Skill/)
         }
         ran++
       },

@@ -1,12 +1,14 @@
 import * as Dialog from '@radix-ui/react-dialog'
-import { ArrowLeft, Box, Check, ChevronRight, Database, Link, LoaderCircle, Mail, Paperclip, Plus, RefreshCw, Settings, X } from 'lucide-react'
-import { lazy, Suspense, useEffect, useId, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { ArrowLeft, Box, Check, ChevronRight, Database, Link, LoaderCircle, Mail, Paperclip, Plug, Plus, RefreshCw, Settings, X } from 'lucide-react'
+import { Fragment, lazy, Suspense, useEffect, useId, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { CONNECTOR_CATALOG } from '../../../features/enterprise/connector-catalog'
 import type { ConnectorDefinition } from '../../../features/enterprise/connector-catalog'
 import { useConnectors } from '../../../features/enterprise/use-connectors'
 import { connectorPreparationText } from '../../../features/enterprise/connector-preparation'
+import type { ComposerConnectorSelection, ComposerCustomMcpSelection } from '../../../features/enterprise/composer-connectors'
 import type { ConnectorId } from '../../../shared/connectors'
+import { useCustomMcpConnectors } from '../CustomMcpConnectors'
 import { useAnchoredPopover } from '../use-anchored-popover'
 import { GitHubConnectDialog } from '../GitHubConnectDialog'
 import { WangdiantongConnectDialog } from '../WangdiantongConnectDialog'
@@ -19,14 +21,15 @@ const ConnectorsPage = lazy(() => import('../../../pages/enterprise/ConnectorsPa
 interface Props {
   disabled: boolean
   demo?: boolean
-  selected?: ConnectorId
+  selected?: ComposerConnectorSelection
   onFile: () => void
   onSelect: (id: ConnectorId) => void
+  onSelectCustomMcp?: (selection: ComposerCustomMcpSelection) => void
   onManage?: () => void
   children?: ReactNode
 }
 
-export function ComposerAddMenu({ disabled, demo = false, selected, onFile, onSelect, onManage, children }: Props): React.JSX.Element {
+export function ComposerAddMenu({ disabled, demo = false, selected, onFile, onSelect, onSelectCustomMcp, onManage, children }: Props): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const [view, setView] = useState<'main' | 'connectors'>('main')
   const [managing, setManaging] = useState(false)
@@ -64,7 +67,7 @@ export function ComposerAddMenu({ disabled, demo = false, selected, onFile, onSe
       </> : <>
         <button type="button" role="menuitem" onClick={() => setView('main')}><ArrowLeft size={16} aria-hidden /><span>连接器</span></button>
         <div role="separator" />
-        <ConnectorChoices demo={demo} selected={selected}
+        <ConnectorChoices demo={demo} selected={typeof selected === 'string' ? selected : undefined}
           onSelect={connectorId => { close(); onSelect(connectorId) }}
           onGitHubConnect={() => { close(); setGithubOpen(true) }}
           onWangdiantongConnect={() => { close(); setWangdiantongOpen(true) }}
@@ -72,6 +75,8 @@ export function ComposerAddMenu({ disabled, demo = false, selected, onFile, onSe
           onMailAssistantConnect={() => { close(); setMailAssistantOpen(true) }}
           onDatabaseConnect={() => { close(); if (onManage) onManage(); else setManaging(true) }}
           onDouyinConnect={() => { close(); if (onManage) onManage(); else setManaging(true) }} />
+        {onSelectCustomMcp && !demo ? <CustomMcpChoices selected={typeof selected === 'object' ? selected.id : undefined}
+          onSelect={selection => { close(); onSelectCustomMcp(selection) }} /> : null}
         <div role="separator" />
         <button type="button" role="menuitem" onClick={() => { close(); if (onManage) onManage(); else setManaging(true) }}><Settings size={16} aria-hidden /><span>管理连接器</span><ChevronRight size={15} aria-hidden /></button>
       </>}
@@ -119,7 +124,54 @@ function MailAssistantComposerConnect({ onClose, restoreFocus, onConnected }: { 
   }} />
 }
 
-type ConnectorChoicesProps = Pick<Props, 'demo' | 'selected' | 'onSelect'> & {
+function CustomMcpChoices({ selected, onSelect }: {
+  selected?: string
+  onSelect(selection: ComposerCustomMcpSelection): void
+}): React.JSX.Element | null {
+  const { available, connectors, busy, loadError, manage } = useCustomMcpConnectors()
+  const [pendingId, setPendingId] = useState<string>()
+  const [error, setError] = useState<{ id: string; message: string }>()
+  const enable = async (id: string) => {
+    setError(undefined)
+    setPendingId(id)
+    const result = await manage({ action: 'toggle', id, enabled: true })
+    setPendingId(undefined)
+    if (result.message) setError({ id, message: result.message })
+  }
+
+  if (!available) return null
+  if (loadError) return <>
+    <div role="separator" />
+    <p role="alert">{loadError}</p>
+    <button type="button" role="menuitem" aria-disabled={busy || undefined}
+      onClick={() => { if (!busy) void manage({ action: 'list' }) }}><RefreshCw size={16} aria-hidden /><span>重试加载自定义 MCP</span></button>
+  </>
+  if (!connectors.length) return busy ? <p role="status">正在加载自定义 MCP…</p> : null
+  return <>
+    <div role="separator" />
+    {connectors.map(({ id, name, enabled }) => {
+      const pending = pendingId === id
+      const status = pending ? '正在启用…' : enabled ? '已启用' : '点击启用'
+      return <Fragment key={id}>
+        <button type="button" role="menuitem" aria-disabled={busy || undefined}
+          aria-label={`${name}，自定义 MCP，${status}`}
+          onClick={() => {
+            if (busy) return
+            if (enabled) onSelect({ id, name })
+            else void enable(id)
+          }}>
+          <Plug size={18} aria-hidden />
+          <span>{name}<small>自定义 MCP · {status}</small></span>
+          {pending ? <LoaderCircle size={15} className="spin" aria-hidden /> : enabled && id === selected ? <Check size={15} aria-hidden /> : null}
+        </button>
+        {error?.id === id ? <p role="alert">{error.message}</p> : null}
+      </Fragment>
+    })}
+  </>
+}
+
+type ConnectorChoicesProps = Pick<Props, 'demo' | 'onSelect'> & {
+  selected?: ConnectorId
   onGitHubConnect(): void
   onWangdiantongConnect(): void
   onYutongConnect(): void

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { GENERAL_ASSISTANT_ID } from './general-assistant'
 import type { RetainedAttachmentState } from './use-attachment-composer'
-import type { ConnectorId } from '../../shared/connectors'
+import type { ComposerConnectorSelection } from './composer-connectors'
 import type { ArrangementPermissionPreset } from '../../shared/types'
 
 /** One mutable editor buffer belongs to one mounted authenticated workspace. */
@@ -10,7 +10,7 @@ export interface HomeDraft {
   employeeId: string
   modelId: string
   permissionPreset?: ArrangementPermissionPreset
-  connectorId?: ConnectorId
+  connectorId?: ComposerConnectorSelection
   standaloneSkillIds?: string[]
   composerId: string
   epoch: number

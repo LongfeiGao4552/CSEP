@@ -30,10 +30,14 @@ export async function readManagedFileContents(path: string, limit: number, requi
 export function managedReadTools(sdk: PiReadSdk, config: PiAgentSessionConfig, resolveSkill?: ReturnType<typeof bindScheduledSkills>['resolve']) {
   const { createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, createReadToolDefinition, defineTool } = sdk
   const cwd = config.workspaceDir
-  const policy = config.toolPolicy!
+  const basePolicy = config.toolPolicy!
+  const policy = basePolicy.protectedAttachmentPaths?.length
+    ? { ...basePolicy, deniedPaths: [...basePolicy.deniedPaths, ...basePolicy.protectedAttachmentPaths] }
+    : basePolicy
   function checked(input: string) {
     const path = managedReadPath(input, policy, 'entry')
     if (path) return path
+    if (isMissingScheduledWorkspacePath(input, policy)) throw new Error('Path not found in the task workspace.')
     throw new Error('File access denied by task policy.')
   }
   async function* walk(path: string, glob: string, signal?: AbortSignal) {

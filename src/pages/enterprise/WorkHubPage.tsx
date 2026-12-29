@@ -22,7 +22,7 @@ type CreationRoute = Extract<AppRoute, { name: 'arrange' }>
 
 export function WorkHubPage({ workspace }: { workspace: EnterpriseWorkspace }) {
   const { route, replaceRoute } = workspace
-  const { records: workRecords, sourceByFollowupId } = useMemo(() => scheduledWorkRecords(workspace.works), [workspace.works])
+  const { records: workRecords, sourceByFollowupId, followupBySourceId } = useMemo(() => scheduledWorkRecords(workspace.works), [workspace.works])
   const groups = useMemo(() => groupWorkExecutions(workRecords), [workRecords])
   const followupSource = route.name === 'work' ? sourceByFollowupId.get(route.executionTaskId ?? route.workId) : undefined
   const groupedWorks = useMemo(() => groups.map(group => group.work), [groups])
@@ -47,6 +47,9 @@ export function WorkHubPage({ workspace }: { workspace: EnterpriseWorkspace }) {
   }, [listOpen])
   const [order, setOrder] = useState(() => refreshWorkOrder(groupedWorks))
   const [workMenu, setWorkMenu] = useState<WorkMenuRequest | null>(null)
+  const menuGroup = groups.find(group => group.work.id === workMenu?.workId)
+  const activeExecution = menuGroup?.executions.find(execution => execution.isActive)
+  const stopTargetId = activeExecution ? (followupBySourceId.get(activeExecution.id)?.id ?? activeExecution.id) : undefined
   const [scheduleSource, setScheduleSource] = useState<{ id: string; title: string } | null>(null)
   const dismissWorkMenu = useCallback(() => setWorkMenu(null), [])
   const openWorkMenu = (workId: string, trigger: HTMLElement, point?: { x: number; y: number }) => {
@@ -89,7 +92,9 @@ export function WorkHubPage({ workspace }: { workspace: EnterpriseWorkspace }) {
     <div className="ent-work-list-panel" ref={listPanel}>
       <WorkListPane works={groupedWorks} records={pagination.records} pagination={pagination} selectedWorkId={selectedWorkId} filters={state.filters} filtersOpen={filtersOpen} onToggleFilters={() => setFiltersOpen(open => !open)} onFilters={updateFilters} onSelect={workId => workspace.navigate({ name: 'work', workId })} onCreate={() => workspace.navigate(creation)} onClose={() => { setListCollapsed(true); dismissWorkMenu() }} onRetryTypes={() => workspace.retryWorkTypes()} menuWorkId={workMenu?.workId ?? null} onWorkMenu={openWorkMenu} />
     </div>
-    <WorkListActions key={workspace.attachmentScopeKey} works={groupedWorks} request={workMenu} busy={workspace.busy} onDismiss={dismissWorkMenu} onRename={workspace.renameWork} onPin={workspace.setWorkPinned} onRetry={workspace.rerunWork} onDelete={workspace.deleteWork} onSchedule={work => setScheduleSource({ id: work.id, title: work.title })} />
+    <WorkListActions key={workspace.attachmentScopeKey} works={groupedWorks} request={workMenu} busy={workspace.busy} onDismiss={dismissWorkMenu}
+      onRename={workspace.renameWork} onPin={workspace.setWorkPinned} onRetry={workspace.rerunWork} stopTargetId={stopTargetId} onStop={workspace.stopWork}
+      onDelete={workspace.deleteWork} onSchedule={work => setScheduleSource({ id: work.id, title: work.title })} />
     {scheduleSource ? <WorkScheduleDialog key={`${workspace.attachmentScopeKey}:${scheduleSource.id}`} source={scheduleSource} scopeKey={workspace.attachmentScopeKey} onClose={() => setScheduleSource(null)} onCreated={definition => { setScheduleSource(null); workspace.navigate({ name: 'scheduled', taskId: definition.id, view: 'configuration' }) }} /> : null}
     <main className="ent-work-main" aria-label={selectedWork ? `工作：${selectedWork.title}` : '新建工作'}>
       {!listOpen && <div className="ent-work-reopen"><IconHint label="展开工作列表"><button ref={reopenButton} type="button" className="ent-work-icon" aria-label="展开工作列表" onClick={() => setListCollapsed(false)}><PanelLeftOpen size={18} aria-hidden /></button></IconHint><span>工作</span></div>}

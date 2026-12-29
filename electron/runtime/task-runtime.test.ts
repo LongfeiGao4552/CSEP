@@ -472,6 +472,13 @@ describe('conversation task lifecycle', () => {
       nodes: [], workspace: { mode: 'shared', path: userData },
       permissions: effectivePermissionPolicy({ preset: 'workspace-edit' }),
     }
+    const output = Array.from({ length: 25 }, (_, index) => `第 ${index + 1} 条明细：已完成订单，金额 ${100 + index} 元`).join('\n')
+    const runResult = { runId: sourceRun.id, title: definition.input.name, status: sourceRun.status,
+      scheduledAt: sourceRun.scheduledAt, startedAt: sourceRun.startedAt, finishedAt: sourceRun.finishedAt,
+      timezone: definition.input.timezone, dataRange: { from: 1, until: 1000 }, issue: null,
+      attempts: [], metrics: [{ id: 'orders', name: '订单数', value: 0, definition: '已结订单',
+        unit: '笔', source: { kind: 'query' as const, queryId: 'orders' } }],
+      reportCounts: [], steps: [], outputs: [{ nodeId: 'employee-work', textLength: output.length, text: output }], operations: [], reports: [] }
     const access: unknown[] = []
     const report = join(await makeUserDataDir(), '订单退款结算分析总结.md')
     let readError: Error | undefined
@@ -501,25 +508,44 @@ describe('conversation task lifecycle', () => {
             occurrences: [{ ...sourceRun, id: 'newer-run', taskId: 'other-work', scheduledAt: 2000, status: 'failed' }, sourceRun],
           }
         },
+        readRunResult: async (id, _signal, binding) => {
+          if (readError) throw readError
+          assert.equal(id, sourceRun.id)
+          if (binding) assert.deepEqual(binding, source)
+          return runResult
+        },
+        readRunResultFile: unexpected,
+        readRunOutput: async (runId, nodeId, offset) => {
+          assert.deepEqual({ runId, nodeId, offset }, { runId: sourceRun.id, nodeId: 'employee-work', offset: 0 })
+          return { runId, nodeId, text: output, textLength: output.length, nextOffset: null }
+        },
         updateConversationSchedule: unexpected, pause: unexpected, plan: unexpected, confirm: unexpected,
         interpretTime: unexpected, workSource: unexpected, create: unexpected, createAndEnable: unexpected, edit: unexpected, createFromWork: unexpected,
         editFromWork: unexpected, check: unexpected, cancel: unexpected, resume: unexpected,
         runScheduledTaskNow: unexpected, rerunScheduledRun: unexpected,
       },
       createWorker: ({ context, onSessionCreated }) => ({
-        async run(prompt) {
+        async run(prompt, turnContext) {
           access.push(context.toolPolicy?.fileAccess)
+          assert.doesNotMatch(prompt, /【本次定时执行的原文件】|【当前定时任务窗口】/)
+          if (readError) assert.match(turnContext ?? '', /当前执行资料暂时不可读取/)
+          else {
+            assert.ok(turnContext?.includes(JSON.stringify(runResult)))
+            assert.match(turnContext ?? '', /第 25 条明细/)
+            assert.match(context.fixedSystemPrompt ?? '', /view=run_output/)
+            assert.doesNotMatch(turnContext ?? '', /newer-run/)
+          }
           if (readError || empty) {
-            assert.doesNotMatch(prompt, /【本次定时执行的原文件】|\n\[\]/)
+            assert.doesNotMatch(turnContext ?? '', /【本次定时执行的原文件】|\n\[\]/)
             return
           }
           assert.equal(context.toolPolicy?.confirmFileWrites, true)
-          assert.ok(prompt.includes(JSON.stringify([report])))
+          assert.ok(turnContext?.includes(JSON.stringify([report])))
           if (access.length === 1) {
             await writeFile(report, 'updated')
             await context.registerWrittenFile!(report)
-          } else assert.match(prompt, /【本会话追问修改后的文件】/)
-          assert.ok(!prompt.includes('report contents'))
+          } else assert.match(turnContext ?? '', /【本会话追问修改后的文件】/)
+          assert.doesNotMatch(turnContext ?? '', /report contents/)
           resolved.push(report)
           await mkdir(context.sessionDir, { recursive: true })
           const sessionFile = join(context.sessionDir, 'session.jsonl')
@@ -529,12 +555,15 @@ describe('conversation task lifecycle', () => {
           const detail = await manage({ tool: SCHEDULE_QUERY_TOOL, input: { view: 'task', target: { fromConversation: true }, includeGoal: true } })
           assert.equal(detail.status, 'ok')
           assert.partialDeepStrictEqual(detail.data, { id: 'linked-task', title: '定时日报', goal: '汇总销售数据', nextRunAt: 3000 })
-          assert.ok(prompt.includes('target={"id":"linked-task"}'))
-          const runId = /runId="([^"]+)"/u.exec(prompt)?.[1]
-          assert.ok(runId)
+          const window = JSON.parse(/【当前定时任务窗口】([^\n]+)/u.exec(turnContext ?? '')?.[1] ?? '{}')
+          assert.equal(window.taskId, 'linked-task')
+          const runId = window.runId
+          assert.equal(runId, 'linked-run')
           const run = await manage({ tool: SCHEDULE_QUERY_TOOL, input: { view: 'run', runId } })
           assert.equal(run.status, 'ok')
           assert.partialDeepStrictEqual(run.data, { id: 'linked-run', definitionId: 'linked-task', status: 'completed' })
+          const content = await manage({ tool: SCHEDULE_QUERY_TOOL, input: { view: 'run_output', runId, nodeId: 'employee-work' } })
+          assert.partialDeepStrictEqual(content, { status: 'ok', data: { text: output, nextOffset: null } })
         },
         async abort() {},
         async dispose() {},
@@ -612,7 +641,7 @@ describe('conversation task lifecycle', () => {
     const prompt = 'knowledge base ' + 'a'.repeat(1_500)
     const task = await manager.createTask('chat', prompt, undefined, 'employee-a')
     let query = ''
-    let workerPrompt = ''
+    let workerPrompt = '', knowledgeContext = ''
     const runtime = new TaskRuntime({
       taskManager: manager, taskRunStore: new TaskRunStore(userData),
       getRefreshToken: () => 'fixture', onAuthenticationRequired: () => {}, onEvent: () => {}, onApprovalRequest: () => {},
@@ -623,14 +652,14 @@ describe('conversation task lifecycle', () => {
         return { status: 'NO_MATCH', actualStrategy: 'hybrid', degraded: false, partial: false, durationMs: 1, results: [] }
       },
       createWorker: () => ({
-        async run(value) { workerPrompt = value }, async abort() {}, async dispose() {},
+        async run(value, turnContext) { workerPrompt = value; knowledgeContext = turnContext ?? '' }, async abort() {}, async dispose() {},
       }),
     })
     await runtime.executeTask(task.id, { conversation: true, knowledge: { mode: 'auto', knowledgeBaseIds: ['kb'] } })
     await waitFor(async () => (await manager.getTask(task.id))?.activeRunId === null)
     assert.equal(query, prompt.slice(0, 1_000))
-    assert.ok(workerPrompt.startsWith(prompt))
-    assert.match(workerPrompt, /没有检索到匹配资料/)
+    assert.equal(workerPrompt, prompt)
+    assert.match(knowledgeContext, /没有检索到匹配资料/)
   })
 
   it('keeps a conversation task open and reuses its shared session file across turns', async () => {
@@ -659,9 +688,10 @@ describe('conversation task lifecycle', () => {
       },
       resolveEmployee: id => id === employee.subscriptionId ? employee : null,
       createWorker: options => ({
-        async run(prompt) {
+        async run(prompt, turnContext) {
           count++
-          assert.match(prompt, /Reference for/)
+          assert.doesNotMatch(prompt, /Reference for/)
+          assert.match(turnContext ?? '', /Reference for/)
           const file = join(options.context.sessionDir, 'shared-session.jsonl')
           await mkdir(options.context.sessionDir, { recursive: true })
           await writeFile(file, '{}\n', { encoding: 'utf8' })

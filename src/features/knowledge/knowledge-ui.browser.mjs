@@ -38,6 +38,7 @@ async function openPage(t, { detail = false, pagination = false, role = 'ADMIN' 
       return { page: request.page, pageSize, total, items: Array.from({ length: Math.max(0, Math.min(pageSize, total - start)) }, (_, i) => make(start + i)) }
     }
     window.electronAPI = {
+      clientPrivacy: async () => ok({ preferences: { enabled: true } }),
       requestKnowledge: async request => {
         fixture.calls.push(request)
         switch (request.action) {
@@ -53,7 +54,11 @@ async function openPage(t, { detail = false, pagination = false, role = 'ADMIN' 
             return ok({ ...paged(request, index => ({ chunkId: `chunk-${index}`, content: `${request.versionId ?? 'v2'} body ${index}` })), versionId: request.versionId ?? 'v2' })
           case 'grants': return ok(paged(request, index => ({ memberId: `member-${index}`, name: `Member ${index}` })))
           case 'members': return ok(paged(request, index => ({ memberId: `candidate-${index}`, name: `Candidate ${index}` })))
+          case 'prepareDocument': return ok({ draftId: '1589c122-2d01-487d-88b3-3114a1e17285', filename: 'redacted.md', markdown: '[手机号已隐藏]', warnings: [], replacements: 1 })
           case 'uploadDocument':
+          case 'replaceDocument':
+          case 'uploadPreparedDocument':
+          case 'replacePreparedDocument':
             if (fixture.holdUpload) return new Promise(resolve => { fixture.releaseUpload = () => resolve(ok(doc)) })
             return ok(doc)
           default: throw new Error(`Unexpected request: ${request.action}`)
@@ -92,13 +97,21 @@ test('global cancellation stops a multi-file upload and ignores the late first r
     { name: 'first.md', mimeType: 'text/markdown', buffer: Buffer.from('first') },
     { name: 'second.md', mimeType: 'text/markdown', buffer: Buffer.from('second') },
   ])
-  await page.waitForFunction(() => window.knowledgeFixture.calls.some(call => call.action === 'uploadDocument'))
+  await page.getByRole('dialog', { name: '选择文档隐私保护方式' }).waitFor()
+  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.some(call => ['prepareDocument', 'uploadDocument', 'uploadPreparedDocument'].includes(call.action))), false)
+  await page.getByRole('button', { name: '脱敏并预览', exact: true }).click()
+  await page.getByRole('button', { name: '预览并确认', exact: true }).waitFor()
+  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.some(call => call.action === 'uploadPreparedDocument')), false)
+  await page.getByRole('button', { name: '预览并确认', exact: true }).first().click()
+  assert.equal(await page.getByRole('textbox', { name: '待上传的 Markdown 正文' }).inputValue(), '[手机号已隐藏]')
+  await page.getByRole('button', { name: '确认上传副本', exact: true }).click()
+  await page.waitForFunction(() => window.knowledgeFixture.calls.some(call => call.action === 'uploadPreparedDocument'))
   await page.getByRole('button', { name: '取消请求', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('.kb-upload-panel')?.textContent.includes('已停止'))
-  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.filter(call => call.action === 'uploadDocument').length), 1)
+  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.filter(call => call.action === 'uploadPreparedDocument').length), 1)
   await page.evaluate(() => window.knowledgeFixture.releaseUpload())
   await page.waitForTimeout(50)
-  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.filter(call => call.action === 'uploadDocument').length), 1)
+  assert.equal(await page.evaluate(() => window.knowledgeFixture.calls.filter(call => call.action === 'uploadPreparedDocument').length), 1)
   assert.equal(await page.getByText('已接收，等待平台处理', { exact: true }).count(), 0)
 })
 

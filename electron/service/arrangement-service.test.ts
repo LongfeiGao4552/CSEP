@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { ArrangementService } from './arrangement-service'
+import { ConversationMcpDrafts } from './conversation-mcp-drafts'
 import { TaskService, type TaskServiceDependencies } from './task-service'
 import { TaskCreationGate } from './task-creation-gate'
 import { buildArrangementPlannerPrompt, parseArrangementPlannerOutput } from '../domain/arrangement-planner'
@@ -20,6 +21,32 @@ import type { EmployeeAccessRequest, EmployeeAccessRequestInput } from '../commo
 import type { ArrangementMediaTools } from '../domain/arrangement-media-availability'
 
 const scope = { memberId: 'member-a', enterpriseId: 'enterprise-a' }
+
+it('stores a safe first conversation message and authorizes creation only for its own initial draft', async () => {
+  const raw = JSON.stringify({ mcpServers: { inventory: {
+    url: 'https://inventory.example.test/private-path',
+    headers: { Authorization: 'Bearer test-secret' },
+  } } })
+  const drafts = new ConversationMcpDrafts(() => 1, async (_owner, config) => {
+    assert.equal(config, raw)
+    return []
+  })
+  const service = new ArrangementService(serviceDeps({
+    conversationMcpDrafts: drafts,
+    drafts: { async create(_owner: unknown, input: ReturnType<typeof draft>) {
+      assert.doesNotMatch(JSON.stringify(input), /test-secret|private-path|Authorization/)
+      return persisted(input)
+    } },
+  }))
+  const saved = await service.createDraft({ ...draft(), mode: 'conversation', nodes: [], goal: raw, title: 'test-secret',
+    conversation: { kind: 'general', modelId: 'model-a', participants: [], activeSubscriptionId: null } })
+  assert.equal(saved.title, '自定义 MCP 配置')
+  assert.match(saved.goal, /inventory/)
+  assert.equal(drafts.take(scope, { initialDraftId: 'other' }, saved.goal, () => {}), undefined)
+  const creation = drafts.take(scope, { initialDraftId: saved.id }, saved.goal, () => {})
+  assert.ok(creation)
+  await creation.create()
+})
 
 it('persists explicit conversation file consent before scheduling the initial run, but never infers it from the old run grant', async () => {
   for (const approved of [undefined, true] as const) {

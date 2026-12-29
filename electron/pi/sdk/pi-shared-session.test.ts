@@ -38,6 +38,19 @@ describe('SharedPiSession', () => {
       assert.equal(configs[1]?.resumeSessionFile, 'task-session.jsonl')
     } finally { await adapter.dispose() }
   })
+  it('refreshes changed system rules without replacing the persisted conversation', async () => {
+    const configs: PiAgentSessionConfig[] = []
+    const adapter = new SharedPiSession({ async createSession(config) { configs.push(config); return new FakeSession(`session-${configs.length}`) } })
+    const config: PiAgentSessionConfig = { runId: 'first', modelId: 'model', gatewayUrl: 'g', workspaceDir: 'w', agentDir: 'a', sessionDir: 's', getAccessToken: async () => 'token', authorizeTool: async () => false, fixedSystemPrompt: 'first rules' }
+    try {
+      const first = await adapter.open(config)
+      assert.equal(await adapter.open({ ...config, runId: 'same-rules' }), first)
+      assert.notEqual(await adapter.open({ ...config, runId: 'new-rules', fixedSystemPrompt: 'new rules' }), first)
+      assert.equal(configs.length, 2)
+      assert.equal(configs[1]?.fixedSystemPrompt, 'new rules')
+      assert.equal(configs[1]?.resumeSessionFile, 'task-session.jsonl')
+    } finally { await adapter.dispose() }
+  })
   it('adds and removes WeChat sending without losing the shared conversation history', async () => {
     const configs: PiAgentSessionConfig[] = []
     const adapter = new SharedPiSession({ async createSession(config) { configs.push(config); return new FakeSession(`session-${configs.length}`) } })

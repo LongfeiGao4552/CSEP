@@ -6,6 +6,7 @@ import { createEmployeePageState, employeeBackgroundRoute, enterEmployeePage, re
 import { createSkillPageState, enterSkillPage, createSkillLeaveRegistry, type SkillPageState } from './skill-page-state';
 import { conversationDocument, defaultConversationRunSettings, CONVERSATION_FULL_FILE_ACCESS_CONFIRMATION } from './run-settings';
 import { hasConversationInput } from './conversation-input';
+import { hasCustomMcpConfigText } from '../../shared/custom-mcp';
 import { resolveTaskModel } from '../../shared/model-preferences';
 import { generalAssistant, GENERAL_ASSISTANT_ID } from './general-assistant';
 import { useOperationFeedback } from '../../components/feedback/use-operation-feedback';
@@ -782,7 +783,8 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
       : myEmployees.find(item => item.id === employeeId);
     if (!employee) { notice.show('请选择需要使用的员工', 'warning'); return false; }
     const api = window.electronAPI;
-    const title = prompt.length > 40 ? `${prompt.slice(0, 40)}…` : prompt || '附件消息';
+    const mcpConfig = hasCustomMcpConfigText(prompt);
+    const title = mcpConfig ? '自定义 MCP 配置' : prompt.length > 40 ? `${prompt.slice(0, 40)}…` : prompt || '附件消息';
     conversationStartPending.current = true;
     setBusy(true);
     try {
@@ -793,7 +795,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
       if (fullFileAccess && defaultConversationPermission !== 'full-local'
         && !await feedback.confirm({ ...CONVERSATION_FULL_FILE_ACCESS_CONFIRMATION, key: 'new-conversation-full-file-access' })) return false;
       if (!notice.isCurrent()) return false;
-      if (!await ensureConnected(prompt, 'conversation') || !notice.isCurrent()) return false;
+      if ((!mcpConfig && !await ensureConnected(prompt, 'conversation')) || !notice.isCurrent()) return false;
       const document = { ...conversationDocument(title, prompt, employeeId, modelId, { ...options, permissions }), ...(options?.attachmentRefs?.length ? { attachmentCandidates: options.attachmentRefs.map(attachment => ({ attachment, mustUse: true })), attachmentSessionId: options.attachmentSessionId } : {}) };
       const created = await api.createArrangementDraft(document);
       if (!notice.isCurrent()) return false;
@@ -906,6 +908,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
     const key = JSON.stringify([scopeKey, workId]);
     if (configurationChangesInFlight.current.has(key) || !hasConversationInput(text, attachments, attachmentSessionId)) return false;
     const prompt = text.trim();
+    const mcpConfig = hasCustomMcpConfigText(prompt);
     const notice = captureFeedback();
     const api = window.electronAPI;
     const send = async (approveConversationFullFileAccess = false): Promise<boolean> => {
@@ -919,8 +922,10 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
     };
     try {
       if (!scheduleDraftAction) {
-        const connection = ensureConnected(prompt);
-        if (connection !== true && (!await connection || !notice.isCurrent())) return false;
+        if (!mcpConfig) {
+          const connection = ensureConnected(prompt);
+          if (connection !== true && (!await connection || !notice.isCurrent())) return false;
+        }
         let plan: (typeof conversationPlans)[string] | undefined = conversationPlans[workId];
         let wechatFullFileAccess = false;
         if (!plan || (plan.permissions.preset === 'full-local' && plan.conversationFullFileAccess !== true)) {
@@ -930,7 +935,7 @@ export function useEnterpriseWorkspace({ userId, userName, enterpriseId, enterpr
           plan = result.plan ?? undefined;
           wechatFullFileAccess = result.wechatFullFileAccess === true;
         }
-        if (plan?.mode === 'conversation' && !plan.scheduledOrigin && typeof api.manageCustomMcp === 'function') {
+        if (!mcpConfig && plan?.mode === 'conversation' && !plan.scheduledOrigin && typeof api.manageCustomMcp === 'function') {
           const customConnection = ensureConnected(prompt, 'custom-mcp');
           if (customConnection !== true && (!await customConnection || !notice.isCurrent())) return false;
         }

@@ -20,8 +20,7 @@ import { FileMentionEditor } from '../attachments/FileMentionEditor';
 import type { AttachmentImportSession, AttachmentView } from '../../../shared/attachment-contracts';
 import { KnowledgeSelector } from '../KnowledgeSelector';
 import { StandaloneSkillSelector } from '../StandaloneSkillSelector';
-import type { ConnectorId } from '../../../shared/connectors';
-import { withComposerConnector } from '../../../features/enterprise/composer-connectors';
+import { withComposerConnector, type ComposerConnectorSelection } from '../../../features/enterprise/composer-connectors';
 import { hasConversationInput } from '../../../features/enterprise/conversation-input';
 import type { ResultFileRequest } from '../../../shared/result-files';
 import { useOperationFeedback } from '../../feedback/use-operation-feedback';
@@ -44,7 +43,7 @@ interface Props {
 
 export function ChatArrange({ employees, busy, employeeId, onEmployeeChange, onStart, settings, models, onSettingsChange, onChooseFolder, attachmentBindingKey, resultFiles, followup }: Props) {
   const [text, setText] = useState('');
-  const [connectorId, setConnectorId] = useState<ConnectorId>();
+  const [connectorId, setConnectorId] = useState<ComposerConnectorSelection>();
   const [submitted, setSubmitted] = useState(false);
   const sending = useRef(false);
   const [attachments, setAttachments] = useState<AttachmentView[]>([]);
@@ -57,6 +56,7 @@ export function ChatArrange({ employees, busy, employeeId, onEmployeeChange, onS
   const input = speech.inputProps.ref;
   const attachmentOps = useRef<AttachmentComposerOperations>(null);
   const rerun = followup?.scheduled && text.trim() === scheduledRerunMessage;
+  const visibleConnector = rerun && typeof connectorId === 'object' ? undefined : connectorId;
   const [includeResults, setIncludeResults] = useState(!followup || (!!followup.scheduled && followup.filePermission === 'workspace-edit'));
   const [initialFiles, setInitialFiles] = useState(includeResults && resultFiles?.length ? resultFiles : undefined);
   const isFollowup = Boolean(followup || resultFiles);
@@ -185,7 +185,7 @@ export function ChatArrange({ employees, busy, employeeId, onEmployeeChange, onS
         />
         <FileMentionChips mention={mention} />
         <div className="ent-chat-askbar">
-          <AttachmentComposer key={attachmentAttempt} conversationXlsx compactList={isFollowup} operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} connectorId={connectorId} onConnectorChange={setConnectorId} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId: composerId.current }} bindingKey={attachmentBindingKey} disabled={busy || speech.busy} onChange={setAttachments} onSessionChange={setAttachmentSession} onBusyChange={setAttachmentsBusy} onPasteEdit={onPasteEdit}
+          <AttachmentComposer key={attachmentAttempt} onSelectCustomMcp={rerun ? undefined : setConnectorId} conversationXlsx compactList={isFollowup} operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} connectorId={visibleConnector} onConnectorChange={setConnectorId} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId: composerId.current }} bindingKey={attachmentBindingKey} disabled={busy || speech.busy} onChange={setAttachments} onSessionChange={setAttachmentSession} onBusyChange={setAttachmentsBusy} onPasteEdit={onPasteEdit}
             onError={waitingForResults && !attachmentSession ? setResultError : undefined} />
           <FileMentionPicker mention={mention} />
           <ConversationEmployeePicker employees={employees} employeeId={employeeId} disabled={busy} onChange={onEmployeeChange} onChoose={() => input.current?.focus()} />

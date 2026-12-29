@@ -36,7 +36,7 @@ import { conversationScheduleDraftActionText, type ConversationScheduleDraftActi
 import { WECHAT_CONNECTOR_NAME, type WechatConnectorState } from '../../shared/wechat-connector';
 import { useWechatState } from '../../features/enterprise/use-wechat-state';
 import { WechatMediaButton } from './WechatMediaButton';
-import { ScheduledFollowupPrompts } from './scheduled/ScheduledFollowupPrompts';
+import { ScheduledFollowupPrompts, scheduledRerunMessage } from './scheduled/ScheduledFollowupPrompts';
 import '../../styles/video-artifacts.css';
 
 const FOLLOW_THRESHOLD_PX = 48;
@@ -359,6 +359,9 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
     return ok;
   }, [editingQueueItem, removeQueueItem, setDraft]);
 
+  const scheduledRerun = Boolean(work.scheduledFollowup) && draft.trim() === scheduledRerunMessage;
+  const canChooseCustomMcp = work.kind === 'conversation' && !work.scheduledOrigin && !editingQueueItem && !scheduledRerun;
+  const connector = typeof savedSession.connectorId === 'object' && !canChooseCustomMcp ? undefined : savedSession.connectorId;
   const canSend = editingQueueItem
     ? (Boolean(mention.submissionText.trim()) || editingQueueItem.item.attachmentNames.length > 0)
       && !conversationBusy && !queued.busy && !sending && !speech.busy && !attachmentsBusy && !mention.invalid && !mention.pending
@@ -381,7 +384,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
       focusComposerAtEnd(target.previousDraft.length);
       return;
     }
-    const text = withComposerConnector(mention.submissionText, savedSession.connectorId);
+    const text = withComposerConnector(mention.submissionText, connector);
     const fingerprint = JSON.stringify([text, attachmentSession?.sessionId, mention.attachments.map(item => item.attachmentId), knowledge, standaloneSkillIds ?? []]);
     const messageId = savedSession.beginSend(fingerprint);
     if (!messageId) return;
@@ -520,7 +523,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
               <FileMentionChips mention={mention} />
               <div className="ent-ask-bar">
                 <div className="ent-ask-tools">
-                  <AttachmentComposer operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} addFileRef={importFileRef} connectorId={savedSession.connectorId} onConnectorChange={savedSession.setConnector} key={savedSession.attachmentEpoch} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId }} bindingKey={`${workspace.attachmentScopeKey}:${work.id}`} retainedState={retainedAttachments} disabled={workspace.busy || sending || speech.busy} onChange={setAttachments} onSessionChange={setAttachmentSession} onBusyChange={setAttachmentsBusy} onPasteEdit={onPasteEdit} />
+                  <AttachmentComposer operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} addFileRef={importFileRef} connectorId={connector} onConnectorChange={savedSession.setConnector} onSelectCustomMcp={canChooseCustomMcp ? savedSession.setConnector : undefined} key={savedSession.attachmentEpoch} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId }} bindingKey={`${workspace.attachmentScopeKey}:${work.id}`} retainedState={retainedAttachments} disabled={workspace.busy || sending || speech.busy} onChange={setAttachments} onSessionChange={setAttachmentSession} onBusyChange={setAttachmentsBusy} onPasteEdit={onPasteEdit} />
                   <FileMentionPicker mention={mention} />
                   {/* 换人只对对话式工作有意义：流程工作的每一步都各自写了由谁来做，
                       在这里换掉「当前员工」会和步骤上的安排对不上。 */}

@@ -590,7 +590,8 @@ export class ScheduledCreationService {
       const wechatGoal = review ? undefined : scheduledWechatRequestText(record.messages)
       progress('planning')
       try { definition = await this.options.schedules.plan(definition.id, definition.revision, signal, guard,
-        { id: record.id, revision: record.revision, wechatGoal, onCorrection: (attempt, reason) => progress('planning', attempt, reason) }) }
+        { id: record.id, revision: record.revision, wechatGoal, requestConnector: review?.requestConnector,
+          onCorrection: (attempt, reason) => progress('planning', attempt, reason) }) }
       catch (error) {
         if (!(error instanceof AppError) || error.code !== 'INVALID_ARGUMENT') throw error
         await change(item => {
@@ -638,7 +639,8 @@ export class ScheduledCreationService {
             : error instanceof ScheduledPlanningTimeout ? (error.correctionPending ? 'PLANNING_CORRECTION_TIMEOUT' : 'PLANNING_TIMEOUT')
               : error instanceof AppError && error.code === 'PLANNING_FAILED' && error.details?.stage === 'fields' ? 'PLANNING_INVALID_FIELDS' : undefined
       const code = planningFailure ?? (error instanceof AppError ? error.code : 'CREATION_FAILED')
-      const message = error instanceof AppError && (error.details?.stage === 'client-images' || error.details?.stage === 'wechat-delivery' || (code === 'INVALID_STATE' && error.details?.stage === 'connector-authorization'))
+      const message = error instanceof AppError && (error.details?.stage === 'client-images' || error.details?.stage === 'wechat-delivery' ||
+        error.details?.stage === 'completion-contract' || error.details?.stage === 'connector-authorization')
         ? `${error.userMessage} 任务未启用，草稿已保留。` : planningFailure ? planningFailureMessages[planningFailure]
         : code === 'MODEL_NOT_ALLOWED' ? '当前模型未获授权，或指定员工不能使用此模型，请调整模型后重试。'
           : code === 'EMPLOYEE_UNAVAILABLE' ? '指定员工不在当前可用员工中，请检查授权或补充员工信息。'

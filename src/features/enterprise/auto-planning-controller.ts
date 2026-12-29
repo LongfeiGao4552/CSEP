@@ -3,6 +3,8 @@ import type { ArrangementDraft, ArrangementPlanningProgress } from '../../shared
 import type { ElectronAPI } from '../../shared/ipc'
 import { responseError } from '../../shared/arrangement-feedback'
 
+type PlanningCancellation = { planningId: string; status: 'requesting' | 'waiting' }
+
 export class AutoPlanningController {
   private records: PlanningRecordSummary[] = []
   private readonly details = new Map<string, PlanningRecordSnapshot>()
@@ -14,12 +16,17 @@ export class AutoPlanningController {
   private readonly removed = new Set<string>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly starts = new Map<string, Promise<PlanningRecordSnapshot | null>>()
+  private readonly cancellations = new Map<string, PlanningCancellation>()
   private active = false
   private generation = 0
   private counter = 0
-  constructor(private readonly owner: ArrangementDraft['owner'], private readonly api: ElectronAPI, private readonly onListError?: (error: unknown) => void) {}
+  constructor(private readonly owner: ArrangementDraft['owner'], private readonly api: ElectronAPI, private readonly onError?: (error: unknown, operation: 'workList' | 'cancel') => void) {}
   getRecords = (): PlanningRecordSummary[] => this.records
   getRecord = (id: string): PlanningRecordSnapshot | undefined => this.details.get(id)
+  getCancellation = (id: string, planningId: string): PlanningCancellation['status'] | null => {
+    const cancellation = this.cancellations.get(id)
+    return cancellation?.planningId === planningId ? cancellation.status : null
+  }
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   subscribeRecord = (id: string, listener: () => void): (() => void) => {
     const set = this.detailListeners.get(id) ?? new Set<() => void>()
@@ -44,6 +51,11 @@ export class AutoPlanningController {
     const previous = this.records.find(item => item.id === record.id)
     if (this.removed.has(record.id) || previous && previous.revision >= record.revision) return
     this.records = [...this.records.filter(item => item.id !== record.id), record]
+    const cancellation = this.cancellations.get(record.id)
+    if (cancellation && (record.status !== 'planning' || record.lastPlanning?.planningId !== cancellation.planningId)) {
+      this.cancellations.delete(record.id)
+      this.emitRecord(record.id, true)
+    }
     this.listeners.forEach(listener => listener())
   }
   updateDraft = (draft: ArrangementDraft): void => {
@@ -101,6 +113,7 @@ export class AutoPlanningController {
     this.removed.add(id)
     this.touched.set(id, ++this.counter)
     this.records = this.records.filter(item => item.id !== id)
+    this.cancellations.delete(id)
     this.details.delete(id); this.buffered.delete(id)
     this.listeners.forEach(listener => listener()); this.emitRecord(id, true)
   }
@@ -140,6 +153,35 @@ export class AutoPlanningController {
     void pending.finally(() => { if (this.starts.get(input.requestId) === pending) this.starts.delete(input.requestId) }).catch(() => undefined)
     return pending
   }
+  cancel = async (draftId: string, planningId: string): Promise<void> => {
+    const record = this.records.find(item => item.id === draftId)
+    if (!this.active || record?.status !== 'planning' || record.lastPlanning?.planningId !== planningId
+      || this.cancellations.has(draftId)) return
+    const generation = this.generation
+    const cancellation: PlanningCancellation = { planningId, status: 'requesting' }
+    this.cancellations.set(draftId, cancellation)
+    this.emitRecord(draftId, true)
+    const clear = () => {
+      if (this.cancellations.get(draftId) !== cancellation) return
+      this.cancellations.delete(draftId)
+      this.emitRecord(draftId, true)
+    }
+    try {
+      const result = await this.api.cancelArrangementPlanning({ draftId, planningId })
+      if (this.cancellations.get(draftId) !== cancellation) return
+      if (!result.success) throw responseError(result, 'cancel')
+      if (result.cancelled) {
+        cancellation.status = 'waiting'
+        this.emitRecord(draftId, true)
+      }
+      await this.load(draftId)
+      if (!result.cancelled) clear()
+    } catch (error) {
+      if (!this.active || generation !== this.generation || this.cancellations.get(draftId) !== cancellation) return
+      clear()
+      this.onError?.(error, 'cancel')
+    }
+  }
   attach = (): (() => void) => {
     this.active = true
     const generation = ++this.generation
@@ -152,12 +194,13 @@ export class AutoPlanningController {
       const fresh = (result.records ?? []).filter(record => this.belongs(record.owner) && !this.removed.has(record.id) && (this.touched.get(record.id) ?? 0) <= marker)
       this.records = [...this.records.filter(record => (this.touched.get(record.id) ?? 0) > marker), ...fresh]
       this.listeners.forEach(listener => listener())
-    }).catch(error => { if (this.active && generation === this.generation) this.onListError?.(error) })
+    }).catch(error => { if (this.active && generation === this.generation) this.onError?.(error, 'workList') })
     return () => {
       if (generation !== this.generation) return
       this.active = false; this.generation++
       unsubscribeProgress(); unsubscribeRecords()
       this.timers.forEach(clearTimeout); this.timers.clear(); this.loads.clear(); this.starts.clear()
+      this.cancellations.clear()
     }
   }
 }

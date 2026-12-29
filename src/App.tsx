@@ -15,6 +15,8 @@ import { useUpdate } from './features/update/use-update';
 import { useSkillImport } from './features/skill-import/use-skill-import';
 import { useWindowClosePrompt } from './features/enterprise/window-close';
 import { SkillImportPage } from './pages/SkillImportPage';
+import { ConversationPrivacyToast } from './components/feedback/ClientPrivacyDialog';
+import { CONVERSATION_PRIVACY_EVENT, claimConversationPrivacyToast } from './shared/conversation-privacy';
 import './styles/skill-import.css';
 
 interface AuthState {
@@ -47,6 +49,13 @@ function AppContent() {
   const employees = useWorkspaceEmployees(authState);
   const [toolApprovalRequests, setToolApprovalRequests] = useState<ToolAuthorizationRequest[]>([]);
   const sessionStartedAt = useRef(Infinity);
+  const privacyReminders = useRef(new Set<string>());
+  const [privacyToastKey, setPrivacyToastKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (!privacyToastKey) return;
+    const timer = window.setTimeout(() => setPrivacyToastKey(current => current === privacyToastKey ? null : current), 3800);
+    return () => window.clearTimeout(timer);
+  }, [privacyToastKey]);
   const [restoringAuth, setRestoringAuth] = useState(true);
   const [rememberedAccounts, setRememberedAccounts] = useState<RememberedAccount[]>([]);
   const [encryptionAvailable, setEncryptionAvailable] = useState(true);
@@ -75,7 +84,15 @@ function AppContent() {
     setToolApprovalRequests(current => current.some(item => item.requestId === request.requestId) ? current : [...current, request]);
   }), []);
   useEffect(() => window.electronAPI.onPiEvent(event => {
-    if (event.type !== 'approval_resolved' || !currentAuth.current || event.occurredAt < sessionStartedAt.current) return;
+    const auth = currentAuth.current;
+    if (!auth || event.occurredAt < sessionStartedAt.current) return;
+    if (event.type === CONVERSATION_PRIVACY_EVENT) {
+      if (logoutPending.current) return;
+      const key = claimConversationPrivacyToast(privacyReminders.current, event);
+      if (key) setPrivacyToastKey(key);
+      return;
+    }
+    if (event.type !== 'approval_resolved') return;
     setToolApprovalRequests(current => removeResolvedTaskConnector(removeResolvedMediaQuote(removeResolvedFileApproval(
       removeResolvedNativeFixtureApproval(removeResolvedBrowserHandoff(current, event), event), event), event), event));
   }), []);
@@ -87,6 +104,7 @@ function AppContent() {
   useEffect(() => window.electronAPI.onAuthenticationRequired(() => {
     if (!currentAuth.current) return;
     currentAuth.current = null;
+    setPrivacyToastKey(null);
     feedback.clear();
     setAuthState(null);
     setToolApprovalRequests([]);
@@ -112,6 +130,7 @@ function AppContent() {
         return;
       }
       currentAuth.current = null;
+      setPrivacyToastKey(null);
       feedback.clear();
       setAuthState(null);
       setToolApprovalRequests([]);
@@ -130,6 +149,7 @@ function AppContent() {
 
   return <>
     <div className="electron-window-chrome electron-drag-region" aria-hidden="true" />
+    <ConversationPrivacyToast noticeKey={authState ? privacyToastKey : null} />
     <InlineFileApprovals.Provider value={{ requests: toolApprovalRequests.filter(isInlineFileApproval), resolve: resolveApproval }}>
       <TaskConnectorRequests.Provider value={{ requests: toolApprovalRequests.filter(isTaskConnectorRequest), resolve: resolveApproval }}>
       <BrowserHandoffs.Provider value={{ requests: toolApprovalRequests.filter(isEmbeddedBrowserHandoff), resolve: resolveApproval }}>

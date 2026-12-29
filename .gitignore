@@ -56,6 +56,9 @@ unused/task-workspaces/
 .pi/
 .pi-sessions/
 
+# Generated NER worker, model, notices and target-specific build caches.
+resources/privacy-ner/staged/
+
 # Local speech POC assets (pinned metadata is tracked)
 resources/speech/sensevoice-int8/*.onnx
 resources/speech/sensevoice-int8/tokens.txt
