@@ -191,7 +191,7 @@ export class ScheduledPathDeniedError extends Error {
   constructor(readonly issue: Pick<ScheduledIssue, 'code' | 'message'> = scheduledPathDenied) { super(issue.message) }
 }
 
-/** Catch explicit I/O requests before planning or admission; the tool policy remains authoritative. */
+/** Catch explicit external writes before planning or admission; ordinary reads remain governed by the shared read policy. */
 export function requestsRestrictedWindowsSchedulePath(permissions: ScheduleInput['permissions'], ...texts: string[]): boolean {
   if (hasScheduledFullFileAccess(permissions)) return false
   return texts.some(requestsWindowsSchedulePathAccess)
@@ -301,9 +301,16 @@ function requestsWindowsSchedulePathAccess(text: string): boolean {
       const before = clause.slice(0, start).replace(/[\s`"'“‘]+$/u, '')
       const after = clause.slice(start + match[1].length)
       if (/^(?:请\s*)?(?:不要|无需|不必|禁止|do not\b|don't\b|never\b)/iu.test(before.trim())) continue
-      if (/(?:读取|读入|扫描|访问|打开|列出|写入|保存|存放|输出|导出|复制|移动|删除|交付)(?:到|至|进|于|自|目录[:：]?|文件[:：]?)?\s*$/u.test(before) ||
-          /\b(?:read(?:\s+from)?|scan|access|open|list|delete|(?:save|write|copy|move|export|deliver)\s+(?:(?:the\s+)?(?:file|report|results?)\s+)?(?:to|in|under))\s*$/i.test(before)) return true
-      if (/(?:在|从|往|把|将)\s*$/u.test(before) && /(?:读取|读入|扫描|访问|打开|列出|写入|保存|存放|输出|导出|创建|生成|复制|移动|删除|交付)/u.test(after)) return true
+      if (/(?:写入|保存|存放|输出|导出|复制|移动|删除|交付)(?:到|至|进|于|自|目录[:：]?|文件[:：]?)?\s*$/u.test(before) ||
+          /\b(?:delete|(?:save|write|copy|move|export|deliver)\s+(?:(?:the\s+)?(?:file|report|results?)\s+)?(?:to|in|under))\s*$/i.test(before)) return true
+      if (/(?:在|从|往|把|将)\s*$/u.test(before)) {
+        const writeAt = after.search(/写入|保存|存放|输出|导出|创建|生成|复制|移动|删除|交付/u)
+        // “从 <path> 读取并生成报告” names an input, not the location of the report.
+        // A separately named absolute write target is checked on its own iteration.
+        if (writeAt >= 0 && !(/从\s*$/u.test(before) &&
+            /读取|读入|扫描|访问|打开|列出/u.test(after.slice(0, writeAt)) &&
+            !/移动|删除/u.test(after.slice(writeAt)))) return true
+      }
       if (/(?:目标|输出|保存|交付)目录\s*[:：为是]?\s*$/u.test(before)) return true
     }
   }

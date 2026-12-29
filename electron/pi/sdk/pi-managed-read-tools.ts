@@ -36,6 +36,7 @@ export function managedReadTools(sdk: PiReadSdk, config: PiAgentSessionConfig, r
   function checked(input: string) {
     const path = managedReadPath(input, policy, 'entry')
     if (path) return path
+    if (isMissingScheduledWorkspacePath(input, policy)) throw new Error('Path not found in the task workspace.')
     throw new Error('File access denied by task policy.')
   }
   async function* walk(path: string, glob: string, signal?: AbortSignal) {

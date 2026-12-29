@@ -114,7 +114,7 @@ export function evaluateToolCall(
     if (path && (writing ? writePath && managedFileWriteAccess(writePath, policy,
       { tool: toolName, allowSinglePathApproval: true }) :
       managedReadPath(path, policy, toolName === 'read' ? 'file' : 'entry') ||
-      toolName === 'read' && isMissingScheduledWorkspacePath(path, policy))) {
+      READ_ONLY_TOOLS.has(toolName) && isMissingScheduledWorkspacePath(path, policy))) {
       return { allowed: true, requiresApproval: false }
     }
     return { allowed: false, requiresApproval: false, reason: 'path-not-allowed' }

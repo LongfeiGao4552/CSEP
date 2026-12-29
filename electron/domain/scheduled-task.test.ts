@@ -47,8 +47,22 @@ test('a configured destination is recognized only in an exact output clause', ()
   assert.match(outgoing, /客户端验收后发布/)
   assert.doesNotMatch(outgoing, /其他目录|已授权的产出目录/)
   assert.equal(requestsRestrictedWindowsSchedulePath(permissions, outgoing), false)
-  for (const goal of ['读取 D:/客户资料/报告成果。', '读取 D:/其他目录。']) {
-    assert.equal(requestsRestrictedWindowsSchedulePath(permissions, scheduledWorkspaceGoal({ ...base, goal })), true, goal)
+  for (const goal of ['读取 D:/客户资料/报告成果。', '从 D:/其他目录读取原件。', '打开 D:/其他目录/原件.xlsx', String.raw`列出 \\server\share\team`]) {
+    assert.equal(requestsRestrictedWindowsSchedulePath(permissions, scheduledWorkspaceGoal({ ...base, goal })), false, goal)
+  }
+})
+
+test('Windows path preflight still blocks external write destinations while allowing external read sources', () => {
+  for (const preset of ['read-only', 'workspace-edit', 'full-local'] as const) {
+    const permissions = { preset, approvalMode: 'auto-approve' } as const
+    for (const goal of ['读取 D:/inputs/report.xlsx，保存到本次工作目录。', '从 D:/inputs/report.xlsx 读取后生成摘要。',
+      'List D:/inputs', 'Read from D:/inputs/report.xlsx']) {
+      assert.equal(requestsRestrictedWindowsSchedulePath(permissions, goal), false, goal)
+    }
+    for (const goal of ['读取 D:/inputs/report.xlsx，保存到 D:/outside/report.xlsx。',
+      '从 D:/inputs/report.xlsx 读取后保存到 D:/outside/report.xlsx。', '从 D:/inputs/report.xlsx 读取后删除原件。']) {
+      assert.equal(requestsRestrictedWindowsSchedulePath(permissions, goal), true, goal)
+    }
   }
 })
 
