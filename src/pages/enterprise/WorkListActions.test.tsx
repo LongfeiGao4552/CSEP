@@ -82,7 +82,8 @@ function mount(overrides: Partial<Props> = {}, writeText: (text: string) => Prom
   }, loaded.exports, loaded)
   const Component = (loaded.exports as { WorkListActions: typeof WorkListActions }).WorkListActions
   const props: Props = { works: [work], request: { workId: 'a', x: 1000, y: 750, trigger }, busy: false,
-    onDismiss: () => { props.request = null }, onRename: async () => true, onPin: async () => true, onRetry: async () => {}, onDelete: async () => true, onSchedule: () => {}, ...overrides }
+    onDismiss: () => { props.request = null }, onRename: async () => true, onPin: async () => true, onRetry: async () => {},
+    onStop: async () => true, onDelete: async () => true, onSchedule: () => {}, ...overrides }
   let elements: Element[] = []
   const find = (predicate: (element: Element) => boolean): Element => { const element = elements.find(predicate); assert.ok(element); return element }
   function render() {
@@ -160,7 +161,7 @@ test('menu enables scheduling for confirmed arrangements and targets the origina
   const calls: string[] = []
   const ui = mount({ onRetry: async id => { calls.push(id) } })
   try {
-    assert.deepEqual(ui.menuLabels(), ['置顶', '重命名', '重新执行', '加入定时任务', '删除'])
+    assert.deepEqual(ui.menuLabels(), ['置顶', '重命名', '重新执行', '加入定时任务', '停止任务', '删除'])
     assert.equal(ui.find(e => e.type === 'button' && React.Children.toArray(e.props.children as React.ReactNode).includes('重新执行')).props.disabled, false)
     assert.equal(ui.find(e => e.type === 'button' && React.Children.toArray(e.props.children as React.ReactNode).includes('加入定时任务')).props.disabled, false)
     ui.click('重新执行'); await tick()
@@ -174,7 +175,29 @@ test('menu enables scheduling for confirmed arrangements and targets the origina
 
 test('conversation menu omits retry and scheduling', () => {
   const ui = mount({ works: [{ ...work, kind: 'conversation', workType: { state: 'resolved', kind: 'conversation' } }] })
-  try { assert.deepEqual(ui.menuLabels(), ['置顶', '重命名', '删除']) } finally { ui.cleanup() }
+  try { assert.deepEqual(ui.menuLabels(), ['置顶', '重命名', '停止任务', '删除']) } finally { ui.cleanup() }
+})
+
+test('stop dismisses the menu and delegates to the active execution without selecting its row', () => {
+  const calls: unknown[][] = []
+  const ui = mount({ works: [{ ...work, isActive: true, status: 'running' }], stopTargetId: 'execution-b',
+    onStop: async (...args) => { calls.push(args); return true } })
+  try {
+    ui.click('停止任务')
+    assert.deepEqual(calls, [['execution-b', '用户终止了这项工作']])
+    assert.equal(ui.props.request, null)
+    assert.equal(ui.doc.activeElement, ui.trigger)
+  } finally { ui.cleanup() }
+})
+
+test('stop is disabled without an active execution or while the workspace is busy', () => {
+  for (const overrides of [{}, { busy: true, stopTargetId: 'execution-b' }]) {
+    const ui = mount(overrides)
+    try {
+      const stop = ui.find(e => e.props.role === 'menuitem' && React.Children.toArray(e.props.children as React.ReactNode).includes('停止任务'))
+      assert.equal(stop.props.disabled, true)
+    } finally { ui.cleanup() }
+  }
 })
 
 test('retry is disabled while the workspace is busy or the work is active', () => {
