@@ -4,7 +4,7 @@ import { hasScheduledFullFileAccess } from './scheduled-tasks'
 export const scheduledTaskGroups = ['enabled', 'disabled', 'history'] as const
 export type ScheduledTaskGroup = typeof scheduledTaskGroups[number]
 export const scheduledTaskGroupLabels = { disabled: '已暂停', enabled: '已启用', history: '历史记录' } satisfies Record<ScheduledTaskGroup, string>
-export const scheduledTaskStateLabels = { paused: '已暂停', enabled: '已启用', ended: '已结束', deleted: '已删除' } as const
+export const scheduledTaskStateLabels = { paused: '已暂停', enabled: '已启用', ended: '已暂停', deleted: '已删除' } as const
 export type ScheduledTaskState =
   | { group: 'disabled'; state: 'paused' }
   | { group: 'enabled'; state: 'enabled' }
