@@ -1055,4 +1055,39 @@ describe('VirtualDesktopManager', () => {
     await manager.command({ action: 'configure', config: { enabled: false } })
     assert.deepEqual(stopFlags, [true, true, false])
   })
+
+  it('refreshes native 1280x800 preview on takeover after standard 1024x640 AI screenshots so takeover never returns a stale desktop frame', async () => {
+    const settings = createFakeSettings({ enabled: true })
+    let frameIndex = 0
+    const { driver } = createFakeDriver()
+    driver.captureFrame = async (_signal, options) => {
+      frameIndex++
+      const width = options?.targetWidth ?? 1280
+      const height = options?.targetHeight ?? 800
+      return {
+        width,
+        height,
+        mimeType: 'image/jpeg',
+        data: Buffer.from(`frame-${frameIndex}-${width}x${height}`).toString('base64'),
+        capturedAt: Date.now() + frameIndex,
+      }
+    }
+
+    const manager = new VirtualDesktopManager({ driver, settings, settleAfterActionMs: 0 })
+    const abort = new AbortController()
+    const agent = await manager.acquireAgent('task-fresh-frame', abort.signal)
+    assert.ok(agent)
+
+    // Initial native preview frame (1280x800), followed by a standard AI screenshot (1024x640).
+    const initialHigh = await agent.screenshot(undefined, { detail: 'high' })
+    const standardShot = await agent.screenshot(undefined, { detail: 'standard' })
+    assert.equal(standardShot.frame.width, 1024)
+    assert.equal(standardShot.frame.height, 640)
+
+    const takeoverRes = await manager.command({ action: 'takeover' })
+    assert.equal(takeoverRes.frame?.width, 1280)
+    assert.equal(takeoverRes.frame?.height, 800)
+    assert.notEqual(takeoverRes.frame?.data, initialHigh.frame.data)
+    await manager.stopAll()
+  })
 })

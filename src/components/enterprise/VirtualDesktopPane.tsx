@@ -148,6 +148,7 @@ export function useVirtualDesktop(taskId?: string) {
     busy,
     error,
     hasActiveSession,
+    streamActive,
     waiting: Boolean(isSessionOwner && (state?.status === 'handoff' || state?.status === 'auth_required')),
     setStreamActive,
     markInteractiveBurst,
@@ -416,13 +417,15 @@ function useVirtualDesktopSplit(expanded: boolean) {
 }
 
 export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: PanelProps) {
-  const { state, frame, expanded, busy, error, command, markInteractiveBurst, setStreamActive } = desktop
+  const { state, frame, expanded, busy, error, command, markInteractiveBurst, streamActive, setStreamActive } = desktop
   const split = useVirtualDesktopSplit(expanded)
   const panelId = useId()
   const [stopping, setStopping] = useState(false)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
+  const streamActiveRef = useRef(streamActive)
+  streamActiveRef.current = streamActive
   const pressedButtonsRef = useRef<Set<'left' | 'middle' | 'right'>>(new Set())
   const lastPointRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null)
@@ -487,8 +490,19 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
 
     let disposed = false
     let reconnectTimer = 0
+    let stallTimer = 0
     let decoding = false
     let latestPending: { width: number; height: number; blob: Blob } | null = null
+
+    const armStallWatchdog = () => {
+      window.clearTimeout(stallTimer)
+      stallTimer = window.setTimeout(() => {
+        if (!disposed) {
+          streamActiveRef.current = false
+          setStreamActive(false)
+        }
+      }, 3500)
+    }
 
     const paintBlob = (next: { width: number; height: number; blob: Blob }) => {
       if (decoding) {
@@ -573,8 +587,10 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
         const fw = view.getUint32(0, false)
         const fh = view.getUint32(4, false)
         if (fw === 0 || fh === 0) return
-        // Only suppress IPC fallback polling after real binary frames are actively flowing.
+        // Only suppress IPC fallback polling while live binary frames are actively flowing.
+        streamActiveRef.current = true
         setStreamActive(true)
+        armStallWatchdog()
         const blob = new Blob([event.data.slice(8)], { type: 'image/jpeg' })
         paintBlob({ width: fw, height: fh, blob })
       }
@@ -583,6 +599,8 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
       }
       ws.onclose = () => {
         if (wsRef.current === ws) wsRef.current = null
+        window.clearTimeout(stallTimer)
+        streamActiveRef.current = false
         setStreamActive(false)
         if (!disposed) {
           reconnectTimer = window.setTimeout(connect, 600)
@@ -594,6 +612,8 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
     return () => {
       disposed = true
       window.clearTimeout(reconnectTimer)
+      window.clearTimeout(stallTimer)
+      streamActiveRef.current = false
       setStreamActive(false)
       const ws = wsRef.current
       wsRef.current = null
@@ -604,12 +624,13 @@ export function VirtualDesktopPanel({ taskId, desktop, onStopTask, onClosed }: P
   }, [connected, setStreamActive, streamToken, streamUrl])
 
   // Fallback double-buffered Image decode -> canvas draw when frames arrive over IPC.
+  // Never let a stale IPC frame overwrite an actively streaming WebSocket canvas.
   useEffect(() => {
-    if (!frame?.data) return
+    if (!frame?.data || streamActiveRef.current) return
     let cancelled = false
     const img = new Image()
     img.onload = () => {
-      if (cancelled) return
+      if (cancelled || streamActiveRef.current) return
       const canvas = canvasRef.current
       if (!canvas) return
       if (canvas.width !== frame.width || canvas.height !== frame.height) {

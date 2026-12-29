@@ -98,6 +98,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   private awaitingSystemElevation = false
   private frameSequence = 0
   private lastFrame: VirtualDesktopFrame | null = null
+  private lastFrameStale = false
   private connected = false
   private starting: Promise<void> | null = null
   private pauseBarrier: PauseBarrier | null = null
@@ -105,6 +106,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   private activeTurnAbort: AbortController | null = null
   private sessionGeneration = 0
   private opChain: Promise<unknown> = Promise.resolve()
+  private opInFlight = 0
   private previewCaptureInFlight = false
   private streamServer: LocalVirtualDesktopStreamServer | null = null
   private driverStreamActive = false
@@ -161,7 +163,15 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
   }
 
   private enqueueOp<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.opChain.then(work, work)
+    this.opInFlight++
+    const run = async (): Promise<T> => {
+      try {
+        return await work()
+      } finally {
+        this.opInFlight = Math.max(0, this.opInFlight - 1)
+      }
+    }
+    const next = this.opChain.then(run, run)
     this.opChain = next.then(() => undefined, () => undefined)
     return next
   }
@@ -302,7 +312,13 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         this.status = 'takeover'
         this.currentActivity = '人工接管中'
         this.errorMessage = null
-        return { state: this.notify(), frame: this.lastFrame }
+        this.notify()
+        const frame = this.streamServer?.hasActiveIngest
+          ? null
+          : this.lastFrameStale
+            ? (this.opInFlight === 0 ? await this.refreshFrame().catch(() => this.lastFrame) : null)
+            : this.lastFrame
+        return { state: this.buildState(), frame }
       }
 
       case 'resume': {
@@ -315,7 +331,8 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
           barrier?.resolve(true)
           this.notify()
         }
-        return { state: this.buildState(), frame: this.lastFrame }
+        const frame = this.streamServer?.hasActiveIngest || this.lastFrameStale ? null : this.lastFrame
+        return { state: this.buildState(), frame }
       }
 
       case 'cancelHandoff': {
@@ -532,6 +549,10 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
         opSignal.throwIfAborted()
         this.claimTask(taskId, turnAbort)
         await this.ensureConnected(taskId, opSignal)
+        opSignal.throwIfAborted()
+        if (!this.streamServer?.hasActiveIngest) {
+          await this.refreshFrame(opSignal).catch(() => undefined)
+        }
         opSignal.throwIfAborted()
         const safeReason = redactText(reason.trim() || '请人工完成登录、验证或敏感确认。', 360)
         if (!this.pauseBarrier) this.pauseBarrier = createBarrier()
@@ -813,9 +834,12 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     const isNativeFullFrame = !options?.crop && frame.width === this.width && frame.height === this.height
     if (isNativeFullFrame) {
       this.lastFrame = frame
-      if (!this.driverStreamActive && this.streamServer && frame.mimeType === 'image/jpeg' && frame.data) {
+      this.lastFrameStale = false
+      if (this.streamServer && !this.streamServer.hasActiveIngest && frame.mimeType === 'image/jpeg' && frame.data) {
         this.streamServer.pushFrame(frame.width, frame.height, Buffer.from(frame.data, 'base64'))
       }
+    } else {
+      this.lastFrameStale = true
     }
     return { unchanged: false, frame }
   }
@@ -1111,6 +1135,7 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
     }
     this.connected = false
     this.lastFrame = null
+    this.lastFrameStale = false
     this.lastNativeUiSnapshot = null
     this.activeCoordWidth = this.width
     this.activeCoordHeight = this.height
@@ -1142,6 +1167,17 @@ export class VirtualDesktopManager implements VirtualDesktopRuntimePort {
       onClientsChanged: count => {
         if (count > 0) this.startDriverStream()
         else this.stopDriverStream()
+      },
+      onIngestClosed: () => {
+        if (!this.driverStreamActive) return
+        this.driverStreamActive = false
+        if (this.connected && this.streamServer === server && server.clientCount > 0) {
+          setTimeout(() => {
+            if (this.connected && this.streamServer === server && server.clientCount > 0 && !this.driverStreamActive) {
+              this.startDriverStream()
+            }
+          }, 300)
+        }
       },
     })
     try {

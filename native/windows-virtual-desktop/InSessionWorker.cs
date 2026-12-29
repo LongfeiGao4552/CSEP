@@ -1329,12 +1329,15 @@ namespace CsepVirtualDesktop
         private static void RunFrameStreamLoop(int generation, int port, string streamToken, int fps, long quality, int targetW, int targetH)
         {
             int intervalMs = Math.Max(16, 1000 / Math.Max(1, fps));
+            const int keyframeIntervalMs = 1500;
             var header = new byte[8];
             var sw = new Stopwatch();
+            var keyframeSw = new Stopwatch();
 
             using (var scratch = new CaptureScratch())
             {
-                for (int connectAttempt = 0; connectAttempt < 4 && !_shuttingDown && generation == _streamGeneration; connectAttempt++)
+                int connectAttempt = 0;
+                while (!_shuttingDown && generation == _streamGeneration)
                 {
                     TcpClient tcp = null;
                     string lastHash = null;
@@ -1344,6 +1347,7 @@ namespace CsepVirtualDesktop
                         tcp.NoDelay = true;
                         tcp.SendBufferSize = 256 * 1024;
                         tcp.Connect("127.0.0.1", port);
+                        connectAttempt = 0;
                         lock (StreamControlLock)
                         {
                             if (_shuttingDown || generation != _streamGeneration)
@@ -1358,6 +1362,7 @@ namespace CsepVirtualDesktop
                         byte[] authBytes = Encoding.UTF8.GetBytes(streamToken + "\n");
                         net.Write(authBytes, 0, authBytes.Length);
                         net.Flush();
+                        keyframeSw.Restart();
 
                         while (!_shuttingDown && generation == _streamGeneration)
                         {
@@ -1370,12 +1375,14 @@ namespace CsepVirtualDesktop
                                 var bounds = GetPrimaryBounds();
                                 Bitmap frame = CaptureToBitmap(scratch, bounds, targetW, targetH);
                                 string hash = ComputeFastBitmapHash(frame, scratch);
-                                if (!string.Equals(hash, lastHash, StringComparison.Ordinal))
+                                bool keyframeDue = lastHash == null || keyframeSw.ElapsedMilliseconds >= keyframeIntervalMs;
+                                if (keyframeDue || !string.Equals(hash, lastHash, StringComparison.Ordinal))
                                 {
                                     lastHash = hash;
                                     jpegLen = EncodeJpegIntoStream(frame, quality, scratch.JpegStream);
                                     fw = frame.Width;
                                     fh = frame.Height;
+                                    keyframeSw.Restart();
                                 }
                             }
                             catch
@@ -1414,10 +1421,11 @@ namespace CsepVirtualDesktop
                     }
                     catch
                     {
-                        // Retry briefly if the loopback ingest server closed transiently; exit once stream stops.
-                        if (!_shuttingDown && generation == _streamGeneration && connectAttempt < 3)
+                        // Retry with bounded backoff if the loopback ingest server closed transiently; exit once stream stops.
+                        connectAttempt++;
+                        if (!_shuttingDown && generation == _streamGeneration)
                         {
-                            Thread.Sleep(250);
+                            Thread.Sleep(Math.Min(1000, 200 * connectAttempt));
                         }
                     }
                     finally
