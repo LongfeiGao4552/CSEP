@@ -2,7 +2,7 @@
 
 import {
   AlertTriangle, CheckCircle2, ChevronDown, Cloud, Copy, ExternalLink, FileOutput, History, Inbox, Info, LoaderCircle, MessageCircle,
-  Monitor, PanelRight, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
+  Monitor, PanelRight, PanelRightOpen, RotateCcw, Sparkles, StopCircle, Trash2, X, XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Empty, StepStateChip } from '../../components/enterprise/atoms';
@@ -270,10 +270,12 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
       </span>
     ),
   };
+  const pinScheduledToolbar = !isConversation && !!origin && canDiscussResult;
+  const scheduledActions = origin && <ScheduledFollowupSource source={{ ...origin, taskId: work.id }}
+    workspace={workspace} schedule={schedule} showIdentity={false} />;
   const transcript = !isConversation && <ArrangementTranscript work={displayWork} employees={workspace.employees} scopeKey={workspace.attachmentScopeKey}
-    scheduledStatus={scheduledStatus} onScheduledHistory={scheduledIssue || canDiscussResult ? undefined : openScheduledHistory}
-    scheduledActions={canDiscussResult && origin && <ScheduledFollowupSource source={{ ...origin, taskId: work.id }}
-      workspace={workspace} schedule={schedule} showIdentity={false} />}
+    scheduledStatus={scheduledStatus} scheduledActions={pinScheduledToolbar ? undefined : scheduledActions}
+    showToolbar={!pinScheduledToolbar}
     embedded={(!origin && !work.isActive) || canDiscussResult} busy={workspace.busy} onStop={workspace.stopWork} onResults={() => openInspector('results')} />;
   const runRecord = <div className="ent-scheduled-run-record">{transcript}</div>;
   const showRunHistory = Boolean(origin && !isConversation);
@@ -319,7 +321,7 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
           <IconHint label="使用技能" side="bottom"><button type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="查看使用技能" aria-haspopup="dialog" aria-controls={`work-inspector-${work.id}`} aria-expanded={panel === 'skills'} onClick={() => openInspector('skills')}><Sparkles size={16} aria-hidden /></button></IconHint>
           {showRunHistory && <IconHint label={historyOpen ? '收起定时任务详情' : '查看定时任务详情'} side="bottom">
             <button ref={historyToggle} type="button" className="ent-icon-btn ent-wk-inspector-trigger" aria-label="定时任务详情"
-              aria-controls={historyId} aria-expanded={historyOpen} onClick={() => setHistoryOpen(open => !open)}><History size={16} aria-hidden /></button>
+              aria-controls={historyId} aria-expanded={historyOpen} onClick={() => setHistoryOpen(open => !open)}><PanelRightOpen size={16} aria-hidden /></button>
           </IconHint>}
         </div>
       </div>
@@ -359,6 +361,10 @@ function Detail({ work, workspace }: { work: WorkItem; workspace: EnterpriseWork
       <div className={`ent-wk-detail${runHistoryVisible ? ' ent-wk-detail-with-run-history' : ''}`}>
         {/* 主轴：两种工作类型都以内容为主体，内部滚动 */}
         <div className="ent-wk-detail-main" hidden={(browserOpen && browser.expanded) || (virtualDesktopOpen && virtualDesktop.expanded)}>
+          {pinScheduledToolbar && <div className="ent-transcript-toolbar">
+            <div className="ent-transcript-running"><span role="status">{scheduledStatus}</span></div>
+            {scheduledActions}
+          </div>}
           {!origin && !work.fromWechat && <NeedsYou work={work} workspace={workspace} mediaRetryState={isConversation ? mediaSummary.retryState : 'clear'} conversationSkipped={conversationSkipped} conversationSwitching={isConversation && conversationSwitching} onViewResults={() => openInspector('results')} />}
           {!origin && !isConversation && <InlineFileApproval taskId={work.id} />}
           {!origin && !isConversation && <VirtualDesktopAuthCard taskId={work.id} desktop={virtualDesktop} />}

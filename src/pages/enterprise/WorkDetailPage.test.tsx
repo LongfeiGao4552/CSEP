@@ -750,6 +750,9 @@ describe('WorkDetailPage media entry', () => {
       ] };
       const activeHtml = renderDetail({ ...scheduledWork, status: 'running', isActive: true });
       assert.match(activeHtml, /data-work-status="running"/);
+      assert.equal((activeHtml.match(/lucide-history/g) ?? []).length, 1);
+      assert.match(activeHtml, /aria-label="定时任务详情" aria-controls="work-run-history-work-media" aria-expanded="false"><svg[^>]*lucide-panel-right-open/);
+      assert.match(activeHtml, /aria-label="查看本次执行记录"[^>]*><svg[^>]*lucide-history/);
       assert.doesNotMatch(activeHtml, /操作执行记录|钉钉操作|定时执行异常|aria-label="(?:工作对话|编排会话)"/);
       const settlingHtml = renderDetail(scheduledWork);
       assert.match(settlingHtml, /正在结束任务/);

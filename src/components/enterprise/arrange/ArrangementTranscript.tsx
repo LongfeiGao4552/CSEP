@@ -19,8 +19,8 @@ interface Props {
   onStop: (id: string, reason: string) => Promise<boolean>
   onResults: () => void
   scheduledStatus?: string
-  onScheduledHistory?: () => void
   scheduledActions?: ReactNode
+  showToolbar?: boolean
   embedded?: boolean
   onExportDiagnostic?: ElectronAPI['exportWorkDiagnostic']
 }
@@ -33,7 +33,7 @@ export function ArrangementTranscript(props: Props) {
     onExportDiagnostic={window.electronAPI?.exportWorkDiagnostic} loading={transcript.loading} error={transcript.error} onReload={transcript.reload} />
 }
 
-export function ArrangementTranscriptView({ work, employees, nodes, loading = false, error = null, onReload, onStop, onResults, scheduledStatus, onScheduledHistory, scheduledActions, embedded = false, onExportDiagnostic, busy }: Omit<Props, 'scopeKey'> & {
+export function ArrangementTranscriptView({ work, employees, nodes, loading = false, error = null, onReload, onStop, onResults, scheduledStatus, scheduledActions, showToolbar = true, embedded = false, onExportDiagnostic, busy }: Omit<Props, 'scopeKey'> & {
   nodes: NodeTranscript[]; loading?: boolean; error?: string | null; onReload?: () => void
 }) {
   const body = useRef<HTMLDivElement>(null)
@@ -50,17 +50,16 @@ export function ArrangementTranscriptView({ work, employees, nodes, loading = fa
     body.current?.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(nodeId)}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
   }
   return <section className={`ent-arrangement-transcript${embedded ? ' embedded' : ''}`} aria-label="编排执行过程">
-    <div className="ent-transcript-toolbar">
+    {showToolbar && <div className="ent-transcript-toolbar">
       <div className="ent-transcript-running" aria-label="正在执行的节点">
         {work.scheduledOrigin && !work.isActive ? <span>{scheduledStatus ?? '正在结束任务'}</span>
           : active.length ? <><LoaderCircle size={14} className="ent-spin" aria-hidden /><span>正在执行</span>
           {active.map(node => <button type="button" key={node.step.id} onClick={() => jump(node.step.id)}>{node.step.title}</button>)}</>
           : <span>{scheduledStatus ?? (work.status === 'completed' ? '全部工作已完成' : work.status === 'paused' ? '工作已终止' : work.status === 'failed' ? '工作已中断' : work.isActive ? '正在完成本次执行' : '等待执行')}</span>}
       </div>
-      {onScheduledHistory && !work.isActive && <button type="button" className="ent-btn sm ghost" onClick={onScheduledHistory}>查看执行记录</button>}
       {scheduledActions}
       {work.isActive ? <button type="button" className="ent-btn sm ghost" disabled={busy} onClick={() => { void onStop(work.id, '用户终止了这项工作') }}><StopCircle size={14} aria-hidden />终止</button> : null}
-    </div>
+    </div>}
     <div className="ent-transcript-body" ref={body} onScroll={embedded ? undefined : () => {
       const el = body.current
       if (!el) return
