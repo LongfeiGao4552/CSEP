@@ -223,7 +223,7 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
               }
               for (const [column, cells] of groupPrivacyColumns(evidence)) {
                 const samples = samplePrivacyColumn(cells)
-                if (samples.length < 12) continue
+                if (!samples.length) continue
                 columnSamples.set(column, samples)
                 for (const sample of samples) if (!sample.business) addCandidate(sample.source, 1)
               }
@@ -241,7 +241,7 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
             }
             for (const [column, cells] of groupPrivacyColumns(textEvidence)) {
               const samples = samplePrivacyColumn(cells)
-              if (samples.length >= 12) columnSamples.set(column, samples)
+              if (samples.length) columnSamples.set(column, samples)
             }
             if (targets.length) {
               const key = leafKey(leaf)

@@ -187,9 +187,11 @@ test('shares source-anchored scan context across CSV attachments and paged resul
         try {
           const wire = JSON.stringify(plan.payload)
           assert.ok(!wire.includes(name) && !wire.includes(privateNeighbor) && !wire.includes('privacyScanBlocks'))
-          const alias = [...wire.matchAll(tokenPattern)].find(match => match[1] === 'PERSON')?.[0]
-          assert.ok(alias)
-          assert.equal(plan.restore?.restoreText(alias), name)
+          const aliases = [...new Set([...wire.matchAll(tokenPattern)].filter(match => match[1] === 'PERSON').map(match => match[0]))]
+          assert.ok(aliases.length)
+          // 小样本列也会按比例推断：同列的「甲乙」一并替换，还原必须回到各单元格原值。
+          for (const alias of aliases) assert.ok(['林小禾', '甲乙'].includes(plan.restore?.restoreText(alias) ?? ''))
+          assert.ok(aliases.some(alias => plan.restore?.restoreText(alias) === name))
         } finally { plan.restore?.dispose() }
       }
     }
@@ -201,16 +203,18 @@ test('uses the configured column threshold across attachment, paged workbook, JS
   const uninstall = installClientPrivacy(dir, () => {})
   const signal = new AbortController().signal
   const names = '林小禾 沈云舟 白沐 许知遥 周沐辰 顾安宁 陈洛 江宁 袁小雨 夏朝阳 赵子昂 梁书言 程一诺 韩见秋 唐清 和雨 苏行 宁夕'.split(' ')
-  const later = names.slice(8)
-  const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => names.slice(0, 8).flatMap(name => {
+  const direct = names.slice(0, 3)
+  const small = names.slice(0, 8)
+  const later = small.slice(direct.length)
+  const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => direct.flatMap(name => {
     const at = text.indexOf(name)
     return at < 0 ? [] : [[at, at + name.length, 'person']]
   }))
-  const bytes = Buffer.from(['经办,事项', ...names.map(name => `${name},采购`)].join('\n'))
+  const bytes = Buffer.from(['经办,事项', ...small.map(name => `${name},采购`)].join('\n'))
   const extract = await extractAttachment('text/csv', bytes)
   const file = { attachmentId: 'fixture', sha256: 'fixture', displayName: 'fixture.csv', mediaType: 'text/csv', byteLength: bytes.length,
     extractionStatus: extract.status, extractedText: extract.text, privacyFields: extract.privacyFields, privacyScanRanges: extract.privacyScanRanges }
-  const sheets = await queryXlsx(bytes, { operation: 'xlsx_read_range', sheet: 'Sheet1', range: 'A10:A19' }, 'csv')
+  const sheets = await queryXlsx(bytes, { operation: 'xlsx_read_range', sheet: 'Sheet1', range: 'A5:A9' }, 'csv')
   const { privacyFields, privacyScanBlocks, ...page } = sheets
   const id = 'column_test'
   const run = async (output: string, native = false) => {
@@ -234,19 +238,23 @@ test('uses the configured column threshold across attachment, paged workbook, JS
       const draft = await privacy.draft(file)
       assert.ok('text' in draft && draft.text)
       const fromPage = await run(JSON.stringify(page), true)
-      for (const name of names.slice(0, 8)) assert.ok(!fromPage.includes(name))
-      for (const output of [draft.text, fromPage, await run(wrap(names)),
-        await run(JSON.stringify({ columns: ['经办'], rows: names.map(name => [name]) })),
-        await run(JSON.stringify({ rows: names.map(name => ({ 经办: name })) }))]) {
+      for (const name of direct) assert.ok(!fromPage.includes(name))
+      for (const output of [draft.text, fromPage, await run(wrap(small)),
+        await run(JSON.stringify({ columns: ['经办'], rows: small.map(name => [name]) })),
+        await run(JSON.stringify({ rows: small.map(name => ({ 经办: name })) }))]) {
         for (const name of later) assert.equal(output.includes(name), threshold !== 0.35)
       }
       assert.ok(!draft.text.includes(names[0])) // Disabling supplementation keeps direct NER hits.
     }
     await setClientPrivacySettings({ columnThreshold: 0.35 })
-    const mixed = await run(wrap([...names.slice(0, -1), '某某有限公司']))
+    const mixed = await run(wrap([...small.slice(0, -1), '某某有限公司']))
     assert.ok(mixed.includes('某某有限公司') && mixed.includes(later[0]) && !mixed.includes(names[0]))
-    const few = await run(wrap([...names.slice(0, 3), ...Array<string>(20).fill(names[3]), later[0]]))
-    assert.ok(few.includes(later[0]) && !few.includes(names[0]))
+    const belowThreshold = await run(wrap([...small, names[8], ...Array<string>(20).fill(names[0])]))
+    assert.ok(belowThreshold.includes(later[0]) && !belowThreshold.includes(names[0])) // 3 of 9 distinct values.
+    const tiny = await run(wrap([names[0], later[0]]))
+    assert.ok(!tiny.includes(names[0]) && !tiny.includes(later[0])) // 1 of 2 is enough at 35%.
+    await setClientPrivacySettings({ columnThreshold: 0.65 })
+    assert.ok(!(await run(wrap([...direct, later[0]]))).includes(later[0])) // 3 of 4 is enough at 65%.
     await setClientPrivacySettings({ nerEnabled: false })
     assert.equal(await run(wrap(names)), wrap(names))
   } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }

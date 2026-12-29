@@ -115,7 +115,7 @@ function sheetColumnContext(sheet: SpreadsheetSheet, targets: readonly Target[])
   const eligible = new Set<string>(), sampleOffsets = new Set<number>()
   for (const [column, cells] of columns) {
     const sample = samplePrivacyColumn(cells)
-    if (sample.length < 12) continue
+    if (!sample.length) continue
     eligible.add(column)
     for (const cell of sample) sampleOffsets.add(cell.sourceStart)
   }

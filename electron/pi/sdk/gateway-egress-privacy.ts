@@ -852,7 +852,7 @@ type ColumnEvidenceCell = { value: string; field?: string; source: string; start
 /** Whole-value votes use real detector spans, never the inferred replacements. */
 export function inferPrivacyColumnKind(cells: readonly ColumnEvidenceCell[], threshold: number,
   enabled: readonly Kind[], spans: (source: string) => readonly SmartSpan[] | undefined): Kind | undefined {
-  if (threshold >= 1 || cells.length < 12 || cells.some(cell => cell.field && isPrivacyBusinessField(cell.field))) return;
+  if (threshold >= 1 || !cells.length || cells.some(cell => cell.field && isPrivacyBusinessField(cell.field))) return;
   const votes = new Map<Kind, number>();
   for (const cell of cells) {
     const declared = columnPrivacyKind(cell.field);
@@ -867,7 +867,7 @@ export function inferPrivacyColumnKind(cells: readonly ColumnEvidenceCell[], thr
   }
   if (votes.size !== 1) return;
   const [kind, count] = votes.entries().next().value!;
-  if (count < 8 || count / cells.length < threshold || !enabled.includes(kind)) return;
+  if (count / cells.length < threshold || !enabled.includes(kind)) return;
   // A run of identifier-shaped numbers is not proof of phone/account semantics.
   if (kind !== 'person' && kind !== 'email' && !cells.some(cell => columnPrivacyKind(cell.field) === kind)) return;
   if (cells.some(cell => !compatiblePrivacyColumnValue(kind, cell.value) ||

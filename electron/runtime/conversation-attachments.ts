@@ -129,7 +129,7 @@ export function createConversationAttachmentPrivacy(
               }
               if (threshold < 1 && !nerIncomplete && attachmentSpreadsheetFormat(item)) {
                 const columns = groupPrivacyColumns(records.flatMap(record => record.targets.map(cell => ({ ...cell, source: record.text }))))
-                const evidence = [...columns.values()].map(samplePrivacyColumn).filter(cells => cells.length >= 12)
+                const evidence = [...columns.values()].map(samplePrivacyColumn).filter(cells => cells.length > 0)
                 const hits = new Map<string, typeof spans>()
                 for (const cells of evidence) for (const cell of cells) {
                   if (isPrivacyBusinessField(cell.field) || hits.has(cell.source)) continue
