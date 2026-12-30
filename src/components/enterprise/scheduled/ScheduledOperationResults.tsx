@@ -6,6 +6,7 @@ import { TERMINAL_RUNS } from '../../../features/enterprise/scheduled-task-model
 const reasons: Record<NonNullable<ScheduledOperation['reason']>, string> = {
   'not-attempted': '没有提交记录',
   'scope-unverified': '无法核实任务要求的操作范围',
+  'condition-not-met': '未核实触发条件及接收目标',
   cancelled: '任务已停止或执行资格已变化',
   'connection-unavailable': '定时任务绑定的连接不可用',
   'target-unverified': '未能核实目标或参数',
@@ -30,7 +31,7 @@ function visibleReceipt(operation: ScheduledOperation) {
 }
 
 function hasUsefulSuccessDetails(operation: ScheduledOperation) {
-  return !!(operation.target?.trim() || operation.delivery || visibleReceipt(operation) || operation.dingTalkAction || operation.tool === 'scheduled_file_publish' ||
+  return !!(operation.mcpLabel || operation.target?.trim() || operation.delivery || visibleReceipt(operation) || operation.dingTalkAction || operation.tool === 'scheduled_file_publish' ||
     (operation.tool.startsWith('mcp__playwright__browser_') && scheduledOperationName(operation) !== '外部操作'))
 }
 
@@ -40,15 +41,18 @@ function OperationRow({ operation, position, outcome, active }: ReturnType<typeo
   const status = {
     submitting: active ? '正在执行' : '结果待核实',
     succeeded: outcome === 'submitted' ? '已提交'
+      : operation.mcpQueryId ? '查询成功' : operation.mcpLabel && outcome === 'confirmed' ? '业务结果已确认'
       : operation.tool === 'scheduled_file_publish' ? '已交付' : operation.tool.startsWith('mcp__playwright__browser_') ? '网页动作已执行' : '执行成功',
     failed: '执行失败', unknown: '结果待核实', 'not-executed': '未执行',
   }[operation.status]
+  const reason = operation.mcpLabel && operation.reason === 'authentication-required' ? '自定义 MCP 连接需要重新授权'
+    : operation.reason ? reasons[operation.reason] : undefined
   return <li value={position}>
     <strong>{scheduledOperationName(operation)}
       {target ? <> · <bdi>{target}</bdi></> : null} · <span className={`ent-sch-operation-status is-${operation.status}`}>{status}</span></strong>
     {!operation.dingTalkAction && operation.tool === 'dingtalk_execute' ? <small>未记录具体钉钉动作</small> : null}
     {operation.browserHttpStatus ? <small>网页访问失败（HTTP {operation.browserHttpStatus}）</small>
-      : operation.reason ? <small>{reasons[operation.reason]}</small> : null}
+      : reason ? <small>{reason}</small> : null}
     {receipt ? <small>回执：<code className="ent-sch-path">{receipt}</code></small> : null}
   </li>
 }

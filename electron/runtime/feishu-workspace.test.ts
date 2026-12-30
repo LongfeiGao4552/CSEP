@@ -7,12 +7,21 @@ import { ConnectorStore } from '../data/connector-store'
 import { ConnectorProcessDirectories } from '../data/connector-process-directories'
 import type { TaskOwnerScope } from '../data/scope-path'
 import { FeishuWorkspaceRuntime } from './feishu-workspace'
-import { feishuSchemaArgs, runFeishu, validateFeishuArgs, type FeishuRunner } from './feishu-command'
+import { feishuSchemaArgs, runFeishu, validateFeishuArgs, scheduledFeishuQueryAction, type FeishuRunner } from './feishu-command'
 import { FeishuAuthorizationExpired, type FeishuToken } from './feishu-oauth'
 
 const owner = { enterpriseId: 'e', memberId: 'a' }
 const other = { enterpriseId: 'e', memberId: 'b' }
 const token = (): FeishuToken => ({ accessToken: 'private-user-token', refreshToken: 'private-refresh-token', expiresAt: Date.now() + 3600000, refreshExpiresAt: Date.now() + 86400000, scope: 'docs:document:read' })
+
+test('scheduled Feishu read classification uses exact documented query methods and flags', () => {
+  assert.equal(scheduledFeishuQueryAction(['calendar', '+agenda', '--start', '2026-12-22T00:00:00+08:00']), 'calendar +agenda')
+  assert.equal(scheduledFeishuQueryAction(['contact', '+search-user', '--query', 'name', '--as', 'user']), 'contact +search-user')
+  assert.equal(scheduledFeishuQueryAction(['im', '+chat-list', '--page-all']), 'im +chat-list')
+  assert.equal(scheduledFeishuQueryAction(['calendar', '+create']), undefined)
+  assert.equal(scheduledFeishuQueryAction(['im', '+chat-list', '--dry-run']), undefined)
+  assert.equal(scheduledFeishuQueryAction(['contact', '+get-user', '--as', 'bot']), undefined)
+})
 async function fixture(refresh?: () => Promise<FeishuToken>) {
   const base = process.env.CSEP_TEST_TEMP ?? tmpdir()
   await mkdir(base, { recursive: true })

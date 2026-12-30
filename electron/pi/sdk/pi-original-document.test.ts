@@ -10,6 +10,7 @@ import { externalResultReceiptSchema } from '../../../src/shared/result-files'
 import type { TaskReadView } from '../../../src/shared/types'
 import { selectedAttachmentOriginal } from '../../data/attachment-original'
 import { resolveConversationResult } from '../../data/conversation-result-file'
+import { bindConversationScriptBackend } from '../../runtime/conversation-script-runtime'
 import { runtimeAttachmentReadScope, runtimeFileToolPolicy } from '../../runtime/file-tool-policy'
 import { bundledPythonExecutable, PYTHON_FILE_LIMIT } from '../../runtime/python-runtime'
 import type { PiAgentSessionConfig } from './pi-agent-runtime'
@@ -94,6 +95,35 @@ test('workspace-edit needs one-time approval for an external original and denial
   assert.deepEqual(calls, [RUN_PYTHON_TOOL, ORIGINAL_DOCUMENT_REPLACE_TOOL])
   assert.deepEqual((await readdir(root)).sort(), ['original.xlsx', 'workspace'])
   assert.deepEqual(await readFile(original), packageFixture('xlsx'))
+})
+
+test('a missing native replacement preserves the script result without modifying the original', async t => {
+  const source = packageFixture('xlsx')
+  const { root, original, config } = await fixture(t, 'xlsx', source)
+  const approvals: string[] = []
+  config.authorizeTool = async ({ toolName }) => { approvals.push(toolName); return true }
+  config.registerWrittenFile = async () => assert.fail('an unsuccessful replacement must not be registered')
+  const execute = bindConversationScriptBackend({
+    async allocateActiveScriptStaging() { return { root: join(root, 'script-stage'), assertActive() {} } },
+  }, async (_engine, code, layout) => {
+    if (code === 'invalid-output') await mkdir(join(layout.outputs, request().replaceOriginal.name))
+    return { state: 'reaped', execution: { status: 'finished', exitCode: 0, stdout: 'script finished', stderr: '', truncated: false } }
+  }, 'python')({ policy: config.toolPolicy, signal: new AbortController().signal, assertCurrent() {} })!
+  const tool = pythonTool(config, '', execute)
+  const response = await invoke(tool, request())
+  assert.equal(response.details.scriptExportIssue, 'no-output')
+  assert.equal(response.details.toolOutcome?.state, 'failed')
+  const item = response.content[0]
+  assert.ok(item?.type === 'text')
+  const result = JSON.parse(item.text)
+  assert.equal(result.execution.exitCode, 0)
+  assert.equal(result.execution.stdout, 'script finished')
+  assert.equal(result.export.error.code, 'NO_OUTPUT')
+  assert.match(result.export.error.message, /outputs\/document\.xlsx/)
+  await assert.rejects(invoke(tool, { ...request(), code: 'invalid-output' }), /Unsupported Python file/)
+  assert.deepEqual(approvals, [RUN_PYTHON_TOOL, RUN_PYTHON_TOOL])
+  assert.deepEqual(await readFile(original), source)
+  assert.deepEqual(await readdir(config.workspaceDir), [])
 })
 
 test('full local replacement skips the file approval but validates and backs up the bound original', async t => {
@@ -208,7 +238,7 @@ test('a stale original identifier cannot be used to read or replace a document',
   const tool = pythonTool(config, '', async () => assert.fail('unexpected execution'))
   assert.ok(!('replaceOriginal' in tool.parameters.properties))
   await assert.rejects(invoke(tool, request()), /Reselect or drop the target original/)
-  await assert.rejects(invoke(tool, { purpose: 'Read attachment', code: 'pass', inputs: [{ path: alias, name: 'source.xlsx' }] }), /readOnlyPath/)
+  await assert.rejects(invoke(tool, { purpose: 'Read attachment', code: 'pass', inputs: [{ path: alias, name: 'source.xlsx' }] }), /existing local file permission/)
 })
 
 for (const extension of ['xlsx', 'docx', 'pptx', 'pdf'] as const) {

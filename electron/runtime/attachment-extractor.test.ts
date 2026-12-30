@@ -66,6 +66,44 @@ test('extracts actual PDF page text and distinguishes image-only input', async (
   assert.equal((await extractAttachment('image/png', new Uint8Array([1]))).status, 'not-required')
 })
 
+test('recovers aligned PDF table cells by page and keeps original text on ambiguous layouts', async () => {
+  const pdf = await PDFDocument.create()
+  const font = await pdf.embedFont(StandardFonts.Helvetica)
+  const put = (page: ReturnType<typeof pdf.addPage>, rows: string[][], y: number, drift = 0) => {
+    rows.forEach((row, i) => row.forEach((value, col) => page.drawText(value, {
+      font, size: 11, x: 40 + col * 155 + (i === 2 && col === 1 ? drift : 0), y: y - i * 19,
+    })))
+  }
+  const table = [['Name', 'Name', 'Amount'], ['Synthetic Alpha', 'Account A', '0012.50'], ['Synthetic Beta', 'Account B', '22.00']]
+  for (let i = 0; i < 2; i++) {
+    const page = pdf.addPage()
+    page.drawText('Before table', { x: 40, y: 760, font, size: 11 })
+    put(page, table, 700)
+    page.drawText('After table', { x: 40, y: 625, font, size: 11 })
+  }
+  put(pdf.addPage(), table, 700, 20)
+  put(pdf.addPage(), [['Parallel heading', 'Another heading'], ['This is ordinary prose', 'This is another sentence'], ['Three lines of prose', 'Text in a second column']], 700)
+  put(pdf.addPage(), [...table, ['Possibly wrapped row']], 700)
+  const bytes = await pdf.save()
+  const result = await extractAttachment('application/pdf', bytes)
+  assert.equal(result.status, 'ready')
+  assert.match(result.text, /Before table\nName Name Amount\nSynthetic Alpha Account A 0012\.50/)
+  assert.match(result.text, /\[Page 3\]\nName Name Amount/)
+  assert.match(result.text, /\[Page 4\]\nParallel heading Another heading/)
+  const fields = result.privacyFields ?? []
+  assert.equal(fields.length, 12)
+  assert.deepEqual(fields.slice(0, 3).map(({ field, start, end }) => [field, result.text.slice(start, end)]), [
+    ['Name', 'Synthetic Alpha'], ['Name', 'Account A'], ['Amount', '0012.50'],
+  ])
+  assert.notEqual(fields[0].column, fields[1].column)
+  assert.equal(fields[0].column, fields[3].column)
+  assert.notEqual(fields[0].column, fields[6].column)
+  const onePage = await renderPdfPage(bytes, 2)
+  assert.equal(onePage.privacyFields?.length, 6)
+  assert.equal(onePage.text.slice(onePage.privacyFields![0].start, onePage.privacyFields![0].end), 'Synthetic Alpha')
+  assert.equal((await renderPdfPage(bytes, 3)).privacyFields, undefined)
+})
+
 test('extracts Chinese with a named CMap and no embedded ToUnicode map', async () => {
   const pdf = await PDFDocument.create()
   const page = pdf.addPage()

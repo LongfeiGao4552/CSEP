@@ -9,6 +9,7 @@ import { AttachmentComposer, type AttachmentComposerOperations } from '../attach
 import { AttachmentDropZone } from '../attachments/AttachmentDropZone';
 import { FileMentionChips, FileMentionPicker, useFileMention } from '../attachments/FileMentionPicker';
 import { FileMentionEditor } from '../attachments/FileMentionEditor';
+import { ComposerSkillChips, mergeComposerAria, SlashCommandPicker, useSlashCommand } from '../slash/SlashCommandPicker';
 import type { AttachmentImportSession, AttachmentView } from '../../../shared/attachment-contracts';
 import { KnowledgeSelector } from '../KnowledgeSelector';
 import { StandaloneSkillSelector } from '../StandaloneSkillSelector';
@@ -68,6 +69,23 @@ export function GoalComposer({
   const [editorVersion, setEditorVersion] = useState(0);
   const speech = useSpeechInput({ contextKey: 'auto-goal', value, onChange, disabled: busy });
   const mention = useFileMention({ input: speech.inputProps.ref, text: value, update: next => { onChange(next); setEditorVersion(version => version + 1); }, attachments, attachmentSessionId, operations: attachmentOps, disabled: busy || speech.busy || attachmentsBusy });
+  const slash = useSlashCommand({
+    input: speech.inputProps.ref,
+    text: value,
+    update: next => { onChange(next); setEditorVersion(version => version + 1); },
+    disabled: busy || speech.busy || attachmentsBusy,
+    scopeKey: attachmentBindingKey,
+    selectedSkillIds: settings.standaloneSkillIds ?? [],
+    onSkillsChange: standaloneSkillIds => onSettingsChange({ standaloneSkillIds }),
+    selectedConnector: connectorId,
+    onConnectorChange: setConnectorId,
+    allowSkills: true,
+    allowConnectors: true,
+    allowCustomMcp: false,
+    onAttachFile: () => { void attachmentOps.current?.select(); },
+    onOpenFileMention: mention.open,
+    onBeforeOpen: mention.close,
+  });
   const blocked = submitDisabled || busy || speech.busy || attachmentsBusy || mention.pending || mention.invalid;
   const submit = () => { if (!blocked) onSubmit(withComposerConnector(mention.submissionText, connectorId), mention.attachments); };
   const onPasteEdit = useCallback(({ text: pasted, selectionStart, selectionEnd, editorVersion: pastedVersion }: { text: string; selectionStart: number; selectionEnd: number; editorVersion: number }) => {
@@ -86,6 +104,16 @@ export function GoalComposer({
         <RunSettingsDirectory settings={settings} onChange={onSettingsChange} onChooseFolder={onChooseFolder} />
         <AttachmentDropZone className="ent-goal" composerId={composerId.current} disabled={busy || speech.busy || attachmentsBusy || mention.pending || !attachmentSessionId}>
           <div className="ent-composer-attachments" ref={setAttachmentListContainer} />
+          {Boolean(settings.standaloneSkillIds?.length) && (
+            <div className="ent-composer-chips-row">
+              <ComposerSkillChips
+                skillIds={settings.standaloneSkillIds}
+                scopeKey={attachmentBindingKey}
+                disabled={busy || speech.busy}
+                onRemove={id => onSettingsChange({ standaloneSkillIds: (settings.standaloneSkillIds ?? []).filter(item => item !== id) })}
+              />
+            </div>
+          )}
           <FileMentionEditor mention={mention}
             data-composer-id={composerId.current}
             data-editor-version={editorVersion}
@@ -94,12 +122,13 @@ export function GoalComposer({
             value={value}
             placeholder={placeholder}
             aria-label="工作目标"
-            {...mention.editorAria}
-            onChange={event => mention.change(event.currentTarget, (event.nativeEvent as InputEvent).inputType)}
-            onCompositionStart={() => { speech.inputProps.onCompositionStart(); mention.compositionStart(); }}
-            onCompositionEnd={event => { speech.inputProps.onCompositionEnd(); mention.compositionEnd(event.currentTarget); }}
+            {...mergeComposerAria(mention.editorAria, slash)}
+            onChange={event => { mention.change(event.currentTarget, (event.nativeEvent as InputEvent).inputType); slash.change(event.currentTarget); }}
+            onCompositionStart={() => { speech.inputProps.onCompositionStart(); mention.compositionStart(); slash.compositionStart(); }}
+            onCompositionEnd={event => { speech.inputProps.onCompositionEnd(); mention.compositionEnd(event.currentTarget); slash.compositionEnd(event.currentTarget); }}
             onKeyDown={event => {
-              mention.keyDown(event);
+              slash.keyDown(event);
+              if (!event.defaultPrevented) mention.keyDown(event);
               speech.inputProps.onKeyDown(event);
               if (isSubmitEnter(event, speech.isComposing())) {
                 event.preventDefault();
@@ -110,6 +139,7 @@ export function GoalComposer({
           <FileMentionChips mention={mention} />
           <div className="ent-goal-bar">
             <AttachmentComposer operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} connectorId={connectorId} onConnectorChange={setConnectorId} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId: composerId.current }} bindingKey={attachmentBindingKey} disabled={busy || speech.busy} onChange={items => { setAttachments(items); onAttachmentsChange?.(items); }} onSessionChange={handleAttachmentSession} onBusyChange={value => { setAttachmentsBusy(value); onAttachmentsBusyChange?.(value); }} onPasteEdit={onPasteEdit} />
+            <SlashCommandPicker slash={slash} />
             <FileMentionPicker mention={mention} />
             <KnowledgeSelector value={settings.knowledge} onChange={knowledge => onSettingsChange({ knowledge })} disabled={busy} scopeKey={attachmentBindingKey} />
             <StandaloneSkillSelector value={settings.standaloneSkillIds} onChange={standaloneSkillIds => onSettingsChange({ standaloneSkillIds })} disabled={busy} scopeKey={attachmentBindingKey} />

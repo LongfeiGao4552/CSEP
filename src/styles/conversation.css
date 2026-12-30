@@ -80,6 +80,7 @@
 .ent-work-process .ent-wk-activity-list:focus-visible { outline: 2px solid var(--ent-brand-solid); outline-offset: 2px; }
 
 .ent-conversation-foot .ent-composer-attachments:not(:empty) { width: auto; margin: 12px 15px 0; }
+.ent-conversation-foot .ent-composer-chips-row { margin: 8px 15px 0; }
 .ent-conversation-foot .ent-ask-bar { flex-wrap: nowrap; white-space: nowrap; }
 .ent-conversation-foot .ent-ask-tools { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; }
 .ent-conversation-foot .ent-ask-tools > .ent-attachment-composer { flex: none; }
@@ -132,6 +133,7 @@
   .ent-ask-tools .ent-chat-whobtn > :is(strong, svg) { display: none; }
   .ent-ask-tools .sep-composer-add { flex-basis: 28px; }
   .ent-ask-tools .sep-composer-add-trigger { width: 28px; }
+  .ent-ask-tools .ent-file-mention-trigger { width: 28px; height: 28px; }
   .ent-ask-actions .speech-icon { width: 28px; flex-basis: 28px; }
   .ent-ask-actions .ent-ask-stop { padding-inline: 6px; }
 }
@@ -546,8 +548,8 @@ button.ent-conversation-operation-header:focus-visible { outline: 2px solid var(
 .ent-conversation-operation.completed > small { color: light-dark(#31734d, #87cda4); }
 .ent-conversation-operation:is(.failed, .not-executed) > .ent-conversation-operation-header > svg,
 .ent-conversation-operation:is(.failed, .not-executed) > small { color: var(--ent-danger); }
-.ent-conversation-operation:is(.unconfirmed, .waiting-user, .submitted) > .ent-conversation-operation-header > svg,
-.ent-conversation-operation:is(.unconfirmed, .waiting-user, .submitted) > small { color: var(--ent-attention-ink, var(--ent-ink-2)); }
+.ent-conversation-operation:is(.partial, .unconfirmed, .waiting-user, .submitted) > .ent-conversation-operation-header > svg,
+.ent-conversation-operation:is(.partial, .unconfirmed, .waiting-user, .submitted) > small { color: var(--ent-attention-ink, var(--ent-ink-2)); }
 .ent-conversation-operation > p.ent-conversation-operation-issue { grid-column: 2; margin: 2px 0 0; padding: 0; background: none; color: var(--ent-ink-2); font-size: 12px; overflow-wrap: anywhere; }
 .ent-conversation-arguments { grid-column: 2; min-width: 0; margin-top: 5px; padding: 5px 0 0; border: 1px solid var(--ent-line); border-radius: 6px; background: var(--ent-panel-subtle); }
 .ent-conversation-arguments > pre { margin: 0; max-height: 9rem; overflow: auto; padding: 3px 9px 8px; background: none; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ent-ink); font-size: 11px; }

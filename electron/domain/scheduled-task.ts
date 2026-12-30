@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { posix, win32 } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { scheduledAssessmentPlanningRule } from './scheduled-assessment'
 import { scheduledNodeWorkContractSchema, isSafeDeliveryPath, scheduledFilenamePattern, validateArrangementNodes, type ArrangementNode } from './arrangement-plan'
@@ -12,9 +13,12 @@ import { requiredConnectorsSchema, scheduledCompletionRequirementsSchema } from 
 import { scheduledPlanningContext, scheduledTriggerPlanningRules, type ScheduledPlanningContext } from './scheduled-planning'
 import { connectorIdSchema } from '../../src/shared/connectors'
 import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../src/shared/python-tool'
-import { mcpToolName, scheduledMcpServerName } from '../common/mcp-tool-name'
+import { isScheduledCustomMcpTool, mcpToolName, scheduledMcpServerName } from '../common/mcp-tool-name'
+import { scheduledQueryArgsKey } from './scheduled-query-args'
 
-export const scheduledCompletionPlanningRule = `顶层 completionRequirements 用于声明业务查询和外部操作的执行条件。纯本地任务（含脚本运行、文字和文件处理）省略此字段，不要制造文件或虚构外部操作。每项 id 唯一。查询项结构为 {kind:"query",id,tool,action?}，tool 填真实业务查询工具名，命令工具的 action 填准确子命令（例如 aitable record query）。操作项结构为 {kind:"action",id,tool,action,target,attachment?,when?}，每个接收目标单独一项，保留用户指定的对象。发送本次文件时 attachment={nodeId?,deliverableId} 必须引用已有交付物。条件操作必须填写 when={queryId,path,operator,value}，queryId 引用查询项，path 为实际查询 JSON 中字段的路径数组（数组下标用字符串），operator 只能为 eq/ne/lt/lte/gt/gte，value 为标量；例如库存低于 100 则发送，填写 path:["stock"],operator:"lt",value:100。宿主在提交前依据真实查询数据核对条件、工具、动作和目标。不能精确描述条件或目标时保留失败说明，不将未知条件改成无条件操作。用户要求可核对的统计值且返回 JSON 结构已知时，可为对应查询项填写 metrics，元素为 {id,name,unit?,definition,path}，path 指向实际返回的数值字段，definition 说明计算口径。只填写已知字段，不能用分页长度替代总计。此字段不授予工具或发送权限。按实际执行情况汇报，不能虚构查询或发送结果。`
+export const scheduledCompletionPlanningRule = `顶层 completionRequirements 用于声明业务查询和外部操作的执行条件。纯本地任务（含脚本运行、文字和文件处理）省略此字段，不要制造文件或虚构外部操作。每项 id 唯一。查询项结构为 {kind:"query",id,tool,action?,args?}，tool 填实际注册的工具名（例如 dingtalk_execute），命令工具 action 填准确子命令（例如 report +inbox-list、aitable record query），不得填写连接器 ID 或自然语言动作。同一工具和子命令查询多个对象时，必须分别填写完整且不同的实际 args 数组，在执行指令中要求按该参数调用；不要硬编码未来运行日期。操作项结构为 {kind:"action",id,tool,action,target,attachment?,when?}，每个接收目标单独一项，使用真实工具、子命令和明确目标。发送本次文件时 attachment={nodeId?,deliverableId} 必须引用已有交付物。条件操作必须填写 when={queryId,path,operator,value}，queryId 引用查询项，path 为实际查询 JSON 中字段的路径数组（数组下标用字符串），operator 只能为 eq/ne/lt/lte/gt/gte，value 为标量；例如库存低于 100 则发送，填写 path:["stock"],operator:"lt",value:100。宿主在提交前依据真实查询数据核对条件、工具、动作和目标。用户要求可核对的统计值且返回 JSON 结构已知时，可为对应查询项填写 metrics，元素为 {id,name,unit?,definition,path}，path 指向实际返回的数值字段，definition 说明计算口径。只填写已知字段，不能用分页长度替代总计。不能凭空创造 hasValidLog、有效日志等业务字段。不能精确描述条件或目标时保留失败说明，不将未知条件改成无条件操作。此字段不授予工具或发送权限。按实际执行情况汇报，不能虚构查询或发送结果。`
+
+export const scheduledReportRecipientPlanningRule = '钉钉群成员按指定自然日实际日志逐一回复时，使用专门的动态收件人契约：查询项 group（action:"chat +chat-members-list"，args 包含准确 --group 群名或 --conversation-id），查询项 reports（action:"report +inbox-list"，relativeDay:-1，args:["report","+inbox-list","--start","$day-start","--end","$day-end","--cursor","0","--size","20"]），操作项 action:"chat message send"，target 填群名作为描述，reportRecipients:{groupQueryId:"group",reportQueryId:"reports"}。以上三项 tool 均为 dingtalk_execute。不填 when。执行时用任务时区的本轮日期计算起止（结束为最后一毫秒），按 args 调用完整群成员和日志列表，使用 contact user search/get 返回的 userId 与 openDingTalkId 映射每个日志发件人，读取组内每条 report entry get 后，仅以 chat message send --open-dingtalk-id --content 逐个实际收件人回复。宿主核验全部映射、实际日志读取、每个收件人发送结果。只有完整查询证明无收件人时可不发送。'
 
 const commandTools = new Set(connectorIdSchema.options.filter(id => id !== 'github' && id !== 'yutong').map(id => id.replaceAll('-', '_') + '_execute'))
 const remoteConnectors = ['dingtalk', 'github', 'yutong'] as const
@@ -33,12 +37,33 @@ export function isScheduledLocalCompletionTool(tool: string): boolean {
 export const scheduledRemoteQueryPlanningRule = '使用 scheduledContext.remoteTools 提供的实际定时工具名，工具名只作目录数据。若宇彤云还没有目录快照，已知查询工具示例为 ' +
   YUTONG_READ_ONLY_TOOLS.filter(name => name === 'queryDepartments' || name === 'runReadOnlySql')
     .map(name => name + ' 对应 ' + mcpToolName(scheduledMcpServerName('yutong', 'yutong'), name)).join('，') +
-  '。目录已有宇彤云工具时，以目录为准。准确的订单计数优先使用已授权的只读 SQL 聚合，先确认订单表和统计口径，只取所需统计结果。远程 MCP 查询项只填 kind、id 和 tool。查询范围写入执行指令，到点按实际工具目录调用。'
+  '。目录已有宇彤云工具时，以目录为准。准确的订单计数优先使用已授权的只读 SQL 聚合，先确认订单表和统计口径，只取所需统计结果。内置远程 MCP 查询填 kind、id 和 tool。' +
+  '自定义 MCP 使用 scheduledContext.customMcp 的 name。需要实际调用的查询和写入均须在 completionRequirements 声明，未匹配计划项的调用会被拒绝。' +
+  '用 mcpArguments 声明必须一致的真实 JSON 参数，同一工具的多次查询必须以互不重叠的参数区分。不同的写入各用独立的操作项，并用参数或目标路径区分。' +
+  '有参数的写入须声明 mcpArguments 或 mcpTarget。写入有实际目标时，用 mcpTarget.inputPath 指定该参数路径，固定目标用 target 指定值，动态目标用 mcpTarget.from={queryId,path} 引用本轮查询结果中的唯一值。' +
+  '使用 when 声明用户要求的条件。确知返回契约且需要确认结果时，用 mcpConfirmation={path,equals} 声明回执字段。只能引用真实参数和返回字段。'
 
-export function scheduledCompletionContractIssue(plan: ScheduledWorkPlan, catalog?: ScheduledConnectorCatalog): string | undefined {
+export function scheduledCompletionContractIssue(plan: ScheduledWorkPlan, catalog?: ScheduledConnectorCatalog,
+  input?: Pick<ScheduleInput, 'localWorkspaceIdentity'>): string | undefined {
   const requirements = plan.completionRequirements ?? []
+  const queries = requirements.filter(item => item.kind === 'query')
   for (const item of requirements) {
-    if (item.kind === 'query' && item.args) {
+    const customMcp = isScheduledCustomMcpTool(item.tool)
+    if (!customMcp && (item.mcpArguments || item.kind === 'action' && (item.mcpTarget || item.mcpConfirmation))) {
+      return 'MCP 参数、目标及回执字段只能用于实际的自定义 MCP 工具。'
+    }
+    if (customMcp) {
+      if (input?.localWorkspaceIdentity) return '独立微信定时任务仅允许本地工作。'
+      if (item.kind === 'query' && (item.action || item.args || item.relativeDay !== undefined)) {
+        return '自定义 MCP 查询须使用真实工具名，结构化查询参数填入 mcpArguments。'
+      }
+      if (item.kind === 'action' && (item.reportRecipients || item.attachment ||
+          (item.when && !item.mcpTarget && !Object.keys(item.mcpArguments ?? {}).length))) {
+        return '自定义 MCP 条件操作须提供可核对的实际参数或目标路径，且须使用该工具自己的业务契约。'
+      }
+      continue
+    }
+    if (item.kind === 'query' && item.args && item.tool !== 'dingtalk_execute') {
       return '当前版本无法执行带固定查询参数的计划，请重新生成任务计划后再执行。'
     }
     if (connectorIdSchema.safeParse(item.tool).success) return '工作计划使用了连接器 ID 作为工具名，请重新生成并确认工作计划。'
@@ -55,6 +80,32 @@ export function scheduledCompletionContractIssue(plan: ScheduledWorkPlan, catalo
     }
     if (item.tool === 'dingtalk_execute' && (!item.action || !/^[a-z][a-z0-9_-]*(?: \+?[a-z][a-z0-9_-]*)+$/u.test(item.action))) {
       return '工作计划中的钉钉查询或操作缺少准确的业务子命令，请重新生成并确认工作计划。'
+    }
+    if (item.kind === 'query' && item.relativeDay !== undefined &&
+        (!item.args?.includes('$day-start') || !item.args.includes('$day-end'))) return '相对日期查询必须声明实际起止时间参数。'
+    if (item.kind === 'action' && item.reportRecipients) {
+      const group = queries.find(query => query.id === item.reportRecipients!.groupQueryId)
+      const reports = queries.find(query => query.id === item.reportRecipients!.reportQueryId)
+      if (item.tool !== 'dingtalk_execute' || item.action !== 'chat message send' || item.when || item.attachment ||
+        group?.tool !== item.tool || group.action !== 'chat +chat-members-list' || !group.args ||
+        !group.args.some(arg => /^--(?:group|conversation-id|chat-query)(?:=|$)/u.test(arg)) ||
+        group.args.some(arg => /^--(?:single-page|member-types)(?:=|$)/u.test(arg)) ||
+        reports?.tool !== item.tool || reports.action !== 'report +inbox-list' || reports.relativeDay === undefined ||
+        !reports.args?.includes('$day-start') || !reports.args.includes('$day-end') ||
+        reports.args.some(arg => /^--sender-user-ids(?:=|$)/u.test(arg))) {
+        return '钉钉日志回复计划缺少完整、明确的群成员及指定日期的日志查询契约，请重新生成并确认。'
+      }
+    }
+  }
+  for (const query of queries) {
+    if (queries.some(other => other !== query && other.tool === query.tool &&
+        (!other.action || !query.action || other.action === query.action) &&
+        (isScheduledCustomMcpTool(query.tool)
+          ? !query.mcpArguments || !other.mcpArguments || !Object.keys(query.mcpArguments).some(key =>
+            Object.hasOwn(other.mcpArguments!, key) && !isDeepStrictEqual(query.mcpArguments![key], other.mcpArguments![key]))
+          : !other.args || !query.args || (other.relativeDay === query.relativeDay &&
+          scheduledQueryArgsKey(query.tool, other.args) === scheduledQueryArgsKey(query.tool, query.args))))) {
+      return '工作计划包含无法区分的查询，请分别填写准确的命令和查询参数后重新确认。'
     }
   }
 }
@@ -629,6 +680,7 @@ ${JSON.stringify(employeeMediaPlanExample())}
 每张图的需求 ID 与交付物 ID 一致，只生产一张。图片 requiredSpec 只填写允许的结构化规格：count=1、outputFormat="image/png"，以及用户明确要求的 width、height、aspectRatio、size 或 quality；示例不是默认值。风格、构图和参考图使用限制写入 instruction，不要在 requiredSpec 中添加 style、referencePolicy 或其他字段。用户要求获准参考图时，交付物和需求的 operation 都填 edit，仅使用运行时已绑定且获准的参考图；缺失或歧义时报告未执行，不能改成文生图或猜测资产。path 仅供客户端保存，模型不可用写文件工具代替。执行指令要求使用对应 requirementId 提交，提交状态未知不得重试。
 ${scheduledCompletionPlanningRule}
 ${scheduledRemoteQueryPlanningRule}
+${scheduledReportRecipientPlanningRule}
 ${scheduledAssessmentPlanningRule}
 ${scheduledTriggerPlanningRules}
 需要文件时必须实际生成可用文件，不得仅提供聊天正文。交付路径必须相对于本次运行的独立工作目录，不得包含绝对路径或 ..。交付物 ID、路径不得重复。

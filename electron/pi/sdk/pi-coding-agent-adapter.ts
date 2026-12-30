@@ -119,6 +119,7 @@ import { managedFileTools as createManagedFileTools, PDF_EXPORT_TOOL, SPREADSHEE
 import { managedReadTools as createManagedReadTools } from './pi-managed-read-tools'
 import { workspaceXlsxEnabled, workspaceXlsxTool, XLSX_FILE_TOOL } from './pi-xlsx-tools'
 import { bindScheduledSkills, isScheduledSkillAlias, isScheduledSkillCacheEntry } from './pi-scheduled-skill-read'
+import { scriptExportIssueSchema, selectToolDisplayOutcome, toolFailureMessageSchema } from '../../../src/shared/arrangement-tool-progress'
 import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../../src/shared/python-tool'
 import { CAD_BUILD_TOOL_NAME, CONNECT_TASK_CONNECTOR, taskConnectorInput, type TaskConnectorTarget } from '../../../src/shared/tool-approval'
 import { bundledPythonExecutable } from '../../runtime/python-runtime'
@@ -944,18 +945,28 @@ export function normalizeEvent(event: AgentSessionEvent, progressBlockPrefix?: s
       return progress.success ? { type: event.type, data: { toolId: raw.toolCallId, toolName: LOCAL_MEDIA_TOOL, progress: progress.data } } : null
     }
     case 'tool_execution_end': {
-      const feedback = toolFeedback(raw.toolName, raw.result, raw.isError === true)
+      const failed = raw.isError === true
+      const failureReason = failed ? classifyToolFailure(raw.toolName, raw.result) : undefined
+      const detail = (raw.result as { details?: { scriptExportIssue?: unknown; toolOutcome?: unknown; failureMessage?: unknown } } | undefined)?.details
+      const exportIssue = failed && isScriptTool(raw.toolName) ? scriptExportIssueSchema.safeParse(detail?.scriptExportIssue).data : undefined
+      const toolOutcome = raw.toolName === 'job_kill' || isScriptTool(raw.toolName) ? selectToolDisplayOutcome({ failureReason, toolOutcome: detail?.toolOutcome }) : undefined
+      const failureMessage = failed && !exportIssue && failureReason === 'execution-failed' && isScriptTool(raw.toolName)
+        ? toolFailureMessageSchema.safeParse(detail?.failureMessage).data : undefined
+      const feedback = toolFeedback(raw.toolName, raw.result, failed)
       return {
         type: event.type,
         data: {
           toolId: raw.toolCallId,
           toolName: raw.toolName,
-          success: raw.isError !== true,
-          error: raw.isError === true ? isScriptTool(raw.toolName)
+          success: !failed,
+          error: failed && !exportIssue && toolOutcome?.state !== 'not-executed' ? isScriptTool(raw.toolName)
             ? `${raw.toolName === RUN_PYTHON_TOOL ? 'Python' : 'PowerShell'} execution failed.`
-            : classifyToolFailure(raw.toolName, raw.result) === 'invalid-arguments' ? safeToolValidationText(toolResultText(raw.result)) : redactValue(raw.result) : undefined,
+            : failureReason === 'invalid-arguments' ? safeToolValidationText(toolResultText(raw.result)) : redactValue(raw.result) : undefined,
           // Tag the failure reason for worker to classify it properly
-          failureReason: raw.isError === true ? classifyToolFailure(raw.toolName, raw.result) : undefined,
+          failureReason,
+          ...(failureMessage ? { failureMessage } : {}),
+          ...(exportIssue ? { scriptExportIssue: exportIssue } : {}),
+          ...(toolOutcome ? { toolOutcome } : {}),
           ...feedback,
         },
       }
@@ -2373,8 +2384,9 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                       const entry = scanContexts.get(id.split('|')[0])
                       return entry?.text === text ? entry.blocks : undefined
                     }, feedbackScope)
-                    if (checked.coverageIncomplete) void requestRecord({ phase: '', kind: 'status', text: '本机隐私保护：部分内容结构未能完整识别，已保留可用的脱敏结果。' })
-                    if (checked.nerIncomplete) void requestRecord({ phase: '', kind: 'status', text: '本机隐私保护：本次智能识别未完整覆盖，已保留规则脱敏和已有识别结果。' })
+                    if (checked.coverageIncomplete || checked.nerIncomplete) log.debug('local privacy coverage incomplete', {
+                      traceRequestId: requestId, coverageIncomplete: !!checked.coverageIncomplete, nerIncomplete: !!checked.nerIncomplete,
+                    })
                     clientRestore = checked.restore
                     hidePrivacyTrace = checked.omitTrace
                     onPrivacyDispatch = checked.onDispatch

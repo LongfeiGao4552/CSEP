@@ -8,7 +8,7 @@ import { ConnectorStore } from '../data/connector-store'
 import { ScopePath, type TaskOwnerScope } from '../data/scope-path'
 import { WecomWorkspaceStore } from '../data/wecom-workspace-store'
 import { WecomWorkspaceRuntime } from './wecom-workspace'
-import { runWecom, validateWecomArgs, wecomAuthorizationUrl, wecomSchemaArgs, type WecomRunner } from './wecom-command'
+import { runWecom, validateWecomArgs, wecomAuthorizationUrl, wecomSchemaArgs, scheduledWecomQueryAction, type WecomRunner } from './wecom-command'
 import { WecomSuccessPage } from './wecom-success-page'
 import type { WecomChannelPort } from '../domain/wecom-channel'
 import type { ConnectorCommandResult } from '../domain/connectors'
@@ -16,6 +16,12 @@ import type { ConnectorCommandResult } from '../domain/connectors'
 const owner = { enterpriseId: 'enterprise', memberId: 'owner' }
 const other = { ...owner, memberId: 'other' }
 const url = 'https://work.weixin.qq.com/ai/qc/gen?source=wecom_cli_external&scode=fixture'
+
+test('scheduled WeCom reads reuse the validated method contracts', () => {
+  assert.equal(scheduledWecomQueryAction(['message.aibot.sessions.list']), 'message.aibot.sessions.list')
+  assert.equal(scheduledWecomQueryAction(['message.aibot.send']), undefined)
+  assert.equal(scheduledWecomQueryAction(['message.aibot.sessions.list', '--profile', 'other']), undefined)
+})
 
 async function fixture(channel?: WecomChannelPort) {
   const base = process.env.CSEP_TEST_TEMP ?? tmpdir()

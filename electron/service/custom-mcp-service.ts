@@ -274,8 +274,8 @@ export class CustomMcpService {
     try { return await this.inspect(server, accessToken, signal) }
     catch (error) {
       signal?.throwIfAborted()
-      if (accessToken && isAppError(error)) throw error
-      throw appError('INVALID_ARGUMENT', { message: '无法获取 MCP 工具，请检查服务地址、请求头和网络。' })
+      if (isAppError(error)) throw error
+      throw appError('INVALID_ARGUMENT', { message: '未能完成 MCP 工具发现。请核对服务商文档中的连接方式，或稍后重试。' })
     }
   }
 }

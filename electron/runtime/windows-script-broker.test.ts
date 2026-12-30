@@ -41,6 +41,15 @@ it('accepts only ordered lifecycle frames for the same execution', () => {
   const preStart = stream()
   preStart.push(Buffer.from(`${JSON.stringify({ ...identity, status: 'not-started', reason: 'host-integrity' })}\n`))
   assert.equal(preStart.finish().state, 'not-started')
+  const stagingSetup = JSON.stringify({ ...identity, status: 'not-started', reason: 'staging-setup' })
+  const refused = stream()
+  refused.push(Buffer.from(`${stagingSetup}\n`))
+  assert.equal(refused.finish().state, 'not-started')
+  for (const precedingFrames of [first, `${first}${phase('exited')}\n`]) {
+    const broken = stream()
+    broken.push(Buffer.from(`${precedingFrames}${stagingSetup}\n`))
+    assert.equal(broken.finish().state, 'reap-unknown')
+  }
 })
 
 it('requires an internal build and explicit Windows x64 packaged opt-in', () => {
@@ -171,6 +180,20 @@ it('only accepts a broker refusal bound to the current run, engine and access mo
     assert.equal(decodeScriptBrokerReply(invalid, run, 'python', 'staged').state, 'reap-unknown')
   }
   assert.equal(decodeScriptBrokerReply(frame({ stdout: Buffer.from(wire).toString('base64') }), run, 'python', 'staged').state, 'reaped')
+})
+
+it('accepts a Windows staging setup refusal only for the matching staged execution', () => {
+  for (const engine of ['python', 'powershell'] as const) {
+    const reply = { version: 1, run, engine, status: 'not-started', reason: 'staging-setup' }
+    const wire = JSON.stringify(reply)
+    const result = decodeScriptBrokerReply(wire, run, engine, 'staged')
+    assert.equal(result.state, 'not-started')
+    assert.equal((result.error as Error).name, 'NativeScriptStagingSetup')
+    assert.equal(decodeScriptBrokerReply(wire, 'b'.repeat(32), engine, 'staged').state, 'reap-unknown')
+    assert.equal(decodeScriptBrokerReply(wire, run, engine === 'python' ? 'powershell' : 'python', 'staged').state, 'reap-unknown')
+    assert.equal(decodeScriptBrokerReply(JSON.stringify({ ...reply, access: 'full-local' }), run, engine, 'full-local').state, 'reap-unknown')
+    assert.equal(decodeScriptBrokerReply('', run, engine, 'staged').state, 'reap-unknown')
+  }
 })
 
 it('checks complete pinned contents and rejects missing or changed resources before staging source', async t => {

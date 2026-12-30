@@ -1,7 +1,7 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowUpRight, ChevronRight, CircleCheck, Plug, Plus, Search, Trash2, X } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { customMcpDocumentSchema, customMcpSearchName, findCustomMcpByName, CUSTOM_MCP_CONFIG_INVALID, MAX_CUSTOM_MCP_CONFIG_CHARS, type CustomMcpAction, type CustomMcpSummary } from '../../shared/custom-mcp'
+import { customMcpSearchName, findCustomMcpByName, parseCustomMcpConfig, MAX_CUSTOM_MCP_CONFIG_CHARS, type CustomMcpAction, type CustomMcpSummary } from '../../shared/custom-mcp'
 import { createRegistryConfig, readRegistryImport, registryFields, registryRemoteLabel, type RegistryImport } from '../../shared/mcp-registry-import'
 import type { CustomMcpEditSnapshot } from '../../shared/custom-mcp'
 import '../feedback/feedback.css'
@@ -107,10 +107,8 @@ export function CustomMcpConnectionPrompt({ name, finish }: { name: string; fini
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const value = json.current?.value ?? ''
-    let raw: unknown
-    try { raw = JSON.parse(value) } catch { setError(CUSTOM_MCP_CONFIG_INVALID); return }
-    const parsed = customMcpDocumentSchema.safeParse(raw)
-    if (!parsed.success) { setError(CUSTOM_MCP_CONFIG_INVALID); return }
+    const parsed = parseCustomMcpConfig(value)
+    if (!parsed.success) { setError(parsed.message); return }
     const entries = Object.entries(parsed.data.mcpServers)
     if (entries.length !== 1 || customMcpSearchName(entries[0][0]) !== customMcpSearchName(name) || entries[0][1].disabled) {
       setError('请填写「' + name + '」这一项已启用服务的 MCP JSON。')

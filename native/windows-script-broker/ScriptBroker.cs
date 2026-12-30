@@ -51,6 +51,10 @@ internal static partial class ScriptBroker {
             Console.Error.WriteLine("Script broker rejected the host: " + reason);
             return 1;
         }
+        return ReportNotStarted(run, engine, fullLocal, reason);
+    }
+
+    private static int ReportNotStarted(string run, string engine, bool fullLocal, string reason) {
         Console.WriteLine(String.Format(CultureInfo.InvariantCulture,
             "{{\"version\":1,\"run\":\"{0}\",\"engine\":\"{1}\",\"status\":\"not-started\",\"reason\":\"{2}\"{3}}}",
             run, engine, reason, fullLocal ? ",\"access\":\"full-local\"" : ""));
@@ -142,9 +146,15 @@ internal static partial class ScriptBroker {
         Environment.SetEnvironmentVariable("CSEP_SCRIPT_USER_DATA", null);
         SafeFileHandle restrictedToken = null;
         if (!fullLocal) {
-            var sid = NewRunSid();
-            GrantStageWrite(layout, sid);
-            restrictedToken = RestrictedToken(sid);
+            try {
+                var sid = NewRunSid();
+                GrantStageWrite(layout, sid);
+                restrictedToken = RestrictedToken(sid);
+            } catch (Exception error) {
+                // Isolation preparation runs before any interpreter can be created.
+                Console.Error.WriteLine("Script isolation setup: " + error.Message);
+                return ReportNotStarted(layout.Run, engine, false, "staging-setup");
+            }
         }
         // Full access uses the same non-elevated account as the broker, not the restricted token.
         using (var token = restrictedToken)

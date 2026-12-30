@@ -1,11 +1,13 @@
 import { groupPrivacyColumns, privacyHeaders, privacyTextRecordViews, samplePrivacyColumn, type PrivacyFieldSpan, type PrivacyScanBlocks, type PrivacyTextRange } from '../domain/privacy-fields'
-import { columnKey } from '../pi/sdk/gateway-egress-privacy'
+import { columnKey, isCoarseLocationField } from '../pi/sdk/gateway-egress-privacy'
+
+const classifySheetField = (field: string) => columnKey(field) ?? (isCoarseLocationField(field) ? 'location' : undefined)
 import { spreadsheetAddress, type SpreadsheetSheet } from './spreadsheet-reader'
 
 export function sheetPrivacyFields(sheet: SpreadsheetSheet) {
   return privacyHeaders((function* () {
     for (const [row, cells] of sheet.rows) yield [row, [...cells].map(([col, cell]) => [col, cell.formula ? '0' : cell.text] as const)] as const
-  })(), columnKey)
+  })(), classifySheetField)
 }
 
 type Cell = { address: string; start: number; end: number; field?: string }
@@ -72,7 +74,7 @@ export function spreadsheetToolPrivacyBlocks(sheet: SpreadsheetSheet, targets: r
     }))
     if (projected.length && prefix.length + text.length <= 100_000) {
       const source = prefix + text
-      const records = [...privacyTextRecordViews(source, columnKey)]
+      const records = [...privacyTextRecordViews(source, classifySheetField)]
       const labels = new Map(records.flatMap(record => record.targets.map(cell => [cell.sourceStart, cell.field] as const)))
       blocks.push({ text: source, targets: projected.map(target => ({ ...target, field: labels.get(target.start) })) })
       const byOffset = new Map<number, typeof projected>()
@@ -108,7 +110,7 @@ function sheetColumnContext(sheet: SpreadsheetSheet, targets: readonly Target[])
     matches.push(target)
     requested.set(target.address, matches)
   }
-  const records = [...privacyTextRecordViews(source, columnKey)]
+  const records = [...privacyTextRecordViews(source, classifySheetField)]
   const columnId = (column: string) => JSON.stringify([sheet.name, column])
   const selected = new Set(records.flatMap(record => record.targets.flatMap(cell => cell.address && requested.has(cell.address) ? [cell.column] : [])))
   const columns = groupPrivacyColumns(records.flatMap(record => record.targets.filter(cell => selected.has(cell.column))))

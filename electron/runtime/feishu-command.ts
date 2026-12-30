@@ -23,6 +23,36 @@ export function validateFeishuArgs(args: string[]): string[] {
   if (path.some(arg => /^(?:credentials?|secrets?|auth|exec|shell|install|upgrade|serve|listen|consume|start|connect)$/i.test(arg))) throw new ConnectorInputError('该命令涉及客户端配置或常驻进程，不支持通过业务连接器执行。')
   return [...args, '--as', 'user', '--format', 'json']
 }
+
+// Read effects from the pinned CLI's command help, with only the documented query flags.
+const scheduledReads: Record<string, { values: string[]; switches?: string[] }> = {
+  'calendar +agenda': { values: ['--calendar-id', '--start', '--end'] },
+  'contact +get-user': { values: ['--user-id', '--user-id-type'] },
+  'contact +search-user': { values: ['--lang', '--page-size', '--queries', '--query', '--user-ids'],
+    switches: ['--exclude-external-users', '--has-chatted', '--has-enterprise-email', '--left-organization'] },
+  'im +chat-list': { values: ['--page-delay', '--page-limit', '--page-size', '--page-token', '--sort', '--types', '--user-id-type'],
+    switches: ['--exclude-muted', '--page-all'] },
+}
+
+export function scheduledFeishuQueryAction(input: string[]): string | undefined {
+  try {
+    const args = validateFeishuArgs(input).slice(0, -4)
+    const action = args.slice(0, 2).join(' ')
+    const contract = scheduledReads[action]
+    if (!contract) return
+    const seen = new Set<string>()
+    for (let index = 2; index < args.length; index++) {
+      const [flag, ...parts] = args[index].split('=')
+      if (seen.has(flag)) return
+      seen.add(flag)
+      if (contract.switches?.includes(flag) && !parts.length) continue
+      if (!contract.values.includes(flag)) return
+      const value = parts.length ? parts.join('=') : args[++index]
+      if (!value || value.startsWith('-')) return
+    }
+    return action
+  } catch { return }
+}
 export function feishuSchemaArgs(path: string): string[] {
   const dotted = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,4}$/.test(path)
   const words = path.split(' ')

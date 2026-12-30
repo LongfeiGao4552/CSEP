@@ -67,6 +67,9 @@ async function fixture(t: TestContext) {
     if (request.url === '/plain') return response.writeHead(401).end('private body')
     if (request.url === '/bare') return response.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end('private body')
     if (request.url === '/forbidden') return response.writeHead(403).end('private body')
+    if (request.url === '/scope') return response.writeHead(403, {
+      'WWW-Authenticate': 'Bearer error="insufficient_scope", scope="private body"',
+    }).end('private body')
     if (request.url === '/unavailable') return response.writeHead(503).end('private body')
     const rpc = JSON.parse(await body(request)) as { id?: number; method: string }
     if (rpc.id === undefined) return response.writeHead(202).end()
@@ -147,9 +150,10 @@ test('Registry keeps header authentication and categorizes missing credentials a
   const f = await fixture(t)
   await assert.rejects(f.save({ path: '/plain' }), code('MCP_CREDENTIALS_REQUIRED'))
   await assert.rejects(f.save({ path: '/bare' }), code('MCP_CREDENTIALS_REQUIRED', /资源元数据/))
-  await assert.rejects(f.save({ path: '/forbidden' }), code('MCP_CREDENTIALS_REQUIRED', /403/))
-  await assert.rejects(f.save({ path: '/unavailable' }), code('INVALID_ARGUMENT', /503/))
-  await assert.rejects(f.save({ headers: { Authorization: 'Bearer invalid' } }), code('MCP_CREDENTIALS_REQUIRED'))
+  await assert.rejects(f.save({ path: '/forbidden' }), code('MCP_CREDENTIALS_REQUIRED', /拒绝访问/))
+  await assert.rejects(f.save({ path: '/scope' }), code('MCP_CREDENTIALS_REQUIRED', /权限范围不足/))
+  await assert.rejects(f.save({ path: '/unavailable' }), code('INVALID_ARGUMENT', /网关暂时出错/))
+  await assert.rejects(f.save({ headers: { Authorization: 'Bearer invalid' } }), code('MCP_CREDENTIALS_REQUIRED', /未接受当前请求头/))
   assert.equal(f.stored, undefined)
   const [saved] = await f.save({ headers: { 'X-API-Key': 'test-api-key' } })
   assert.equal(saved.enabled, true)

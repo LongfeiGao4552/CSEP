@@ -38,9 +38,9 @@ it('uploads only the reviewed Markdown draft for new documents and replacements'
   await assert.rejects(service.execute({ ...request, action: 'uploadDocument', file, idempotencyKey: requestId }), /原文件未上传/u)
   for (const docId of [undefined, 'doc']) {
     const draft = await service.execute({ ...request, action: 'prepareDocument', file, docId })
-    assert.match(draft.markdown, /\[手机号已隐藏\].*\n.*示例姓名/u)
+    assert.match(draft.markdown, /\[手机号已隐藏\].*\n.*\[姓名已隐藏\]/u)
     assert.match(draft.markdown, /\[地址已隐藏\].*；订单号：ORD-001/u)
-    assert.doesNotMatch(draft.markdown, /13900001234|合成街|\[\[SEP_/u)
+    assert.doesNotMatch(draft.markdown, /13900001234|示例姓名|合成街|\[\[SEP_/u)
     const confirm = { requestId: randomUUID(), kbId: 'kb', draftId: draft.draftId, idempotencyKey: randomUUID() }
     const before = calls.length
     memberId = 'other'
@@ -60,6 +60,22 @@ it('uploads only the reviewed Markdown draft for new documents and replacements'
   await service.execute({ ...request, action: 'replaceDocument', allowOriginal: true, docId: 'doc', etag: '"v1"', file, idempotencyKey: randomUUID() })
   assert.deepEqual(calls.slice(2).map(({ filename, body }) => [filename, body]), [[file.filename, original], [file.filename, original]])
   assert.equal(new TextDecoder().decode(file.bytes), original)
+})
+
+it('projects Markdown cell rules and column evidence into the irreversible knowledge draft', async () => {
+  const raw = '说明\r\n\r\n| 经办 | **手机号** | 订单号 |\r\n| :--- | ---: | --- |\r\n| 林小禾 | `13800000001` | 13800000001 |\r\n| 甲乙 | 13800000002 | ORDER-002 |\r\n';
+  const file = { filename: 'fixture.markdown', bytes: strToU8(raw) }
+  const signal = new AbortController().signal
+  const settings = async () => ({ enabled: true, types: ['phone', 'person'] as Array<'phone' | 'person'>, nerEnabled: true, columnThreshold: 0.35 as const })
+  const scan = async (texts: readonly string[]) => texts.map(text => [...text.matchAll(/经办: 林小禾/gu)].map(m =>
+    [m.index! + '经办: '.length, m.index! + m[0].length, 'person'] as ModelSpan))
+  const result = await prepareKnowledgeMarkdown(file, { extract: extractAttachment }, signal, scan, settings)
+  assert.equal(result.replacements, 4)
+  assert.match(result.markdown, /\| :--- \| ---: \| --- \|\n\| \[姓名已隐藏\] \| `\[手机号已隐藏\]` \| 13800000001 \|/u)
+  assert.match(result.markdown, /\| \[姓名已隐藏\] \| \[手机号已隐藏\] \| ORDER-002 \|/u)
+  assert.doesNotMatch(result.markdown, /林小禾|甲乙|13800000002|\[\[SEP_|经办: /u)
+  await assert.rejects(prepareKnowledgeMarkdown(file, { extract: extractAttachment }, signal, async () => undefined,
+    async () => ({ ...await settings(), types: ['phone', 'person'] })), /智能识别未完成/u)
 })
 
 it('blocks preparing or sending a protected upload while the master switch is off', async () => {

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { ScheduledCompletionRequirement, ScheduledDefinition, ScheduledIssue, ScheduledOccurrence, ScheduledOperation, ScheduledOrigin } from '../../src/shared/scheduled-tasks'
 import { scheduledDeliveryReceiptSchema } from '../../src/shared/scheduled-tasks'
 import { scheduledFilePublicationTool } from '../../src/shared/scheduled-assessment'
@@ -8,7 +9,10 @@ import type { ConnectorCommandResult, ScheduledToolExecution } from '../domain/c
 import { ConnectorInputError } from '../domain/connectors'
 import { scheduledWechatFileTargets, scheduledWechatItemKey, type ScheduledWechatItem } from '../domain/scheduled-wechat-delivery'
 import { WECHAT_SEND_TOOL } from '../../src/shared/wechat-connector'
+import { scheduledReportRecipients } from '../../src/shared/scheduled-report-recipients'
+import { scheduledQueryMatches, scheduledQueryRange } from '../domain/scheduled-query-args'
 import { scheduledMetricsFrom, scheduledValueAtPath } from '../domain/scheduled-metrics'
+import { z } from 'zod'
 export { scheduledFilePublicationTool }
 
 export function scheduledEffectsAuthorized(run: ScheduledOccurrence, definition: ScheduledDefinition | undefined): boolean {
@@ -22,6 +26,70 @@ export function scheduledEffectsAuthorized(run: ScheduledOccurrence, definition:
 function operationIdentity(_key: string, value: unknown): unknown {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return value
   return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0))
+}
+
+function mcpArgumentsMatch(expected: Record<string, unknown> | undefined, actual: Record<string, unknown> | undefined): boolean {
+  return !expected || !!actual && Object.entries(expected).every(([key, value]) => Object.hasOwn(actual, key) && isDeepStrictEqual(actual[key], value))
+}
+
+function mcpTargetHash(value: unknown): string | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number' || value === '') return
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
+function mcpActionFor(run: ScheduledOccurrence, tool: string, args: Record<string, unknown>) {
+  const requirements = run.plan?.completionRequirements ?? []
+  const candidates = requirements.filter(item => item.kind === 'action').filter(item => item.tool === tool)
+  const matches = candidates.filter(item => {
+    if (!item.mcpTarget && !Object.keys(item.mcpArguments ?? {}).length && Object.keys(args).length) return false
+    if (!mcpArgumentsMatch(item.mcpArguments, args)) return false
+    const target = item.mcpTarget
+    if (!target) return true
+    const actual = scheduledValueAtPath(args, target.inputPath)
+    if (!target.from) return (typeof actual === 'string' || typeof actual === 'number') && String(actual) === item.target
+    const proof = run.queryEvidence?.find(entry => entry.id === target.from!.queryId)
+    const expected = proof?.mcpTargets?.find(value => value.actionId === item.id)?.valueHash
+    return expected !== undefined && mcpTargetHash(actual) === expected
+  })
+  const action = matches.length === 1 ? matches[0] : undefined
+  const queries = requirements.filter(item => item.kind === 'query' && item.tool === tool && mcpArgumentsMatch(item.mcpArguments, args))
+  const queryId = matches.length === 0 && queries.length === 1 ? queries[0]?.id : undefined
+  if (!action || queries.length) return queryId ? { queryId } : { denied: 'target-unverified' as const }
+  if (action.when && !run.queryEvidence?.some(entry => entry.id === action.when!.queryId &&
+    entry.conditions.some(condition => condition.actionId === action.id && condition.met))) {
+    return { denied: 'condition-not-met' as const }
+  }
+  return { action, targetHash: action.mcpTarget && mcpTargetHash(scheduledValueAtPath(args, action.mcpTarget.inputPath)) }
+}
+
+function resultData(result: ConnectorCommandResult): unknown {
+  if (result.structuredContent !== undefined) return result.structuredContent
+  try { return JSON.parse(result.text) } catch { return undefined }
+}
+
+function mcpRetrySource(occurrences: readonly ScheduledOccurrence[], run: ScheduledOccurrence, key: string, tool: string, actionId: string) {
+  const visited = new Set([run.id])
+  let previous = run
+  let prior: { source: ScheduledOccurrence; operation: ScheduledOperation } | undefined
+  while (previous.manualRetry && previous.manualRetry.kind === undefined && 'sourceRunId' in previous.manualRetry) {
+    const id = previous.manualRetry.sourceRunId
+    if (visited.has(id)) return { originId: id, prior, incomplete: true }
+    visited.add(id)
+    const source = occurrences.find(item => item.id === id && item.definitionId === run.definitionId)
+    if (!source) return { originId: id, prior, incomplete: true }
+    const operation = source.operations?.find(item => !item.mcpQueryId &&
+      (item.key === key || item.tool === tool && item.mcpRequirementId === actionId) &&
+      (item.status === 'succeeded' || item.status === 'unknown' || item.status === 'submitting'))
+    if (!prior && operation) prior = { source, operation }
+    previous = source
+  }
+  return { originId: previous.id, prior }
+}
+
+function sameMcpTarget(previous: ScheduledOperation, current: Pick<ScheduledOperation, 'key' | 'target' | 'mcpTargetHash'>): boolean {
+  if (previous.target !== current.target) return false
+  if (previous.mcpTargetHash) return previous.mcpTargetHash === current.mcpTargetHash
+  return !current.mcpTargetHash || previous.key === current.key
 }
 
 export async function trackScheduledFilePublication(options: {
@@ -90,15 +158,71 @@ function evaluateCondition(input: unknown, condition: Condition): boolean | unde
 
 function conditionAllowsSubmission(run: ScheduledOccurrence, tool: string, action?: string, target?: string): boolean {
   const actions = run.plan?.completionRequirements?.filter(item => item.kind === 'action') ?? []
-  if (!actions.some(item => item.when)) return true
+  if (!actions.some(item => item.when || item.reportRecipients)) return true
   // A different command or destination must not bypass a conditional action.
-  const candidates = actions.filter(item => item.tool === tool && item.action === action && item.target === target)
+  const candidates = actions.filter(item => item.tool === tool && item.action === action &&
+    (item.reportRecipients ? !!target && scheduledReportRecipients(run, item)?.includes(target) : item.target === target))
   return candidates.length > 0 && candidates.every(item => {
     if (!item.when) return true
     const queryId = item.when.queryId
     return run.queryEvidence?.some(query => query.id === queryId &&
       query.conditions.some(condition => condition.actionId === item.id && condition.met)) === true
   })
+}
+
+const recipientId = z.string().min(1).max(256).regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u)
+const groupPayload = z.object({ complete: z.literal(true), partial: z.literal(false), hasMore: z.literal(false),
+  users: z.array(z.object({ openDingtalkId: recipientId })).max(10000) })
+const reportPayload = z.object({ ok: z.literal(true), data: z.object({ complete: z.literal(true), count: z.number().int(),
+  reports: z.array(z.object({ reportId: recipientId, creatorUserId: recipientId, createTime: z.number().int() })).max(10000) }),
+  meta: z.object({ pagination: z.object({ endpoint_exhausted: z.literal(true) }) }) })
+const contactPayload = z.object({ success: z.literal(true), result: z.array(z.object({ userId: recipientId, openDingTalkId: recipientId })).max(10000) })
+const reportDetail = z.object({ success: z.literal(true), result: z.object({ report_Id: recipientId, creatorId: recipientId,
+  createTime: z.number().int(), report_content: z.array(z.object({ value: z.string(), images: z.array(z.unknown()).optional() })) }) })
+const reportReplySubmission = z.object({ ok: z.literal(true), data: z.object({ success: z.literal(true),
+  result: z.object({ openTaskId: recipientId }) }) })
+const reportReplyConfirmation = z.object({ success: z.literal(true), openTaskId: recipientId, readyForMessageActions: z.literal(true),
+  result: z.object({ sendStatus: z.literal('SUCCESS'), openConversationId: recipientId, openMessageId: recipientId }) })
+
+function confirmReportReply(run: ScheduledOccurrence, action: string | undefined, json: unknown, args: readonly string[] | undefined) {
+  if (action !== 'chat message query-send-status' && action !== 'chat +messages-query-send-status') return
+  const confirmation = reportReplyConfirmation.safeParse(json).data
+  if (!confirmation || !args?.some((arg, index) => arg === `--open-task-id=${confirmation.openTaskId}` ||
+    arg === '--open-task-id' && args[index + 1] === confirmation.openTaskId)) return
+  const operation = run.operations?.find(item => item.tool === 'dingtalk_execute' && item.dingTalkAction === 'chat message send' &&
+    item.platformTaskId === confirmation.openTaskId && item.status === 'unknown')
+  if (operation) {
+    operation.status = 'succeeded'
+    delete operation.reason
+  }
+}
+
+function augmentReportEvidence(run: ScheduledOccurrence, action: string | undefined, json: unknown, args: readonly string[] | undefined) {
+  const rules = run.plan?.completionRequirements?.flatMap(item => item.kind === 'action' && item.reportRecipients ? [item.reportRecipients] : []) ?? []
+  if (!rules.length) return
+  if (action === 'contact user search' || action === 'contact user get') {
+    const contacts = contactPayload.safeParse(json).data?.result
+    if (!contacts) return
+    for (const evidence of run.queryEvidence ?? []) {
+      if (!rules.some(rule => rule.groupQueryId === evidence.id) || !evidence.groupMembers) continue
+      const entries = new Map((evidence.identities ?? []).map(item => [JSON.stringify(item), item]))
+      for (const contact of contacts) {
+        const item = { staffId: contact.userId, openId: contact.openDingTalkId }
+        entries.set(JSON.stringify(item), item)
+      }
+      if (entries.size <= 10000) evidence.identities = [...entries.values()]
+    }
+  }
+  if (action === 'report entry get') {
+    const detail = reportDetail.safeParse(json).data?.result
+    if (!detail || !args?.some((arg, index) => arg === `--report-id=${detail.report_Id}` || arg === '--report-id' && args[index + 1] === detail.report_Id)) return
+    for (const evidence of run.queryEvidence ?? []) {
+      if (!rules.some(rule => rule.reportQueryId === evidence.id) || !evidence.reportAuthors?.some(report =>
+        report.reportId === detail.report_Id && report.staffId === detail.creatorId && report.createTime === detail.createTime)) continue
+      evidence.readReports = [...(evidence.readReports ?? []).filter(item => item.reportId !== detail.report_Id),
+        { reportId: detail.report_Id, hasContent: detail.report_content.some(field => !!field.value.trim() || !!field.images?.length) }]
+    }
+  }
 }
 
 export function scheduledOperationIssue(run: ScheduledOccurrence, workCompleted = false): ScheduledIssue | undefined {
@@ -169,42 +293,62 @@ export class ScheduledOperations {
       if (item.kind === 'file' && intent.file && scheduledWechatFileTargets(run.plan, intent.file).some(target => target.nodeId === item.nodeId && target.fileId === item.fileId)) return run
       return undefined
     }
-    const recordQueryResult = (run: ScheduledOccurrence, tool: string, action: string | undefined, result: ConnectorCommandResult) => {
-      if (tool === 'dingtalk_execute' && !action?.startsWith('aitable record ') && action !== 'aitable psql') return
+    const recordQueryResult = (run: ScheduledOccurrence, tool: string, action: string | undefined,
+      result: ConnectorCommandResult, args?: readonly string[], mcpArgs?: Record<string, unknown>) => {
+      const json = resultData(result)
+      const key = createHash('sha256').update(JSON.stringify([tool, action, args, mcpArgs, result.text], operationIdentity)).digest('hex')
       const requirements = run.plan?.completionRequirements ?? []
-      const queries = requirements.filter(item => item.kind === 'query' && item.tool === tool && (!item.action || item.action === action))
-      if (!queries.length) return
-      const metricQuery = queries.length === 1 && queries[0].kind === 'query' ? queries[0] : undefined
-      const attemptId = metricQuery?.metrics?.length ? run.attempts.at(-1)?.id : undefined
-      if (attemptId && run.metrics) {
-        run.metrics = run.metrics.filter(metric => metric.attemptId !== attemptId || metric.source.kind !== 'query' || metric.source.queryId !== metricQuery?.id)
+      const queries = requirements.filter((item): item is Extract<ScheduledCompletionRequirement, { kind: 'query' }> => item.kind === 'query' && item.tool === tool &&
+        (!item.action || item.action === action) && scheduledQueryMatches(run, item, args) && mcpArgumentsMatch(item.mcpArguments, mcpArgs))
+      const failed = result.isError || result.notExecuted || result.executionUncertain || result.connectorFailure || !result.text.trim()
+      if (!failed && tool === 'dingtalk_execute') {
+        augmentReportEvidence(run, action, json, args)
+        confirmReportReply(run, action, json, args)
       }
-      if (result.isError || result.notExecuted || result.executionUncertain || result.connectorFailure || !result.text.trim()) {
-        if (run.queryEvidence) run.queryEvidence = run.queryEvidence.filter(entry => !queries.some(query => query.id === entry.id))
+      // A call may resolve only one unambiguous plan item. Repeating it cannot fill another slot.
+      if (queries.length !== 1) return
+      const query = queries[0]
+      const evidence = run.queryEvidence ??= []
+      const attemptId = query.metrics?.length ? run.attempts.at(-1)?.id : undefined
+      if (query.metrics?.length && attemptId && run.metrics) {
+        run.metrics = run.metrics.filter(metric => metric.attemptId !== attemptId || metric.source.kind !== 'query' || metric.source.queryId !== query.id)
+      }
+      if (failed) {
+        run.queryEvidence = evidence.filter(entry => entry.id !== query.id)
         return
       }
-      let json: unknown
-      try { json = JSON.parse(result.text) } catch { /* Plain text cannot satisfy a structured condition. */ }
-      const key = createHash('sha256').update(JSON.stringify([tool, action, result.text])).digest('hex')
-      const evidence = run.queryEvidence ??= []
-      const query = queries.find(item => !evidence.some(entry => entry.id === item.id)) ?? queries[0]
       const conditions = requirements.flatMap(item => {
         if (item.kind !== 'action' || item.when?.queryId !== query.id) return []
         const met = evaluateCondition(json, item.when)
         return met === undefined ? [] : [{ actionId: item.id, met }]
       })
-      if (metricQuery) {
-        const metrics = scheduledMetricsFrom(metricQuery.metrics ?? [], json, attemptId,
-          { kind: 'query', queryId: metricQuery.id, evidenceKey: key })
-        if (metrics.length) run.metrics = [...(run.metrics ?? []), ...metrics].slice(-64)
+      const mcpTargets = requirements.flatMap(item => {
+        if (item.kind !== 'action' || item.mcpTarget?.from?.queryId !== query.id) return []
+        const valueHash = mcpTargetHash(scheduledValueAtPath(json, item.mcpTarget.from.path))
+        return valueHash ? [{ actionId: item.id, valueHash }] : []
+      })
+      const groupRule = requirements.some(item => item.kind === 'action' && item.reportRecipients?.groupQueryId === query.id)
+      const reportRule = requirements.some(item => item.kind === 'action' && item.reportRecipients?.reportQueryId === query.id)
+      const group = groupRule ? groupPayload.safeParse(json).data : undefined
+      const reports = reportRule ? reportPayload.safeParse(json).data?.data : undefined
+      const range = reportRule ? scheduledQueryRange(run, query) : undefined
+      if (groupRule && !group || reportRule && (!reports || !range || reports.count !== reports.reports.length ||
+        reports.reports.some(report => report.createTime < range.from || report.createTime >= range.until))) {
+        run.queryEvidence = evidence.filter(entry => entry.id !== query.id)
+        return
       }
-      run.queryEvidence = [...evidence.filter(entry => entry.id !== query.id), { id: query.id, key, conditions }]
+      const metrics = scheduledMetricsFrom(query.metrics ?? [], json, attemptId, { kind: 'query', queryId: query.id, evidenceKey: key })
+      if (metrics.length) run.metrics = [...(run.metrics ?? []), ...metrics].slice(-64)
+      run.queryEvidence = [...evidence.filter(entry => entry.id !== query.id), { id: query.id, key, conditions,
+        ...(mcpTargets.length ? { mcpTargets } : {}),
+        ...(group ? { groupMembers: [...new Set(group.users.map(user => user.openDingtalkId))] } : {}),
+        ...(reports ? { reportAuthors: reports.reports.map(report => ({ reportId: report.reportId, staffId: report.creatorUserId, createTime: report.createTime })) } : {}) }]
     }
-    const recordQuery: NonNullable<ScheduledToolExecution['recordQuery']> = async (tool, action, result, signal) => {
+    const recordQuery: NonNullable<ScheduledToolExecution['recordQuery']> = async (tool, action, result, signal, args) => {
       if (!currentOwner() || signal?.aborted) return
       await this.repository.update(scope, data => {
         const run = active(data, signal)
-        if (run) recordQueryResult(run, tool, action, result)
+        if (run) recordQueryResult(run, tool, action, result, args)
       })
     }
     return { isActive: async signal => !!active(await this.repository.read(scope), signal), recordQuery,
@@ -222,38 +366,88 @@ export class ScheduledOperations {
       const replayKey = operation.replayIdentity && createHash('sha256').update(JSON.stringify([tool, ...operation.replayIdentity])).digest('hex')
       const target = operation.target && /^[^\p{Cc}\p{Bidi_Control}]{1,256}$/u.test(operation.target) ? operation.target : undefined
       const action = operation.dingTalkAction ?? operation.action
-      const entry = { key, tool, ...(wechatItem ? { wechatItem } : {}), ...(target ? { target } : {}), ...(operation.dingTalkAction ? { dingTalkAction: operation.dingTalkAction } : {}) }
+      const mcpLabel = operation.mcp?.label.replace(/[\p{Cc}\p{Bidi_Control}]/gu, '').trim().slice(0, 256)
+      const baseEntry = { key, tool, ...(wechatItem ? { wechatItem } : {}), ...(target ? { target } : {}),
+        ...(mcpLabel ? { mcpLabel } : {}), ...(operation.dingTalkAction ? { dingTalkAction: operation.dingTalkAction } : {}) }
+      let idempotencyKey: string | undefined
       const started = await this.repository.update(scope, data => {
         const run = authorized(data)
         if (!run) return 'inactive'
-        if (!conditionAllowsSubmission(run, tool, action, target)) return 'condition-not-met'
+        const mcp = operation.mcp && mcpActionFor(run, tool, operation.mcp.arguments)
+        if (mcp?.denied) {
+          const blockedKey = createHash('sha256').update(JSON.stringify([key, mcp.denied])).digest('hex')
+          const operations = run.operations ??= []
+          if (operations.length < 256 && !operations.some(item => item.key === blockedKey)) operations.push({
+            ...baseEntry, key: blockedKey, status: 'not-executed', reason: mcp.denied,
+          })
+          return mcp.denied
+        }
+        if (!operation.mcp && !conditionAllowsSubmission(run, tool, action, target)) return 'condition-not-met'
+        const entry = { ...baseEntry, ...(mcp?.action ? { mcpRequirementId: mcp.action.id, target: mcp.action.target,
+          ...(mcp.targetHash ? { mcpTargetHash: mcp.targetHash } : {}) } : {}),
+          ...(mcp?.queryId ? { mcpQueryId: mcp.queryId } : {}) }
         const operations = run.operations ??= []
+        const dynamicRecipient = run.plan?.completionRequirements?.some(item => item.kind === 'action' &&
+          item.reportRecipients && item.tool === tool && item.action === action && !!target)
+        if (dynamicRecipient) {
+          const previous = operations.filter(item => item.tool === tool && item.dingTalkAction === action && item.target === target)
+          if (previous.some(item => item.status === 'unknown' || item.status === 'submitting')) return 'unknown'
+          if (previous.some(item => item.status === 'succeeded')) return 'succeeded'
+        }
         // WeChat already uses the authorized text or file slot below.
-        const existing = existingSubmission(operations, key, operation.occurrenceScoped && !wechatItem ? replayKey : undefined)
+        const existingAction = mcp?.action && operations.find(item => item.tool === tool && item.mcpRequirementId === mcp.action.id &&
+          (item.status === 'succeeded' || item.status === 'unknown' || item.status === 'submitting' || item.status === 'failed'))
+        const existing = existingAction ?? existingSubmission(operations, key, operation.occurrenceScoped && !wechatItem ? replayKey : undefined)
         if (wechatItem && operations.some(item => item.wechatItem === wechatItem && item.status === 'succeeded' && item.key !== key)) return 'already-delivered'
         if (wechatItem && operations.some(item => item.wechatItem === wechatItem && (item.status === 'unknown' || item.status === 'submitting'))) return 'unknown'
         // Each scheduled message delivery belongs to its occurrence. Other business mutations retain their replay protection.
-        if (!operation.occurrenceScoped && !run.manualRetry && replayKey && (!existing || existing.reason === 'previous-submission-uncertain') && data.occurrences.some(other =>
-          other.id !== run.id && other.definitionId === run.definitionId && other.operations?.some(item =>
-            item.replayKey === replayKey && (item.status === 'unknown' || item.status === 'submitting')))) {
+        const retry = mcp?.action && mcpRetrySource(data.occurrences, run, key, tool, mcp.action.id)
+        const previous = retry?.prior
+        const uncertain = operation.mcp ? retry?.incomplete || previous && previous.operation.status !== 'succeeded'
+          : !run.manualRetry && replayKey && data.occurrences.some(other =>
+            other.id !== run.id && other.definitionId === run.definitionId && other.operations?.some(item =>
+              item.replayKey === replayKey && (item.status === 'unknown' || item.status === 'submitting')))
+        if (!operation.occurrenceScoped && uncertain && (!existing || existing.reason === 'previous-submission-uncertain')) {
           if (!existing && operations.length < 256) operations.push({ ...entry, status: 'not-executed', reason: 'previous-submission-uncertain' })
           return 'previous-submission-uncertain'
         }
+        if (existingAction?.status === 'succeeded' && !sameMcpTarget(existingAction, entry)) return 'target-unverified'
         if (existing?.reason === 'previous-submission-uncertain' ||
-            existing?.status === 'not-executed' && existing.reason === 'connection-unavailable') operations.splice(operations.indexOf(existing), 1)
+            existing?.status === 'not-executed' && (existing.reason === 'connection-unavailable' ||
+              !!operation.mcp && existing.reason === 'authentication-required')) operations.splice(operations.indexOf(existing), 1)
         else if (existing) return existing.status === 'submitting' ? 'unknown'
           : existing.status === 'not-executed' && (existing.reason === 'read-diagnostic-rejected' || existing.reason === 'diagnostic-rejected') ? existing.reason : existing.status
+        if (previous?.operation.status === 'succeeded') {
+          if (operations.length >= 256) return 'limit'
+          const planned = mcp?.action
+          const previousPlan = previous.source.plan.completionRequirements?.find(item =>
+            item.kind === 'action' && item.id === previous.operation.mcpRequirementId)
+          if (!sameMcpTarget(previous.operation, entry) || previousPlan?.kind !== 'action' || previousPlan.action !== planned?.action ||
+              !isDeepStrictEqual(previousPlan.mcpTarget, planned.mcpTarget) || !isDeepStrictEqual(previousPlan.mcpArguments, planned.mcpArguments))
+            return 'target-unverified'
+          const sameConfirmation = previousPlan?.kind === 'action' && planned && previousPlan.target === planned.target &&
+            previousPlan.action === planned.action && isDeepStrictEqual(previousPlan.mcpConfirmation, planned.mcpConfirmation)
+          const delivery = planned ? { action: planned.action, target: planned.target,
+            confirmation: sameConfirmation && previous.operation.delivery?.confirmation === 'confirmed' ? 'confirmed' as const : 'submitted' as const } : undefined
+          operations.push({ ...entry, ...(replayKey ? { replayKey } : {}), status: 'succeeded', ...(delivery ? { delivery } : {}) })
+          return 'succeeded'
+        }
         // A separate explicit recipient can still be served. Do not assume that
         // writes to the same recipient, or writes with no recipient, are independent.
         if (operations.some(item => (item.status === 'unknown' || item.status === 'submitting') &&
+          !(entry.mcpQueryId && item.mcpQueryId && entry.mcpQueryId !== item.mcpQueryId) &&
           (!entry.target || !item.target || item.tool !== entry.tool || item.target === entry.target))) return 'blocked-by-uncertain'
         if (operations.length >= 256) return 'limit'
         operations.push({ ...entry, ...(replayKey ? { replayKey } : {}), status: 'submitting' })
+        if (mcp?.action) idempotencyKey = createHash('sha256').update(JSON.stringify([
+          'scheduled-custom-mcp', scope.enterpriseId, scope.memberId, run.definitionId, retry?.originId ?? run.id, tool, mcp.action.id,
+        ])).digest('hex')
         return 'started'
       })
       if (started !== 'started') return started === 'succeeded'
         ? { text: '该操作在本次定时任务中已成功，不再重复提交。', isError: false }
-        : started === 'condition-not-met' ? { text: '未核实触发条件成立，未提交该操作。请检查必要查询结果，不要改用其他方式发送。', isError: true, notExecuted: true }
+        : started === 'condition-not-met' ? { text: '未核实触发条件及接收目标，未提交该操作。请检查必要查询结果，不要改用其他方式发送。', isError: true, notExecuted: true, scheduledReason: started }
+        : started === 'target-unverified' ? { text: '调用与本次工作计划中的 MCP 工具、参数或目标不匹配，未提交。请检查工作计划。', isError: true, notExecuted: true, scheduledReason: started }
         : started === 'unknown' ? { text: '先前提交结果待核实，未再次提交。', isError: true, executionUncertain: true }
         : started === 'previous-submission-uncertain' ? { text: '此前相同操作的提交结果不明，本次未重复提交。', isError: true, notExecuted: true, scheduledReason: started }
         : started === 'read-diagnostic-rejected' ? { text: '只读排查未执行：客户端不允许调试参数。', isError: true, notExecuted: true, scheduledReason: 'read-diagnostic-rejected' }
@@ -270,8 +464,8 @@ export class ScheduledOperations {
         const current = latest && authorized(latest)
         if (!latest) result = { text: '操作未执行：无法确认当前定时任务仍可执行。', isError: true, notExecuted: true }
         else if (current?.operations?.some(item => item.key === key && item.status === 'submitting') &&
-            conditionAllowsSubmission(current, tool, action, target)) {
-          try { result = await invoke() }
+            (operation.mcp ? !mcpActionFor(current, tool, operation.mcp.arguments).denied : conditionAllowsSubmission(current, tool, action, target))) {
+          try { result = await invoke(idempotencyKey) }
           catch (error) {
             rejectedDiagnostic = error instanceof ConnectorInputError && operation.diagnostic === true
             result = error instanceof ConnectorInputError ? { text: `操作未执行：${error.message}`, isError: true, notExecuted: true,
@@ -298,8 +492,25 @@ export class ScheduledOperations {
           if (reason) entry.reason = reason
           if (rejectedDiagnostic) entry.impact = 'auxiliary'
           if (delivery) entry.delivery = delivery
+          if (entry.status === 'succeeded' && entry.mcpRequirementId) {
+            const required = run?.plan.completionRequirements?.find(item => item.kind === 'action' && item.id === entry.mcpRequirementId)
+            if (required?.kind === 'action') {
+              const confirmation = required.mcpConfirmation
+              const confirmed = confirmation && isDeepStrictEqual(scheduledValueAtPath(resultData(result), confirmation.path), confirmation.equals)
+              entry.delivery = { action: required.action, target: required.target, confirmation: confirmed ? 'confirmed' : 'submitted' }
+            }
+          }
+          if (entry.status === 'succeeded' && run?.plan?.completionRequirements?.some(item => item.kind === 'action' &&
+            item.reportRecipients && item.tool === tool && item.action === action)) {
+            let response: unknown
+            try { response = JSON.parse(result.text) } catch { /* An unstructured reply cannot confirm delivery. */ }
+            const submission = reportReplySubmission.safeParse(response).data
+            entry.status = 'unknown'
+            entry.reason = 'submission-uncertain'
+            if (submission) entry.platformTaskId = submission.data.result.openTaskId
+          }
           if (run && entry.status === 'succeeded' && operation.recordSuccessfulQuery && result.text.trim() && active(data, signal) === run) {
-            recordQueryResult(run, tool, undefined, result)
+            recordQueryResult(run, tool, undefined, result, undefined, operation.mcp?.arguments)
           }
         })
       } catch {

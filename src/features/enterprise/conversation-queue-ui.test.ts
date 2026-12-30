@@ -42,6 +42,7 @@ const dependencies: Record<string, unknown> = {
   './attachments/AttachmentDropZone': { AttachmentDropZone },
   './attachments/FileMentionPicker': { FileMentionPicker: empty, FileMentionChips: empty, useFileMention: ({ text }: { text: string }) => ({ submissionText: text, ...attachmentDraft }) },
   './attachments/FileMentionEditor': { FileMentionEditor: React.forwardRef<HTMLTextAreaElement, React.ComponentPropsWithoutRef<'textarea'> & { mention: unknown }>(({ mention: _mention, ...props }, ref) => React.createElement('textarea', { ...props, ref })) },
+  './slash/SlashCommandPicker': { SlashCommandPicker: empty, ComposerSkillChips: empty, useSlashCommand: () => ({ expanded: false, editorAria: {}, onSelectCaret() {}, change() {}, keyDown() {}, compositionStart() {}, compositionEnd() {} }), mergeComposerAria: () => ({}) },
   '../workspace/ResultFileCard': { resultFileRequest: () => null },
   '../../features/enterprise/conversation-media': { useConversationMedia: () => ({ results: [] }) },
   '../../features/enterprise/conversation-sessions': sessions,

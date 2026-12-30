@@ -5,6 +5,7 @@ import { terminalScheduledRuns } from './scheduled-task-state'
 import { localDateTime } from './zoned-time'
 import { previewScheduledWechatIntent } from './scheduled-wechat-delivery'
 import { WECHAT_SEND_TOOL } from './wechat-connector'
+import { scheduledReportRecipients } from './scheduled-report-recipients'
 
 type EvidenceSnapshot = Pick<ArrangementExecutionSnapshot, 'nodes'>
 export interface ScheduledAttachmentEvidence {
@@ -39,11 +40,34 @@ export function scheduledCompletionIssue(run: ScheduledOccurrence, execution?: E
       if (!run.queryEvidence?.some(entry => entry.id === item.id)) return scheduledOutcomeMissing('未核实必要查询成功，请检查查询记录。')
       continue
     }
+    if (item.reportRecipients) {
+      const recipients = scheduledReportRecipients(run, item)
+      if (!recipients) return scheduledOutcomeMissing('未核实完整日志、群成员、日志发件人身份及日志内容，无法确定回复对象。')
+      if (run.operations?.some(operation => operation.tool === item.tool && operation.dingTalkAction === item.action &&
+        (operation.status === 'submitting' || operation.status === 'unknown'))) {
+        return scheduledOutcomeMissing('至少一条日志回复的发送结果尚未核实。')
+      }
+      for (const recipient of recipients) {
+        const match = successes.find(operation => !used.has(operation.key) && operation.tool === item.tool &&
+          (operation.delivery?.action ?? operation.dingTalkAction) === item.action &&
+          (operation.delivery?.target ?? operation.target) === recipient)
+        if (!match) return scheduledOutcomeMissing('至少一位有有效日志的群成员尚未成功收到回复。')
+        used.add(match.key)
+        submitted ||= match.delivery?.confirmation === 'submitted'
+      }
+      continue
+    }
     if (item.when) {
       const evidence = run.queryEvidence?.find(entry => entry.id === item.when!.queryId)
       const condition = evidence?.conditions.find(test => test.actionId === item.id)
       if (!condition) return scheduledOutcomeMissing('查询结果不足以判断触发条件，不能认定无需执行。')
       if (!condition.met) continue
+    }
+    const mcpMatch = successes.find(operation => !used.has(operation.key) && operation.tool === item.tool && operation.mcpRequirementId === item.id)
+    if (mcpMatch) {
+      used.add(mcpMatch.key)
+      submitted ||= mcpMatch.delivery?.confirmation !== 'confirmed'
+      continue
     }
     const attachment = item.attachment
     // A DingTalk ID can be resolved to a name only by the confirmed send timeline.

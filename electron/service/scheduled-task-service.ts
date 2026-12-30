@@ -20,7 +20,7 @@ import type { ScheduledRepository } from '../data/scheduled-task-store'
 import { WriteChain } from '../data/write-chain'
 import { TimeoutError, withTimeout } from '../common/with-timeout'
 import { ScheduledPlanningTimeout } from '../errors/scheduled-planning'
-import { scheduledPlanningContext, type ScheduledPlanningContext } from '../domain/scheduled-planning'
+import { scheduledPlanningContext, type ScheduledPlanningContext, type ScheduledPlanningMcp } from '../domain/scheduled-planning'
 import { ScheduledDispatcher, type ScheduledRunnerPort, type ScheduledRunIntent } from './scheduled-dispatcher'
 import { ScheduledTimer } from './scheduled-timer'
 import { logger } from '../common/logger'
@@ -126,6 +126,7 @@ export interface ScheduledServiceOptions {
   nativeScriptsForNewDefinitions?: boolean
   connectorRevision?(scope: TaskOwnerScope): Promise<string | null>
   connectorSnapshot?(scope: TaskOwnerScope, workspaceDir: string): Promise<{ revision: string | null; catalog: ScheduledConnectorCatalog }>
+  customMcpCatalog?(scope: TaskOwnerScope, workspaceDir: string, signal: AbortSignal): Promise<ScheduledPlanningMcp[]>
   isolatedDevelopmentProfile?: boolean
   now?: () => number
 }
@@ -506,7 +507,7 @@ export class ScheduledTaskService {
     if (checkConnectors && snapshot.plan && snapshot.planInputKey === planInputKey(snapshot.input) && connectorCatalog) {
       this.assertConnectorAuthorization(snapshot.input, snapshot.plan, connectorCatalog)
     }
-    if (snapshot.plan && snapshot.planInputKey === planInputKey(snapshot.input) && !scheduledCompletionContractIssue(snapshot.plan, connectorCatalog ?? snapshot.connectorCatalog) &&
+    if (snapshot.plan && snapshot.planInputKey === planInputKey(snapshot.input) && !scheduledCompletionContractIssue(snapshot.plan, connectorCatalog ?? snapshot.connectorCatalog, snapshot.input) &&
       !missingScheduledImageContract(snapshot.input.goal, snapshot.plan) &&
       !scheduledClientImageMismatch(snapshot.input.clientImages, snapshot.plan) &&
       (!wechatFile || !scheduledWechatFileMismatch(snapshot.plan, wechatFile))) return snapshot
@@ -555,9 +556,13 @@ export class ScheduledTaskService {
     let result: NonNullable<ScheduledDefinition['plan']> | { status: 'blocked'; reasons: string[] }
     const planSchema = raw.clientImages ? employeePlanSchema : employeePlanSchemaForGoal(raw.goal)
     if (input.mode === 'empty-text') throw new AppError('INVALID_STATE', { message: retiredScheduledExecutionMessage })
-    const connectorCatalog = input.localWorkspaceIdentity ? undefined : (await this.options.connectorSnapshot?.(scope, input.workDir))?.catalog
+    const [connectorSnapshot, customMcp] = input.localWorkspaceIdentity ? [undefined, undefined] : await Promise.all([
+      this.options.connectorSnapshot?.(scope, input.workDir),
+      this.options.customMcpCatalog?.(scope, input.workDir, signal),
+    ])
+    const connectorCatalog = connectorSnapshot?.catalog
     check()
-    const context = scheduledPlanningContext(input, connectorCatalog)
+    const context = scheduledPlanningContext(input, connectorCatalog, customMcp)
     if (input.mode === 'general') {
       if (!this.options.authorizeModel) throw new AppError('INVALID_STATE')
       const grant = await withTimeout(this.options.authorizeModel(input.modelId), 60000, 'scheduled-model-authorization')
@@ -585,7 +590,7 @@ export class ScheduledTaskService {
     check()
     if (result.status === 'blocked') throw new AppError('INVALID_ARGUMENT', { message: result.reasons.join('；') })
     if (checkConnectors && connectorCatalog) this.assertConnectorAuthorization(raw, result, connectorCatalog)
-    const completionIssue = scheduledCompletionContractIssue(result, connectorCatalog)
+    const completionIssue = scheduledCompletionContractIssue(result, connectorCatalog, input)
     if (completionIssue) throw new AppError('PLANNING_FAILED', { message: completionIssue, details: { stage: 'completion-contract' } })
     if (scheduledReadOnlyOutputDenied(raw, result)) throw new AppError('INVALID_ARGUMENT', { message: scheduledReadOnlyOutputIssue.message })
     const deliveryCount = result.kind === 'arrangement' ? result.nodes.reduce((count, node) => count + node.deliverables.length, 0) : result.deliverables.length
@@ -720,7 +725,7 @@ export class ScheduledTaskService {
       throw new AppError('INVALID_STATE', { message: '微信定时任务仅支持本地文件工作，不启用包含外部操作或媒体生成的计划。' })
     }
     const connectorSnapshot = snapshot.input.localWorkspaceIdentity ? undefined : await this.options.connectorSnapshot?.(scope, snapshot.input.workDir)
-    const completionIssue = snapshot.plan && scheduledCompletionContractIssue(snapshot.plan, connectorSnapshot?.catalog)
+    const completionIssue = snapshot.plan && scheduledCompletionContractIssue(snapshot.plan, connectorSnapshot?.catalog, snapshot.input)
     if (completionIssue) throw new AppError('INVALID_STATE', { message: completionIssue, details: { stage: 'completion-contract' } })
     if (snapshot.plan && connectorSnapshot) this.assertConnectorAuthorization(snapshot.input, snapshot.plan, connectorSnapshot.catalog)
     const connectorRevision = snapshot.input.localWorkspaceIdentity ? null : connectorSnapshot?.revision ?? null

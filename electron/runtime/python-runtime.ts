@@ -7,7 +7,7 @@ import { PYTHON_FILE_LIMIT } from '../../src/shared/python-tool'
 import { applicationResourcesDirectory } from '../data/application-resources'
 import { redactText } from '../common/redact'
 import { withSuccessfulScriptOutput, type ScriptExecutionResult } from './script-execution'
-import { copyScriptInputDirectory, pythonPathPart, pythonScratchOverBudget, pythonTreeBudget, scanPythonTree, PythonFileError, type ScriptInputDirectory } from '../data/python-file-tree'
+import { copyScriptInputDirectory, pythonErrno, pythonPathPart, pythonScratchOverBudget, pythonTreeBudget, scanPythonTree, PythonFileError, type ScriptInputDirectory } from '../data/python-file-tree'
 
 export const PYTHON_CODE_LIMIT = 64 * 1024
 export const PYTHON_TIMEOUT_SECONDS = 60
@@ -86,6 +86,13 @@ export async function readPythonFile(path: string, limit: number): Promise<Buffe
   return (await inspectPythonFile(path, limit)).bytes
 }
 
+export async function readScriptBinaryOutput(path: string): Promise<Buffer | undefined> {
+  return readPythonFile(path, PYTHON_FILE_LIMIT).catch(error => {
+    if (!pythonErrno(error, 'ENOENT')) throw error
+    return undefined
+  })
+}
+
 export function pythonGuestFilename(name: string): boolean {
   return pythonPathPart(name)
 }
@@ -131,7 +138,7 @@ export async function runPython(executable: string, code: string, signal?: Abort
     await withSuccessfulScriptOutput(result, signal, async () => {
       const folder = join(work, 'outputs')
       if ((outputs.length || binary !== undefined) && await realpath(folder) !== folder) throw new Error('Python output folder changed.')
-      if (binary !== undefined) binaryFile = await readPythonFile(join(folder, binary), PYTHON_FILE_LIMIT)
+      if (binary !== undefined) binaryFile = await readScriptBinaryOutput(join(folder, binary))
       if (outputs.length) {
         const entries = await scanPythonTree(folder, { account: pythonTreeBudget('output'), files: outputs, signal })
         for (const entry of entries) {

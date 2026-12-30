@@ -53,27 +53,27 @@ it('does not move a script to the background when its total deadline comes first
   }
 })
 
-it('shares a per-work limit across engines, and claims cancellation only after acknowledgement', async () => {
+it('allows one work to fill the global limit across engines and releases a cancelled slot only after acknowledgement', async () => {
   const updates: ScriptJobSnapshot[] = []
   const manager = new ScriptJobManager({ onChange: update => updates.push(update) })
-  const gates = [0, 1, 2].map(() => scriptJobDeferred<ScriptExecutionResult>())
+  const gates = Array.from({ length: 6 }, () => scriptJobDeferred<ScriptExecutionResult>())
   const starts: number[] = []
   const receipts = await Promise.all(gates.map((gate, index) => manager.submit({ ...request, callId: `call-${index}`,
     engine: index === 1 ? 'powershell' : 'python', background: true,
     run: async ({ started }) => { starts.push(index); started(); return gate.promise } })))
   const first = receipts[0]!.job.jobId
-  const last = receipts[2]!.job.jobId
-  assert.deepEqual(starts, [0, 1])
+  const last = receipts[5]!.job.jobId
+  assert.deepEqual(starts, [0, 1, 2, 3, 4])
   assert.equal(manager.cancel({ ...owner, taskId: 'other' }, first), false)
   assert.equal(manager.get(owner, last)?.state, 'queued')
   assert.equal(manager.cancel(owner, first), true)
   assert.equal(manager.get(owner, first)?.state, 'cancelling')
+  assert.equal(manager.get(owner, last)?.state, 'queued')
   gates[0]!.resolve(cancelled)
   await setImmediate()
-  assert.deepEqual(starts, [0, 1, 2])
+  assert.deepEqual(starts, [0, 1, 2, 3, 4, 5])
   assert.equal(manager.get(owner, first)?.state, 'cancelled')
-  gates[1]!.resolve(ok)
-  gates[2]!.resolve(ok)
+  for (const gate of gates.slice(1)) gate.resolve(ok)
   await setImmediate()
   assert.equal(updates.filter(job => job.jobId === first && job.endedAt !== undefined).length, 1)
 })
@@ -149,7 +149,7 @@ it('keeps the foreground receipt when exit wins while the handoff is being store
   assert.deepEqual(written.map(job => job.version), [1, 2, 3, 4, 5])
 })
 
-it('retains a concurrency slot when no reaping evidence exists, even without a startup frame', async () => {
+it('keeps new and restored unknown jobs visible without using execution slots', async () => {
   const manager = new ScriptJobManager()
   const active = scriptJobDeferred<ScriptExecutionResult>()
   const first = await manager.submit({ ...request, run: async ({ reapUnknown }) => {
@@ -157,13 +157,16 @@ it('retains a concurrency slot when no reaping evidence exists, even without a s
     throw new Error('broker disconnected')
   } })
   assert.equal(first.job.state, 'unknown')
-  await manager.submit({ ...request, callId: 'active', background: true, run: async ({ started }) => {
-    started()
-    return active.promise
-  } })
-  const queued = await manager.submit({ ...request, callId: 'queued', background: true, run: async () => assert.fail('overlap') })
-  assert.equal(manager.get(owner, queued.job.jobId)?.state, 'queued')
-  assert.equal(manager.cancel(owner, queued.job.jobId), true)
+  manager.restore({ ...first.job, jobId: 'restored-job', callKey: 'restored-call' })
+  let starts = 0
+  await Promise.all(Array.from({ length: 5 }, (_, index) => manager.submit({ ...request, callId: `active-${index}`,
+    background: true, run: async ({ started }) => {
+      started()
+      starts++
+      return active.promise
+    } })))
+  assert.equal(starts, 5)
+  assert.deepEqual(manager.list(owner).filter(job => job.state === 'unknown').map(job => job.jobId), [first.job.jobId, 'restored-job'])
   active.resolve(ok)
   await manager.stopWork(owner)
 })
@@ -280,7 +283,7 @@ it('shutdown waits for the review checkpoint after a terminal write failure', as
 
 it('rechecks a queued job authorization without starting a revoked script', async () => {
   const manager = new ScriptJobManager()
-  const gates = [0, 1].map(() => scriptJobDeferred<ScriptExecutionResult>())
+  const gates = Array.from({ length: 5 }, () => scriptJobDeferred<ScriptExecutionResult>())
   await Promise.all(gates.map((gate, index) => manager.submit({ ...request, callId: `occupy-${index}`, background: true,
     run: async ({ started }) => { started(); return gate.promise } })))
   let authorized = true, started = false
