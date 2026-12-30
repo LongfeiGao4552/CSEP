@@ -34,7 +34,7 @@ const MAIN: { name: AppRouteName; label: string; route: AppRoute }[] = [
   { name: 'employees', label: '硅基员工', route: { name: 'employees' } },
   { name: 'arrange', label: '安排工作', route: { name: 'arrange' } },
   { name: 'records', label: '工作记录', route: { name: 'records' } },
-  { name: 'skills', label: '员工技能', route: { name: 'skills' } },
+  { name: 'skills', label: '技能库', route: { name: 'skills' } },
 ];
 
 /** 详情页算在它的列表页下面：员工详情亮「硅基员工」，工作详情亮「工作记录」。 */

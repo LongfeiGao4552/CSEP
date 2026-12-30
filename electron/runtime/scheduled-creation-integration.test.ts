@@ -5,7 +5,7 @@ import { promises as fs } from 'node:fs'
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { CONVERSATION_SCHEDULE_EVENT, conversationScheduleReceiptSchema, scheduledCreationRequestSchema, scheduledCreationSchema,
+import { CONVERSATION_SCHEDULE_EVENT, CREATE_SCHEDULED_TASK_TOOL, conversationScheduleReceiptSchema, scheduledCreationRequestSchema, scheduledCreationSchema,
   type ScheduleInterpretation, type ScheduledCreationRequest } from '../../src/shared/scheduled-creation'
 import type { ArrangementWorkPlan, EmployeeWorkPlan } from '../../src/shared/scheduled-tasks'
 import { localDateTime } from '../../src/shared/zoned-time'
@@ -28,6 +28,8 @@ import { AppError } from '../errors/app-error'
 import type { ScheduleInput } from '../../src/shared/scheduled-tasks'
 import { conversationScheduleToolDefinition } from '../pi/sdk/pi-conversation-schedule'
 import { DELETE_SCHEDULED_TASK_TOOL, UPDATE_SCHEDULED_TASK_TOOL, type ScheduleManagementReceipt } from '../../src/shared/scheduled-management'
+import { CONNECT_TASK_CONNECTOR } from '../../src/shared/tool-approval'
+import type { ToolAuthorizationRequest } from '../../src/shared/types'
 
 for (const scenario of ['general', 'workspace-file'] as const) {
   const workspaceFile = scenario === 'workspace-file'
@@ -218,6 +220,122 @@ const catalog = [
   { subscriptionId: 'analyst', name: 'Analyst', position: 'Research analyst', description: 'Research and verify findings', functionalCategory: 'research', allowedModels: [modelId] },
   { subscriptionId: 'writer', name: 'Writer', position: 'Report writer', description: 'Write reports from evidence', functionalCategory: 'reporting', allowedModels: [modelId] },
 ]
+
+for (const scenario of ['connected', 'connect', 'decline', 'approval-without-authorization', 'invalid-plan', 'host-routed-failure'] as const) {
+  test(`conversation schedule keeps its draft and handles connector approval or failure in the original turn (${scenario})`, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'csep-schedule-connector-')))
+    const now = Date.parse('2026-11-25T06:36:00Z')
+    const hostRouted = scenario === 'host-routed-failure'
+    const invalidPlan = scenario === 'invalid-plan' || hostRouted
+    const willEnable = scenario === 'connected' || scenario === 'connect'
+    const original = '给钉钉用户测试收件人发送消息：测试。'
+    const candidate: ScheduleInterpretation = { status: 'ready', questions: [], reasons: [], task: {
+      title: '定时发送验收消息', goal: original, deliverables: ['报告及钉钉发送结果'],
+      execution: { mode: 'general', subscriptionId: null },
+      schedule: { kind: 'once', timezone: 'Asia/Shanghai', localDateTime: '2026-11-25T14:40', expression: null, description: null },
+    } }
+    const storage = new ScheduledTaskStore(root), runs = new TaskRunStore(root)
+    const tasks = new TaskManager(root, null, undefined, runs)
+    const owner = { currentScope: () => tasks.getCurrentUserScope() }
+    const employee = { subscriptionId: 'analyst', modelId, gatewayUrl: 'http://gateway.invalid' }
+    const forbidden = () => assert.fail('No external operation should run during creation')
+    let authorized = scenario === 'connected' || invalidPlan
+    let planningCalls = 0
+    const schedules = new ScheduledTaskService({ repository: storage, scope: owner, now: () => now, employee: async () => employee,
+      authorizeModel: async () => employee,
+      connectorSnapshot: async () => ({ revision: authorized ? 'dingtalk-approved' : null, catalog: {
+        version: 1, connectors: authorized ? [{ id: 'dingtalk', revision: '1', tools: [],
+          authorization: { remote: false, account: 'a'.repeat(64) } }] : [],
+      } }),
+      planner: async () => {
+        planningCalls++
+        return { ...employeePlan, instruction: original, completionRequirements: [
+          { kind: 'action', id: 'send', tool: authorized && !invalidPlan ? 'dingtalk_execute' : 'unregistered_send_tool',
+            action: 'chat message send', target: '测试收件人' },
+        ] }
+      },
+      runner: { prepare: forbidden, launch: forbidden, inspect: forbidden, cancel: forbidden },
+    })
+    const creations = new ScheduledCreationService({ repository: storage, scope: owner, schedules, now: () => now,
+      catalog: async () => catalog, authorize: async () => employee, validateWorkspace: async () => {},
+      interpret: async () => ({ ...candidate, status: 'needs_input', questions: [{ field: 'schedule', question: '几点执行？' }] }),
+    })
+    const approvals: ToolAuthorizationRequest[] = []
+    let followupPrompt: string | undefined
+    let workerRuns = 0
+    let modelReason: string | undefined
+    const runtime = new TaskRuntime({ taskManager: tasks, taskRunStore: runs, resolveEmployee: () => employee,
+      getRefreshToken: () => 'fixture', onAuthenticationRequired() {}, onEvent() {},
+      onApprovalRequest: approval => { approvals.push(approval) },
+      submitConversationSchedule: (request, review) => creations.submitConversation(request, { ...review, receivedAt: now }),
+      createWorker: options => ({ async run(prompt) {
+        workerRuns++
+        if (hostRouted) {
+          if (workerRuns === 1) {
+            const file = join(options.context.sessionDir, 'fixture.jsonl')
+            await fs.mkdir(options.context.sessionDir, { recursive: true })
+            await writeFile(file, '{}\n', 'utf8')
+            await options.onSessionCreated?.({ sessionId: 'fixture', sessionFile: file })
+            assert.equal((await options.context.conversationSchedule!()).status, 'needs_input')
+          } else {
+            followupPrompt = prompt
+          }
+          return
+        }
+        const tool = conversationScheduleToolDefinition(options.context.conversationSchedule!)
+        const result = await tool.execute('creation', { action: 'new', candidate }, undefined, undefined, {} as never)
+        const [content] = result.content
+        assert.equal(content?.type, 'text')
+        const receipt = conversationScheduleReceiptSchema.parse(JSON.parse(content.text))
+        assert.equal(options.shouldYieldAfterToolTurn?.([{ toolName: CREATE_SCHEDULED_TASK_TOOL }]), willEnable)
+        if (receipt.status === 'failed') {
+          modelReason = receipt.message
+          assert.equal((await options.context.conversationSchedule!()).status, 'failed', 'A second tool call cannot create another draft')
+        }
+      }, async abort() {}, async dispose() {} }),
+    })
+    t.after(async () => { creations.stop(); schedules.stop(); await runtime.stopAll(); await rm(root, { recursive: true, force: true }) })
+    await tasks.initialize()
+    await tasks.setCurrentUser(scope.memberId, scope.enterpriseId)
+    const chat = await tasks.createTask(candidate.task.title!, hostRouted ? original : '今日14:40定时执行。' + original, root, employee.subscriptionId)
+    const wait = async (predicate: () => boolean, reason: string) => {
+      const deadline = Date.now() + 5000
+      while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+      assert.ok(predicate(), reason)
+    }
+    const idle = () => wait(() => !runtime.hasConversationRun(chat.id), 'conversation should settle')
+    await runtime.executeTask(chat.id, { conversation: true })
+    let originalDefinitionId: string | undefined
+    if (!authorized) {
+      await wait(() => approvals.length === 1, 'connector request should be emitted before creation fails')
+      assert.equal(approvals[0]!.toolName, CONNECT_TASK_CONNECTOR)
+      assert.equal(approvals[0]!.taskId, chat.id)
+      assert.deepEqual(approvals[0]!.input, { connectorId: 'dingtalk' })
+      const [draft] = (await storage.read(scope)).definitions
+      assert.ok(draft)
+      assert.equal(draft.enabled, false)
+      originalDefinitionId = draft.id
+      authorized = scenario === 'connect'
+      assert.equal(runtime.respondToApproval({ requestId: approvals[0]!.requestId, approved: scenario !== 'decline' }), true)
+    }
+    if (hostRouted) {
+      await idle()
+      await runtime.continueConversation(chat.id, '北京时间14:40', { messageId: randomUUID() })
+    }
+    await idle()
+    const { definitions, creations: drafts, occurrences } = await storage.read(scope)
+    assert.equal(definitions.length, 1)
+    assert.equal(drafts?.length, 1)
+    assert.equal(definitions[0]!.enabled, willEnable)
+    assert.equal(drafts?.[0]?.stage, willEnable ? 'completed' : 'failed')
+    assert.equal(occurrences.length, 0)
+    if (originalDefinitionId) assert.equal(definitions[0]!.id, originalDefinitionId)
+    assert.equal(planningCalls, scenario === 'connect' || scenario === 'approval-without-authorization' ? 2 : 1)
+    assert.equal(approvals.length, originalDefinitionId ? 1 : 0)
+    if (hostRouted) assert.match(followupPrompt ?? '', /本轮定时任务创建回执.*\n.*未注册的业务工具/)
+    else if (!willEnable) assert.match(modelReason ?? '', invalidPlan ? /未注册的业务工具/ : /没有可用的钉钉授权/)
+  })
+}
 
 for (const scenario of ['contextual-login', 'contextual-login-cancel', 'contextual-login-pending', 'contextual-login-logout', 'contextual-login-mismatch', 'contextual-website', 'direct', 'confirm', 'clarify', 'deny', 'interrupt', 'contextual-reply', 'contextual-retry', 'contextual-elapsed', 'contextual-ambiguous', 'contextual-timeout', 'contextual-restart', 'contextual-restart-semantic', 'contextual-no-draft'] as const) {
   test(`conversation schedule continuation (${scenario}) preserves task requirements`, { timeout: 15000 }, async t => {

@@ -16,6 +16,7 @@ import { TaskMetadataStore } from '../data/task-metadata-store'
 import { WorkPlanStore } from '../data/work-plan-store'
 import { TaskService } from '../service/task-service'
 import { ConversationService } from '../service/conversation-service'
+import { ConversationMcpDrafts } from '../service/conversation-mcp-drafts'
 import type { EmployeeAuthorizer } from '../service/employee-authorizer'
 import { ArrangementDiagnosticStore } from '../data/arrangement-diagnostic-store'
 import { ArrangementDiagnosticService } from '../service/arrangement-diagnostic-service'
@@ -41,6 +42,79 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, budgetMs = 6
     await new Promise(resolve => setTimeout(resolve, 10))
   }
 }
+
+test('desktop follow-up saves its MCP before inference and never requests the manual form for submitted JSON', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'conversation-mcp-queue-'))
+  const owner = { memberId: 'member', enterpriseId: 'enterprise' }
+  const manager = new TaskManager(root)
+  await manager.initialize()
+  await manager.setCurrentUser(owner.memberId, owner.enterpriseId)
+  const scope = { currentScope: () => manager.getCurrentUserScope() }
+  const runs = new TaskRunStore(root)
+  const plans = new WorkPlanStore(root)
+  const metadata = new TaskMetadataStore(root)
+  const queueStore = new ConversationQueueStore(root)
+  const employee = { subscriptionId: 'sub', modelId: 'model', gatewayUrl: 'http://unused' }
+  const taskId = randomUUID()
+  const messageId = randomUUID()
+  const raw = JSON.stringify({ mcpServers: { inventory: {
+    url: 'https://inventory.example.test/private-path', headers: { Authorization: 'Bearer queue-test-secret' },
+  } } })
+  let creations = 0
+  let approvals = 0
+  let reply = ''
+  const drafts = new ConversationMcpDrafts(() => 1, async (_owner, config, assertActive) => {
+    assertActive()
+    assert.equal(config, raw)
+    creations++
+    return [{ id: 'saved-mcp', name: 'inventory', tools: ['search'], revision: 'saved-version' }]
+  })
+  const queue: ConversationQueueService = new ConversationQueueService({ scope, store: queueStore,
+    getTask: id => manager.getTask(id), isBusy: id => runtime.hasConversationRun(id), retry: async () => {},
+    start: (id, entry, signal) => runtime.continueConversation(id, entry.prompt, { runId: entry.runId, messageId: entry.id, signal }),
+  })
+  const runtime = new TaskRuntime({ taskManager: manager, taskRunStore: runs, userDataDir: root, workPlanStore: plans,
+    getTaskWorkspaceRoot: () => root, resolveEmployee: () => employee, authorizeEmployee: async () => employee,
+    authorizeModel: async () => employee, getRefreshToken: () => 'fixture', onAuthenticationRequired() {}, onEvent() {}, onApprovalRequest() { approvals++ },
+    onConversationSettled: (id, runId) => queue.settled(id, runId),
+    takeConversationMcp: (...args) => drafts.take(...args),
+    createWorker: options => ({ async run(prompt) {
+      const { runId } = options.context
+      assert.equal(creations, 1)
+      assert.match(prompt, /已保存并启用.*inventory/)
+      assert.match(prompt, /递归列出文件的示例/)
+      assert.doesNotMatch(prompt, /queue-test-secret|private-path|Authorization/)
+      const record = await queueStore.get(owner, taskId)
+      assert.ok(record?.entries.some(entry => entry.id === messageId))
+      assert.doesNotMatch(JSON.stringify(record), /queue-test-secret|private-path|Authorization/)
+      assert.doesNotMatch((await runs.get(owner, taskId, runId))?.prompt ?? '', /queue-test-secret|private-path|Authorization/)
+      const manualApproval = await options.onApprovalRequest({ taskId, runId, subscriptionId: employee.subscriptionId,
+        toolName: 'connect_task_connector', input: { customMcpName: 'inventory' }, registeredTool: true })
+      assert.equal(manualApproval, false)
+      reply = 'saved'
+      await options.onResponseSettled?.({ text: 'saved', stopReason: 'stop' })
+    }, async abort() {}, async dispose() {} }),
+  })
+  t.after(async () => {
+    drafts.clear()
+    queue.stop()
+    await runtime.stopAll()
+    assert.equal(await realpath(root), root)
+    await rm(root, { recursive: true, force: true })
+  })
+  const base = { scope, taskManager: manager, taskRunStore: runs, taskMetadataStore: metadata, workPlans: plans,
+    employees: {} as EmployeeAuthorizer, execution: async () => runtime }
+  const tasks = new TaskService(base)
+  await tasks.createEmptyConversation(owner, taskId, employee, path => captureWechatWorkspace(path, root, taskId), () => {}, 'workspace-edit')
+  const conversations = new ConversationService({ ...base, tasks, queue, conversationMcpDrafts: drafts })
+  await conversations.continue({ taskId, messageId,
+    prompt: '帮我创建并启用这个 MCP，然后用它查官方文档，给我一个递归列出文件的示例。\n' + raw })
+  await waitFor(async () => creations === 1 && !runtime.hasConversationRun(taskId))
+  assert.equal((await manager.getTask(taskId))?.status, 'completed')
+  assert.equal(creations, 1)
+  assert.equal(approvals, 0)
+  assert.equal(reply, 'saved')
+})
 
 for (const [engine, consent, stopSummary] of [['python', undefined, undefined], ['powershell', undefined, undefined],
   ['python', true, undefined], ['powershell', false, undefined], ['python', undefined, false], ['powershell', undefined, true]] as const) test(`desktop queue hands off one ${engine} script and keeps one result in the original work${
@@ -503,6 +577,7 @@ test('shared WeChat turns use the desktop queue, Pi history, and native scheduli
     },
     scheduledTaskManagement: {
       list: async () => ({ definitions: [definition, disabled], occurrences: [successful, failed], schedulerState: 'running' }),
+      readRunResult: unexpected, readRunOutput: unexpected, readRunResultFile: unexpected,
       pause: async () => { pauses++; return { ...definition, enabled: false, nextRunAt: null } },
       updateConversationSchedule: async (id, revision, changes, guard) => {
         guard()

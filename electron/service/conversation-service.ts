@@ -26,6 +26,8 @@ import { effectivePermissionPolicy } from '../domain/arrangement-plan'
 import type { SwitchConversationPermissionInput } from '../../src/shared/ipc'
 import type { WechatBindingService } from './wechat-binding-service'
 import { logger } from '../common/logger'
+import type { ConversationMcpDrafts } from './conversation-mcp-drafts'
+import { hasCustomMcpConfigText } from '../../src/shared/custom-mcp'
 
 const log = logger.child('conversation-service')
 
@@ -40,9 +42,11 @@ export interface ConversationServiceDependencies {
   workPlans?: WorkPlanStorePort
   queue?: ConversationQueueService
   wechat?: Pick<WechatBindingService, 'whenLegacyConversationIdle'>
+  conversationMcpDrafts?: Pick<ConversationMcpDrafts, 'prepare' | 'discard'>
 }
 
 export interface ContinueConversationInput {
+  standaloneSkillIds?: string[]
   messageId?: string
   taskId: string
   prompt: string
@@ -70,7 +74,9 @@ export class ConversationService {
    */
   async continue(input: ContinueConversationInput): Promise<{ queued: boolean }> {
     const scope = requireScope(this.deps.scope)
-    const prompt = input.prompt.trim()
+    const rawPrompt = input.prompt.trim()
+    const mcp = this.deps.conversationMcpDrafts?.prepare(scope, rawPrompt)
+    const prompt = mcp?.prompt ?? rawPrompt
     if (!prompt && !input.attachmentRefs?.length) throw new AppError('INVALID_ARGUMENT')
     if (input.attachmentRefs?.length && (!input.attachmentSessionId || !this.deps.attachments)) throw new AppError('INVALID_ARGUMENT', { message: '附件需要有效的导入会话。' })
     const task = await this.deps.taskManager.getTask(input.taskId)
@@ -101,9 +107,11 @@ export class ConversationService {
       if (type.state !== 'resolved' || type.kind !== 'conversation') throw new AppError('INVALID_ARGUMENT')
       const current = requireScope(this.deps.scope)
       if (current.memberId !== scope.memberId || current.enterpriseId !== scope.enterpriseId) throw new AppError('AUTH_REQUIRED')
-      const requestKey = createHash('sha256').update(JSON.stringify([prompt, input.attachmentSessionId, input.attachmentRefs, input.knowledge, input.recoveryMode, input.confirmRecovery,
-        ...(input.scheduleDraftAction ? [input.scheduleDraftAction] : [])])).digest('hex')
-      const result = await this.deps.queue.enqueue(input.taskId, { id: input.messageId, prompt, requestKey }, async () => {
+      const messageId = input.messageId
+      const requestKey = createHash('sha256').update(JSON.stringify([rawPrompt, input.attachmentSessionId, input.attachmentRefs, input.knowledge, input.recoveryMode, input.confirmRecovery,
+        ...(input.scheduleDraftAction ? [input.scheduleDraftAction] : []),
+        ...(input.standaloneSkillIds?.length ? [input.standaloneSkillIds] : [])])).digest('hex')
+      const result = await this.deps.queue.enqueue(input.taskId, { id: messageId, prompt, requestKey }, async () => {
         if (plan?.conversation?.kind !== 'general' && !await this.deps.employees.authorize(task.subscriptionId!)) throw new AppError('EMPLOYEE_UNAVAILABLE')
         const current = requireScope(this.deps.scope)
         if (current.memberId !== scope.memberId || current.enterpriseId !== scope.enterpriseId) throw new AppError('AUTH_REQUIRED')
@@ -115,7 +123,9 @@ export class ConversationService {
           attachmentRefs = (await this.deps.attachments.claimTask(input.attachmentSessionId, input.taskId, input.attachmentRefs)).attachments
         }
         await persistConsent()
+        if (!input.scheduleDraftAction && !plan?.scheduledOrigin && !task.scheduledFollowup) mcp?.stage({ taskId: input.taskId, messageId })
         return { attachmentRefs, attachmentNames, knowledge: input.knowledge ?? plan?.knowledge ?? { mode: 'none' as const, knowledgeBaseIds: [] }, mode: input.recoveryMode, confirmed: input.confirmRecovery,
+          ...(input.standaloneSkillIds ? { standaloneSkillIds: input.standaloneSkillIds } : {}),
           ...(input.scheduleDraftAction ? { scheduleDraftAction: input.scheduleDraftAction } : {}) }
       })
       return { queued: result.queued }
@@ -139,6 +149,7 @@ export class ConversationService {
       confirmed: input.confirmRecovery === true,
       ...(inputSnapshot ? { inputSnapshot } : {}),
       ...(input.knowledge ? { knowledge: input.knowledge } : {}),
+      ...(input.standaloneSkillIds ? { standaloneSkillIds: input.standaloneSkillIds } : {}),
       ...(input.scheduleDraftAction ? { scheduleDraftAction: input.scheduleDraftAction } : {}),
     })
     return { queued: false }
@@ -360,8 +371,15 @@ export class ConversationService {
     const current = requireScope(this.deps.scope)
     if (current.memberId !== scope.memberId || current.enterpriseId !== scope.enterpriseId) throw new AppError('AUTH_REQUIRED')
     if (action === 'skip') return this.deps.queue.skip(taskId, input.skipToken)
-    if (action === 'remove') return this.deps.queue.remove(taskId, input.entryId)
-    if (action === 'update') return this.deps.queue.update(taskId, input.entryId, input.prompt)
+    if (action === 'remove' || action === 'update') {
+      if (action === 'update' && hasCustomMcpConfigText(input.prompt)) {
+        throw new AppError('INVALID_ARGUMENT', { message: '请将 MCP JSON 作为一条新消息发送。' })
+      }
+      const result = action === 'remove' ? await this.deps.queue.remove(taskId, input.entryId)
+        : await this.deps.queue.update(taskId, input.entryId, input.prompt)
+      this.deps.conversationMcpDrafts?.discard(scope, { taskId, messageId: input.entryId })
+      return result
+    }
     if (action === 'reorder') return this.deps.queue.reorder(taskId, input.entryId, input.toIndex)
     if (action === 'resume') await this.deps.queue.resume(taskId)
     if (action === 'prioritize') {

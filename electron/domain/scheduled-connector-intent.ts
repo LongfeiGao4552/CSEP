@@ -32,15 +32,17 @@ function negatedDelivery(prefix: string): boolean {
 function requestsConnector(clauses: string[], id: ConnectorId): boolean {
   const channel = `(?:${connectors[id]})(?![a-z0-9_])`
   const pause = new RegExp(`((?:在|用)\\s*${channel}\\s*(?:上|中|里)?)\\s*[,，]\\s*`, 'gi')
-  const use = new RegExp(`(使用|通过|调用|\\b(?:use|via)\\s+|用|在|发(?:送)?(?:一条|一封|一则)?)\\s*(?:已授权的|已连接的|已绑定的)?\\s*${channel}|${channel}(?=\\s*(?:私聊|私信|群发)(?!记录|历史|模板|消息))`, 'gi')
+  const use = new RegExp(`(给|向)\\s*${channel}\\s*(?:用户|成员|同事|群(?:聊)?)|` +
+    `(使用|通过|调用|\\b(?:use|via)\\s+|用|在|发(?:送)?(?:一条|一封|一则)?)\\s*(?:已授权的|已连接的|已绑定的)?\\s*${channel}|` +
+    `${channel}(?=\\s*(?:私聊|私信|群发)(?!记录|历史|模板|消息))`, 'gi')
   for (const sentence of clauses) for (const clause of sentence.replace(pause, '$1').split(/[,，]/u)) {
     for (const match of clause.matchAll(use)) {
-      const verb = match[1] ?? ''
+      const verb = match[1] ?? match[2] ?? ''
       const before = clause.slice(0, match.index)
       if (verb.startsWith('发') ? negatedDelivery(before) : nonAction.test(before)) continue
       const tail = clause.slice(match.index + match[0].length)
       if (/(?:撰写|编写|写|介绍|讲解|关于)/u.test(before) && /(?:的|操作)(?:教程|指南|说明|示例|方法)/u.test(tail)) continue
-      if (verb === '用' || verb === '在') {
+      if (verb === '用' || verb === '在' || verb === '给' || verb === '向') {
         const send = delivery.exec(tail)
         if (!send) continue
         const beforeSend = tail.slice(0, send.index)

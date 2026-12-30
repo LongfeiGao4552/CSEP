@@ -19,10 +19,11 @@ function serverConfig({ id, config, redactUrlPath }: CustomServer, accessToken?:
   }
 }
 
-export async function inspectCustomMcp(server: CustomServer, accessToken?: string): Promise<string[]> {
+export async function inspectCustomMcp(server: CustomServer, accessToken?: string, signal?: AbortSignal): Promise<string[]> {
   const config = { ...serverConfig(server, accessToken), timeoutMs: DISCOVERY_TIMEOUT_MS }
+  const timeout = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)
   try {
-    const tools = await discoverMcpServerTools(config, process.cwd(), undefined, AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+    const tools = await discoverMcpServerTools(config, process.cwd(), undefined, signal ? AbortSignal.any([signal, timeout]) : timeout,
       accessToken ? { detectOAuth: false } : undefined)
     return tools.map(tool => tool.name)
   } catch (error) {
@@ -90,7 +91,7 @@ export async function attachCustomMcp(base: McpRuntime, binding: CustomMcpRuntim
           return tool.execute(callId, input, signal)
         },
       })
-      permissions.set(tool.name, 'auto-approve')
+      permissions.set(tool.name, server.confirmToolCalls ? 'confirm-each' : 'auto-approve')
     }
   }
   return { ...base, tools, permissions,

@@ -472,6 +472,13 @@ describe('conversation task lifecycle', () => {
       nodes: [], workspace: { mode: 'shared', path: userData },
       permissions: effectivePermissionPolicy({ preset: 'workspace-edit' }),
     }
+    const output = Array.from({ length: 25 }, (_, index) => `第 ${index + 1} 条明细：已完成订单，金额 ${100 + index} 元`).join('\n')
+    const runResult = { runId: sourceRun.id, title: definition.input.name, status: sourceRun.status,
+      scheduledAt: sourceRun.scheduledAt, startedAt: sourceRun.startedAt, finishedAt: sourceRun.finishedAt,
+      timezone: definition.input.timezone, dataRange: { from: 1, until: 1000 }, issue: null,
+      attempts: [], metrics: [{ id: 'orders', name: '订单数', value: 0, definition: '已结订单',
+        unit: '笔', source: { kind: 'query' as const, queryId: 'orders' } }],
+      reportCounts: [], steps: [], outputs: [{ nodeId: 'employee-work', textLength: output.length, text: output }], operations: [], reports: [] }
     const access: unknown[] = []
     const report = join(await makeUserDataDir(), '订单退款结算分析总结.md')
     let readError: Error | undefined
@@ -501,6 +508,17 @@ describe('conversation task lifecycle', () => {
             occurrences: [{ ...sourceRun, id: 'newer-run', taskId: 'other-work', scheduledAt: 2000, status: 'failed' }, sourceRun],
           }
         },
+        readRunResult: async (id, _signal, binding) => {
+          if (readError) throw readError
+          assert.equal(id, sourceRun.id)
+          if (binding) assert.deepEqual(binding, source)
+          return runResult
+        },
+        readRunResultFile: unexpected,
+        readRunOutput: async (runId, nodeId, offset) => {
+          assert.deepEqual({ runId, nodeId, offset }, { runId: sourceRun.id, nodeId: 'employee-work', offset: 0 })
+          return { runId, nodeId, text: output, textLength: output.length, nextOffset: null }
+        },
         updateConversationSchedule: unexpected, pause: unexpected, plan: unexpected, confirm: unexpected,
         interpretTime: unexpected, workSource: unexpected, create: unexpected, createAndEnable: unexpected, edit: unexpected, createFromWork: unexpected,
         editFromWork: unexpected, check: unexpected, cancel: unexpected, resume: unexpected,
@@ -510,6 +528,13 @@ describe('conversation task lifecycle', () => {
         async run(prompt, turnContext) {
           access.push(context.toolPolicy?.fileAccess)
           assert.doesNotMatch(prompt, /【本次定时执行的原文件】|【当前定时任务窗口】/)
+          if (readError) assert.match(turnContext ?? '', /当前执行资料暂时不可读取/)
+          else {
+            assert.ok(turnContext?.includes(JSON.stringify(runResult)))
+            assert.match(turnContext ?? '', /第 25 条明细/)
+            assert.match(context.fixedSystemPrompt ?? '', /view=run_output/)
+            assert.doesNotMatch(turnContext ?? '', /newer-run/)
+          }
           if (readError || empty) {
             assert.doesNotMatch(turnContext ?? '', /【本次定时执行的原文件】|\n\[\]/)
             return
@@ -537,6 +562,8 @@ describe('conversation task lifecycle', () => {
           const run = await manage({ tool: SCHEDULE_QUERY_TOOL, input: { view: 'run', runId } })
           assert.equal(run.status, 'ok')
           assert.partialDeepStrictEqual(run.data, { id: 'linked-run', definitionId: 'linked-task', status: 'completed' })
+          const content = await manage({ tool: SCHEDULE_QUERY_TOOL, input: { view: 'run_output', runId, nodeId: 'employee-work' } })
+          assert.partialDeepStrictEqual(content, { status: 'ok', data: { text: output, nextOffset: null } })
         },
         async abort() {},
         async dispose() {},

@@ -27,7 +27,7 @@
  */
 import { createHash } from 'node:crypto'
 import { mkdir, realpath } from 'node:fs/promises'
-import { join, resolve, sep } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 
 /** Pin Electron's trusted profile before deriving managed paths and write keys. */
 export async function prepareUserDataDirectory(profile: string): Promise<string> {
@@ -172,6 +172,11 @@ export class ScopePath {
 
   scriptJobIndexFile(scope: TaskOwnerScope): string {
     return join(this.scriptStagingScopeDir(scope), 'jobs-v1.json')
+  }
+
+  standaloneSkillInstallRoot(scope: TaskOwnerScope): string {
+    const key = createHash('sha256').update(this.scopeKey(scope)).digest('hex')
+    return join(dirname(this.taskDataRoot), 'standalone-skill-cache-v1', key)
   }
 
   /** 任务快照文件。 */

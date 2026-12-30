@@ -9,6 +9,9 @@ import type { ConversationScheduleTool } from '../pi/sdk/pi-conversation-schedul
 import type { ConversationMessage } from '../domain/conversation-context'
 import type { TaskExecutionEvent } from '../../src/shared/types'
 import { conversationScheduleClock, conversationScheduleRestart, conversationScheduleRetry } from '../domain/scheduled-creation'
+import type { ConnectorId } from '../../src/shared/connectors'
+import { AppError } from '../errors/app-error'
+import { ERROR_CODES } from '../errors/error-codes'
 
 export type ScheduleApprovalDecision = boolean | 'revise_time' | 'timeout' | 'dismissed' | 'interrupted' |
   { verifiedWebsite: string } | { loginError: string; cancelled?: boolean }
@@ -17,6 +20,7 @@ export interface ScheduleContextSource {
 }
 export interface ConversationCreationReview {
   signal: AbortSignal; receivedAt: number; approve(input: ScheduleInput): Promise<ScheduleApprovalDecision>
+  requestConnector?(id: ConnectorId, signal: AbortSignal): Promise<boolean>
   onProgress?: (progress: Extract<ConversationScheduleReceipt, { status: 'pending' }>) => void
   candidate?: ScheduleInterpretation; resumeDrafts?: ConversationScheduleDraft[]
   conversationId?: string
@@ -134,6 +138,7 @@ export function bindConversationSchedule(options: {
   draftAction?: ConversationScheduleDraftAction
   legacySources?: ReadonlyMap<string, string>
   approve(input: ScheduleInput): Promise<ScheduleApprovalDecision>
+  requestConnector?: ConversationCreationReview['requestConnector']
   receipt(receipt: ConversationScheduleReceipt): Promise<void>
 }): ConversationScheduleTool {
   const message = options.userMessage.trim()
@@ -188,6 +193,7 @@ export function bindConversationSchedule(options: {
           workspaceIdentity: options.workspaceIdentity,
           continuation, precedingDiscard, draftAction: options.draftAction, legacySources: options.legacySources,
           contextSources, browserSource: options.browserSource, allowContext: !!options.sources?.length, transient: !!input?.candidate,
+          requestConnector: options.requestConnector,
           onProgress: next => {
             if (receiving) progress = progress.then(async () => {
               if (!signal.aborted && options.isCurrent()) await options.receipt(next)
@@ -198,10 +204,11 @@ export function bindConversationSchedule(options: {
           assertCurrent()
           return approved
         } }) } finally { receiving = false; await progress }
-      } catch {
+      } catch (error) {
+        const reason = !signal.aborted && options.isCurrent() && error instanceof AppError ? ERROR_CODES[error.code].message : undefined
         receipt = { status: signal.aborted ? 'cancelled' : 'failed', message: options.draft || options.continuation || options.draftAction || input?.action === 'resume' || input?.action === 'restart'
-          ? '未能更新这份定时草稿，请在「定时任务」中查看当前状态后再试。'
-          : '未能确认创建结果，请在「定时任务」中查看后再试。' }
+          ? (reason ? reason + ' ' : '') + '未能更新这份定时草稿，请在「定时任务」中查看当前状态后再试。'
+          : (reason ? reason + ' ' : '') + '未能确认创建结果，请在「定时任务」中查看后再试。' }
       }
       if (options.isCurrent() && receipt.status !== 'needs_context') await options.receipt(receipt)
       return receipt

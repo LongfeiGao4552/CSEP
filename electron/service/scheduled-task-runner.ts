@@ -26,6 +26,7 @@ import type { ScheduledWorkSource } from './scheduled-work-source'
 import { checkScheduledOutputPaths, inspectGoalOutputDirectory, publishScheduledOutputs, ScheduledPublicationUncertainError } from '../data/scheduled-output-directory'
 import { scheduledEffectsAuthorized, scheduledFilePublicationTool, scheduledOperationIssue, trackScheduledFilePublication } from './scheduled-operations'
 import { assertWechatWorkspace } from '../data/wechat-workspace'
+import { readScheduledContentEvidence } from './scheduled-content-evidence'
 
 const log = logger.child('scheduled-runner')
 const outputUncertain: ScheduledIssue = { code: 'SCHEDULED_OUTPUT_UNCERTAIN', action: 'fail', outcomeUncertain: true, message: '文件交付结果无法确认，本次未自动重试。' }
@@ -256,6 +257,28 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
   }
   async inspect(run: ScheduledOccurrence): ReturnType<ScheduledRunnerPort['inspect']> {
     const scope = this.scope()
+    const result = await this.inspectOutcome(run, scope)
+    this.guard(scope)
+    if (run.stopReason || !['completed', 'failed', 'interrupted'].includes(result.state) ||
+      !run.plan.assessmentItems?.some(item => item.kind === 'file')) return result
+    try {
+      const task = await this.options.tasks.getTask(run.taskId)
+      const checkpoint = await this.options.checkpoints.get(scope, run.taskId, { readOnly: true })
+      this.guard(scope)
+      if (!task?.workDir || task.scheduledOrigin?.occurrenceId !== run.id || task.scheduledOrigin.definitionId !== run.definitionId ||
+        checkpoint?.planHash !== `${run.id}:${run.revision}`) return result
+      const taskDirectory = this.options.runs.getPaths(scope, task.id, run.id).taskDir
+      const nodes = checkpoint.state.nodes.map(node => ({ nodeId: node.nodeId, status: node.status, finalFiles: node.delivery?.finalFiles ?? [] }))
+      const evidence = await readScheduledContentEvidence(run, nodes, task.workDir, taskDirectory)
+      this.guard(scope)
+      return { ...result, ...evidence }
+    } catch {
+      this.guard(scope)
+      return result
+    }
+  }
+
+  private async inspectOutcome(run: ScheduledOccurrence, scope: TaskOwnerScope): ReturnType<ScheduledRunnerPort['inspect']> {
     const task = await this.options.tasks.getTask(run.taskId)
     this.guard(scope)
     if (!task || task.scheduledOrigin?.occurrenceId !== run.id) return { state: 'missing' }

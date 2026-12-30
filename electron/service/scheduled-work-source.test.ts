@@ -31,7 +31,7 @@ test('confirmed work becomes an independent enabled schedule without planning, a
   const service = new ScheduledTaskService({ repository: storage, scope: { currentScope: () => scope }, source, now: () => 1000,
     employee: async () => { if (!authorized) return null; return {} },
     planner: async () => { assert.fail('must never replan an imported work') },
-    runner: { async prepare() {}, async launch() {}, async inspect() { return { state: 'running' } }, async cancel() {} } })
+    runner: { async prepare() {}, async launch() {}, async inspect() { return { state: 'completed' } }, async cancel() {} } })
   t.after(async () => { service.stop(); await rm(root, { recursive: true, force: true }) })
   const context = await service.workSource('original')
   const request = { requestId: '11111111-1111-4111-8111-111111111111', taskId: 'original', expectedPlanHash: context.planHash,
@@ -63,7 +63,17 @@ test('confirmed work becomes an independent enabled schedule without planning, a
   assert.equal((await service.createFromWork(request)).id, created.id)
   await assert.rejects(service.createFromWork({ ...request, name: 'Different' }), { code: 'CONFLICT' })
   await assert.rejects(service.createFromWork({ ...request, requestId: '22222222-2222-4222-8222-222222222222' }), { code: 'DRAFT_REVISION_CONFLICT' })
-  const edited = await service.editFromWork({ id: created.id, expectedRevision: created.revision, name: 'Edited', scheduledAt: 3000, timezone: 'UTC', recurrence: { frequency: 'once', interval: 1 } })
+  await service.resume()
+  const manualRun = await service.runScheduledTaskNow('run-copied-work-now', {
+    definitionId: created.id, expectedRevision: created.revision, expectedRequirementsRevision: 0,
+  })
+  await service.scan()
+  await service.scan()
+  const occurrence = (await service.list()).occurrences.find(run => run.id === manualRun)
+  assert.equal(occurrence?.status, 'completed')
+  assert.equal(occurrence?.scheduledAt, created.nextRunAt)
+  const edited = await service.editFromWork({ id: created.id, expectedRevision: created.revision, name: 'Edited', scheduledAt: request.scheduledAt, timezone: 'UTC', recurrence: { frequency: 'once', interval: 1 } })
+  assert.equal(edited.nextRunAt, request.scheduledAt)
   assert.equal(edited.enabled, true)
   assert.equal(edited.id, created.id)
   assert.deepEqual(edited.plan, created.plan)

@@ -96,9 +96,10 @@ test('only occurrence-scoped submissions bypass previous uncertain outcomes and 
 
 test('conditions require a successful business query and a typed value, never a model claim', async () => {
   const owner = { enterpriseId: 'e', memberId: 'm' }
-  const run = { id: 'run', definitionId: 'def', revision: 1, taskId: 'task', status: 'running',
+  const run = { id: 'run', definitionId: 'def', revision: 1, taskId: 'task', status: 'running', attempts: [{ id: 'attempt' }],
     plan: { status: 'ready', deliverables: [], completionRequirements: [
-      { kind: 'query', id: 'stock', tool: 'dingtalk_execute', action: 'aitable record query' },
+      { kind: 'query', id: 'stock', tool: 'dingtalk_execute', action: 'aitable record query',
+        metrics: [{ id: 'stock', name: '库存', unit: '件', definition: '实时可用库存', path: ['records', '0', 'stock'] }] },
       { kind: 'action', id: 'send', tool: 'dingtalk_execute', action: 'chat +dm', target: '张三',
         when: { queryId: 'stock', path: ['records', '0', 'stock'], operator: 'lt', value: 100 } },
     ] } } as unknown as ScheduledOccurrence
@@ -115,6 +116,7 @@ test('conditions require a successful business query and a typed value, never a 
   assert.equal((await notify()).notExecuted, true)
   assert.equal(await tools.issue(true), undefined)
   await readStock(undefined)
+  assert.equal(run.metrics?.length ?? 0, 0)
   assert.equal((await notify()).notExecuted, true)
   assert.equal(await tools.issue(true), undefined)
   await readStock('150')
@@ -128,7 +130,12 @@ test('conditions require a successful business query and a typed value, never a 
   assert.doesNotMatch(JSON.stringify(run.queryEvidence), /privateData|secret value/)
   await readStock(80)
   assert.equal(await tools.issue(true), undefined)
+  await readStock(0)
+  assert.equal(run.metrics?.[0]?.value, 0)
+  assert.equal(run.metrics?.[0]?.attemptId, 'attempt')
+  assert.doesNotMatch(JSON.stringify(run.metrics), /privateData|secret value/)
   await readStock(0, true)
+  assert.equal(run.metrics?.length, 0)
   assert.equal((await notify()).notExecuted, true)
   assert.equal(run.queryEvidence?.length, 0)
   await readStock(80)

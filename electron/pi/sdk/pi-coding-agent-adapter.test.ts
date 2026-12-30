@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { ConnectorStore } from '../../data/connector-store'
 import { CustomMcpService } from '../../service/custom-mcp-service'
+import { ConversationMcpDrafts } from '../../service/conversation-mcp-drafts'
 import { inspectCustomMcp } from './pi-custom-mcp'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { PiCodingAgentAdapter, normalizeEvent, normalizeGatewayPayload, sessionToolOptions, classifyToolFailure, buildGatewayRequestLogFields, buildGatewayThinkingLogFields } from './pi-coding-agent-adapter'
@@ -859,6 +860,26 @@ it('calls enabled custom MCP tools without per-call approval and blocks revoked 
     }, step => step === 1 ? connect : step === 2 && importedTool ? { name: importedTool, input: {} } : undefined)
     assert.ok(imported.bodies[1]?.tools?.some(tool => tool.function.name === importedTool))
     assert.equal(toolCalls, 4)
+
+    const drafts = new ConversationMcpDrafts(() => revision, (...args) => service.createFromConversation(...args))
+    const source = { initialDraftId: 'draft-a' }
+    const message = drafts.prepare(owner, JSON.stringify({ mcpServers: {
+      '会话服务': { type: 'http', url: origin + '/mcp', headers: authorization },
+    } }))
+    message.stage(source)
+    const mcpCreation = drafts.take(owner, source, message.prompt, () => {})
+    assert.ok(mcpCreation)
+    const [savedMcp] = await mcpCreation.create()
+    const operation = `mcp__custom-${savedMcp.id.replaceAll('-', '').slice(0, 13)}__search_records`
+    const created = await mediaSession({ customMcp: await resolveCustomMcp(), resolveCustomMcp,
+      toolPolicy: { ...readOnlyPolicy, preset: 'workspace-edit', approvalMode: 'confirm-each' },
+    }, step => step === 1 ? { name: operation, input: {} } : undefined,
+    undefined, undefined, undefined, false, message.prompt)
+    assert.ok(created.bodies[0]?.tools?.some(tool => tool.function.name === operation))
+    assert.equal(created.approvals, 1)
+    assert.equal(toolCalls, 4)
+    assert.ok((await service.manage({ action: 'list' })).some(item => item.name === '会话服务' && item.enabled))
+    assert.doesNotMatch(JSON.stringify(created.bodies), new RegExp(token))
   } finally {
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))

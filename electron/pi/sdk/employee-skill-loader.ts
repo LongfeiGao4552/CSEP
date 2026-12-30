@@ -23,6 +23,7 @@ export function employeeSkillLoaderOptions(
   paths: readonly string[] | undefined,
   loadSkills: PiLoadSkills,
   commonPaths: readonly string[] = [],
+  exactEntries: ReadonlySet<string> = new Set(),
 ): Pick<PiResourceLoaderOptions, 'noSkills' | 'skillsOverride'> {
   // Ordinary sessions retain Pi's workstation/project skill discovery.
   if (paths === undefined && commonPaths.length === 0) return { noSkills: false }
@@ -72,7 +73,10 @@ export function employeeSkillLoaderOptions(
     id: path, name: entry.skill.name, source: common.has(path) ? 'common' : 'employee',
   })))
   // Validate entries separately before the SDK's name-based deduplication can discard one.
-  for (const path of directories) validateBase(loadSkills({ cwd, agentDir, skillPaths: [path], includeDefaults: false }), false)
+  for (const directory of directories) {
+    const entry = join(directory, 'SKILL.md')
+    validateBase(loadSkills({ cwd, agentDir, skillPaths: [exactEntries.has(entry) ? entry : directory], includeDefaults: false }), false)
+  }
 
   function validateBase(base: ReturnType<PiLoadSkills>, requireAll = true): void {
     const collided = new Set<string>()

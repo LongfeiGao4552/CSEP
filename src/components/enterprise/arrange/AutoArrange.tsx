@@ -11,6 +11,7 @@ import { GoalComposer } from './GoalComposer';
 import { RunSettingsBar, RunSettingsDirectory } from './RunSettingsDrawer';
 import type { AttachmentImportSession, AttachmentView, NodeInputRef } from '../../../shared/attachment-contracts';
 import { KnowledgeSelector } from '../KnowledgeSelector';
+import { StandaloneSkillSelector } from '../StandaloneSkillSelector';
 
 type Props = {
   recordId?: string;
@@ -141,7 +142,7 @@ export function AutoArrange({ employees, ensureConnected, busy, onStart, onPlann
     if (connection && connection !== true && !await connection) return;
     onPlanningStart?.();
     setSubmitted(true);
-    void start(prompt, settings.workDir, settings.modelId, (submittedAttachments ?? attachmentRefs).map(item => ({ attachmentId: item.attachmentId, sha256: item.sha256 })), attachmentSession?.sessionId, mustUseAttachments, settings.permissions, settings.knowledge);
+    void start(prompt, settings.workDir, settings.modelId, (submittedAttachments ?? attachmentRefs).map(item => ({ attachmentId: item.attachmentId, sha256: item.sha256 })), attachmentSession?.sessionId, mustUseAttachments, settings.permissions, settings.knowledge, settings.standaloneSkillIds);
   };
 
   const requestAccess = async (stepId: string, employeeId: string): Promise<void> => {
@@ -216,6 +217,7 @@ export function AutoArrange({ employees, ensureConnected, busy, onStart, onPlann
             return <label key={attachment.attachmentId}><input type="checkbox" checked={Boolean(existing)} disabled={planning || attachmentSaveBusy} onChange={event => patchNodeAttachment(node.id, attachment, event.target.checked ? {} : null)} />{attachment.displayName}{existing ? <><select aria-label={`${node.title}中${attachment.displayName}的用途`} value={existing.purpose} disabled={planning || attachmentSaveBusy} onChange={event => patchNodeAttachment(node.id, attachment, { purpose: event.target.value as Extract<NodeInputRef, { kind: 'attachment' }>['purpose'] })}><option value="reference">参考</option><option value="analysis">分析</option><option value="vision">视觉</option><option value="media-source">媒体源</option></select><small><input type="checkbox" checked={existing.required} disabled={planning || attachmentSaveBusy} onChange={event => patchNodeAttachment(node.id, attachment, { required: event.target.checked })} />节点必需</small></> : null}</label>;
           })}</div>)}</div> : null}
           <div className="ent-knowledge-node-summary">
+            <div className="ent-knowledge-node-row"><strong>全局 Skill</strong><StandaloneSkillSelector value={settings.standaloneSkillIds} onChange={standaloneSkillIds => onSettingsChange({ standaloneSkillIds })} disabled={planning || starting || draft.status === 'confirmed'} scopeKey={attachmentBindingKey} /></div>
             <div className="ent-knowledge-node-row"><strong>全局知识库</strong><KnowledgeSelector value={settings.knowledge} onChange={knowledge => onSettingsChange({ knowledge })} disabled={planning || starting} scopeKey={attachmentBindingKey} /></div>
             <strong>节点知识库</strong>
             {draft.nodes.map(node => <div className="ent-knowledge-node-row" key={node.id}>

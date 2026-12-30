@@ -247,7 +247,7 @@ namespace CsepVirtualDesktop
             }
             else if (!checkOk || !childEnabled)
             {
-                summary = "尚未开启 Windows 本地子会话功能，请点击下方按钮完成一次系统启用。";
+                summary = "尚未开启 Windows 本地子会话功能，打开「电脑应用操控」开关时将自动引导开启。";
             }
             else if (activeConflict)
             {

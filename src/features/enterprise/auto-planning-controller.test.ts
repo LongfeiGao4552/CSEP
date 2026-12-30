@@ -151,3 +151,63 @@ test('list errors are reported only to the current session and rejected reads re
   assert.equal(controller.getRecord('draft-a')?.draft.status, 'planning')
   detach()
 })
+
+test('planning cancellation shares pending state and waits for the draft to settle', async () => {
+  const saved = snapshot()
+  let respond!: (result: Awaited<ReturnType<ElectronAPI['cancelArrangementPlanning']>>) => void
+  const calls: Array<Parameters<ElectronAPI['cancelArrangementPlanning']>[0]> = []
+  const api: Partial<ElectronAPI> = {
+    listPlanningRecords: async () => ({ success: true, records: [] }),
+    onArrangementPlanningEvent: () => () => {},
+    onPlanningRecordChanged: () => () => {},
+    getPlanningRecord: async () => ({ success: true, snapshot: saved }),
+    cancelArrangementPlanning: (input: Parameters<ElectronAPI['cancelArrangementPlanning']>[0]) => {
+      calls.push(input)
+      return new Promise(resolve => { respond = resolve })
+    },
+  }
+  const controller = new AutoPlanningController(owner, api as ElectronAPI)
+  const detach = controller.attach()
+  await controller.load(saved.draft.id)
+  const id = saved.draft.id
+  const observed: Array<ReturnType<typeof controller.getCancellation>> = []
+  const unsubscribe = controller.subscribeRecord(id, () => observed.push(controller.getCancellation(id, 'p')))
+  await controller.cancel(id, 'stale-planning-id')
+  const pending = controller.cancel(id, 'p')
+  await controller.cancel(id, 'p')
+  assert.deepEqual(calls, [{ draftId: id, planningId: 'p' }])
+  assert.equal(controller.getCancellation(id, 'p'), 'requesting')
+  respond({ success: true, cancelled: true })
+  await pending
+  assert.equal(controller.getCancellation(id, 'p'), 'waiting')
+  controller.updateDraft({ ...saved.draft, revision: 3, status: 'editing', lastPlanning: { planningId: 'p', status: 'cancelled', message: null } })
+  assert.equal(controller.getCancellation(id, 'p'), null)
+  assert.deepEqual([...new Set(observed)], ['requesting', 'waiting', null])
+  await controller.cancel(id, 'p')
+  assert.equal(calls.length, 1)
+  unsubscribe()
+  detach()
+})
+
+test('a failed planning cancellation reports feedback and can be retried', async () => {
+  const saved = snapshot()
+  const operations: string[] = []
+  let calls = 0
+  const api: Partial<ElectronAPI> = {
+    listPlanningRecords: async () => ({ success: true, records: [] }),
+    onArrangementPlanningEvent: () => () => {},
+    onPlanningRecordChanged: () => () => {},
+    getPlanningRecord: async () => ({ success: true, snapshot: saved }),
+    cancelArrangementPlanning: async () => ++calls === 1 ? { success: false } : { success: true, cancelled: false },
+  }
+  const controller = new AutoPlanningController(owner, api as ElectronAPI, (_error, operation) => operations.push(operation))
+  const detach = controller.attach()
+  await controller.load(saved.draft.id)
+  await controller.cancel(saved.draft.id, 'p')
+  assert.deepEqual(operations, ['cancel'])
+  assert.equal(controller.getCancellation(saved.draft.id, 'p'), null)
+  await controller.cancel(saved.draft.id, 'p')
+  assert.equal(calls, 2)
+  assert.equal(controller.getCancellation(saved.draft.id, 'p'), null)
+  detach()
+})
