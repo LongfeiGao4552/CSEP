@@ -40,7 +40,8 @@ import { logger } from '../common/logger'
 import { AppError } from '../errors/app-error'
 import { runtimeFeedback, runtimeFailureEvent, sanitizeRuntimeErrorEvent } from '../errors/runtime-feedback'
 import { formatRuntimeRetryMessage, runtimeFailureNoticeSchema, selectRuntimeRetryData } from '../../src/shared/runtime-feedback'
-import { ORIGINAL_DOCUMENT_REPLACE_TOOL } from '../../src/shared/python-tool'
+import { scriptExportIssueSchema, scriptExportMessages, selectToolDisplayOutcome } from '../../src/shared/arrangement-tool-progress'
+import { ORIGINAL_DOCUMENT_REPLACE_TOOL, RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../src/shared/python-tool'
 import type { WorkPlanStorePort } from '../data/work-plan-store'
 import type { ArrangementCheckpointStorePort } from '../data/arrangement-checkpoint-store'
 import { ArrangementExecutor, type ArrangementExecutionOptions } from './arrangement-executor'
@@ -69,6 +70,9 @@ const log = logger.child('task-runtime')
 type FileToolName = 'write' | 'edit'
 
 interface ToolExecutionData {
+  failureReason?: unknown
+  toolOutcome?: unknown
+  scriptExportIssue?: unknown
   toolId?: unknown
   toolName?: unknown
   input?: unknown
@@ -1584,7 +1588,16 @@ export class TaskRuntime {
       if (data.success === true && filePath) await this.taskManager.addTaskFile(event.taskId, filePath)
       if (typeof data.toolId === 'string') pending?.files.delete(data.toolId)
       if (pending?.files.size === 0) this.pendingFileTools.delete(event.runId)
-      await this.taskManager.addTaskLog(event.taskId, `${data.success === false ? 'Tool failed' : 'Tool completed'}: ${typeof data.toolName === 'string' ? data.toolName : 'unknown'}`, data.success === false ? 'warning' : 'info')
+      const outcome = selectToolDisplayOutcome({ toolOutcome: data.toolOutcome, failureReason: data.failureReason })
+      const scriptIssue = data.toolName === RUN_PYTHON_TOOL || data.toolName === RUN_POWERSHELL_TOOL
+        ? scriptExportIssueSchema.safeParse(data.scriptExportIssue).data : undefined
+      const label = outcome ? {
+        partial: 'Tool partially completed', failed: 'Tool failed', 'not-executed': 'Tool operation not executed', submitted: 'Tool request submitted',
+      }[outcome.state] : scriptIssue ? 'Script completed' : data.success === false ? 'Tool failed' : 'Tool completed'
+      const toolName = typeof data.toolName === 'string' ? data.toolName : 'unknown'
+      const message = outcome?.message ?? (scriptIssue ? scriptExportMessages[scriptIssue] : undefined)
+      const warning = outcome ? outcome.state === 'failed' || outcome.state === 'partial' : data.success === false
+      await this.taskManager.addTaskLog(event.taskId, `${label}: ${toolName}${message ? ' · ' + message : ''}`, warning ? 'warning' : 'info')
     } else if (event.type === 'auto_retry_start') {
       await this.taskManager.addTaskLog(event.taskId, formatRuntimeRetryMessage({ ...selectRuntimeRetryData(event.data), historical: true }), 'warning')
     } else if (event.type === 'retry_budget_exhausted') {

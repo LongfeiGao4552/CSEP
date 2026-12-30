@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto'
 import { realpath, lstat } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { PiDefineTool } from './pi-coding-agent-adapter'
-import { Type } from 'typebox'
+import { Type, type Static } from 'typebox'
 import { z } from 'zod'
 import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../../src/shared/python-tool'
+import type { ScriptExportIssue, ToolDisplayOutcome } from '../../../src/shared/arrangement-tool-progress'
 import { NATIVE_EXECUTION_FIXTURE_OPERATIONS, type NativeExecutionFixture } from '../../domain/native-execution-fixture'
 import { redactText } from '../../common/redact'
+import { scriptExportIssue, scriptFailureMessage } from '../../common/tool-failure-message'
 import { logger } from '../../common/logger'
 import { boundOriginal, canRequestManagedFileWrite, externalFileCandidate, isManagedReadException, managedFilePath, managedPythonOutputPath, managedReadPath, managedWriteTarget } from '../../../pi-extension/guard'
 import { prepareOfficeInputBytes } from '../../runtime/original-document-formats'
@@ -24,6 +26,14 @@ import type { ConversationScriptExecution } from '../../runtime/conversation-scr
 import { boundedScriptTimeout, DEFAULT_SCRIPT_JOB_TIMEOUT_MS, MAX_SCRIPT_JOB_TIMEOUT_MS, validScriptJobTimeout } from '../../runtime/script-run-limits'
 import type { ScriptJobPublication } from '../../runtime/scoped-script-jobs'
 
+interface ScriptToolDetails {
+  isError: boolean
+  notExecuted?: true
+  toolOutcome?: ToolDisplayOutcome
+  scriptExportIssue?: ScriptExportIssue
+  failureMessage?: string
+}
+
 const purposeLimit = 240
 const log = logger.child('script-tool')
 const running = new Set<string>()
@@ -32,6 +42,7 @@ const filePath = z.string().min(1).max(1024)
 const guestName = z.string().refine(pythonGuestFilename)
 const fileInput = z.object({ path: filePath, name: guestName }).strict()
 const inputSchema = z.object({
+  resultMode: z.enum(['stdout', 'export']),
   purpose: z.string().trim().min(1).max(purposeLimit).refine(purpose =>
     Array.from(purpose).every(char => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127)),
   code: z.string().min(1).max(PYTHON_CODE_LIMIT).refine(code => !code.includes('\0') && Buffer.byteLength(code) <= PYTHON_CODE_LIMIT).optional(),
@@ -45,6 +56,15 @@ const inputSchema = z.object({
   timeoutMs: z.number().refine(validScriptJobTimeout).optional(),
   summarize_after: z.boolean().optional(),
 }).strict()
+
+// Pi prepares arguments before validating its model-facing schema. This also supports older direct callers.
+function prepareScriptArguments(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const args = raw as Record<string, unknown>
+  if (args.resultMode !== undefined) return raw
+  const { output, outputDir, replaceOriginal, resumeExport } = args
+  return { ...args, resultMode: [output, outputDir, replaceOriginal, resumeExport].some(value => value !== undefined) ? 'export' : 'stdout' }
+}
 
 const within = (root: string, path: string): boolean => {
   const rel = relative(root, path)
@@ -116,39 +136,47 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
     : 'Isolated WASI Python with the bundled standard library. No network, subprocesses or package installation. zlib, openpyxl and other third-party packages are unavailable. Use zipfile.ZIP_STORED to write ZIP containers, including XLSX, DOCX and PPTX. For sizeable structured data, save it separately and pass it as an input file instead of embedding the records in code. Offline processing has an execution budget. Prefer an available dedicated document tool for supported document operations.'
   const ownedOutputs = new Map<string, string>()
   const pathFields = { path: Type.String(), name: Type.String() }
-  return defineTool({
+  const parameters = Type.Object({
+    resultMode: canWrite ? Type.Union([Type.Literal('stdout'), Type.Literal('export')], {
+      description: 'Use stdout for a check or calculation that only prints results. Use export only when this call must deliver files.',
+    }) : Type.Literal('stdout'),
+    purpose: Type.String({ minLength: 1, maxLength: purposeLimit }),
+    code: canWrite ? Type.Optional(Type.String({ minLength: 1, maxLength: PYTHON_CODE_LIMIT })) : Type.String({ minLength: 1, maxLength: PYTHON_CODE_LIMIT }),
+    ...(canRead ? {
+      inputs: Type.Optional(Type.Array(Type.Object({ ...pathFields, ...(isPython ? { mode: Type.Optional(Type.Union([Type.Literal('raw'), Type.Literal('office-compat')])) } : {}) }, { additionalProperties: false }), { maxItems: maxInputs })),
+      inputDirs: Type.Optional(Type.Array(Type.Object(pathFields, { additionalProperties: false }), { maxItems: maxInputs })),
+    } : {}),
+    ...(canWrite ? {
+      output: Type.Optional(Type.Object({
+        name: Type.String({ description: 'Exact filename written by the script under outputs/, including its extension. Do not include outputs/.' }),
+        path: Type.String({ description: 'Destination where the host saves the declared file; not the script path.' }),
+      }, { additionalProperties: false, description: 'Deliver one named file to output.path. It already includes the destination directory. Omit outputDir and replaceOriginal.' })),
+      outputDir: Type.Optional(Type.String({ description: 'Deliver all files under outputs/ into this workspace-relative directory. Omit output and replaceOriginal.' })),
+      resumeExport: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })),
+    } : {}),
+    ...(canReplace ? { replaceOriginal: Type.Optional(Type.Object({ name: Type.String(), path: Type.String() }, { additionalProperties: false })) } : {}),
+    ...(jobs ? { run_in_background: Type.Optional(Type.Boolean()) } : {}),
+    ...(jobs || attachedTimeout ? { timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_SCRIPT_JOB_TIMEOUT_MS })) } : {}),
+    ...(jobs && config.summarizeScriptJob ? { summarize_after: Type.Optional(Type.Boolean({ description: 'Request a later read-only model turn only when the user needs a written interpretation or conclusion, not for displaying submitted files or a deterministic status.' })) } : {}),
+  }, { additionalProperties: false })
+  return defineTool<typeof parameters, ScriptToolDetails>({
     name: toolName,
     label: `运行 ${language}`,
     executionMode: 'sequential',
-    description: `Run ${language} in a temporary workspace using ${isPython ? 'the bundled runtime' : 'Windows PowerShell'}. Use ordinary file APIs and use scratch/ for intermediate files. ${limitations} Check the execution result and save receipt before claiming delivery.` +
+    description: `Run ${language} in a temporary workspace using ${isPython ? 'the bundled runtime' : 'Windows PowerShell'}. Use ordinary file APIs and use scratch/ for intermediate files. ${limitations} Use the outcome to report whether this call completed.` +
+      ` Choose resultMode for each call. For checks or calculations that only return text, use stdout with ${isPython ? 'print()' : 'Write-Output'}. Omit output, outputDir, replaceOriginal and resumeExport even when an earlier call exported files. To report a failed check as a failed call, exit with a nonzero code.` +
+      (canWrite ? ' Use resultMode export for file delivery, including when resuming. For a single named file use output alone. For a batch use outputDir alone. A replacement uses only replaceOriginal when available.' : '') +
       (canRead ? ' Import permitted files with inputs and permitted workspace directories with inputDirs as editable {path,name} copies under inputs/<name>. Directories preserve bytes. Changes to imported copies are not written back.' +
         (skillAlias && !config.disableSkills ? ' Use inputDirs with an advertised @skill/<name> alias to copy an approved package, or append a package-root-relative subdirectory. Do not pass the parent skill cache or ask the user to re-upload approved files.' : '') +
         (isPython ? ' Use inputs mode raw for original bytes. Legacy Office inputs or mode office-compat use uncompressed ZIP copies.' : ' PowerShell imports files as original bytes.') : ' This run cannot import host files.') +
       (canWrite ? ` Use this instead of write for new UTF-8 files larger than 128 KiB. Generate the content in ${language} or use an authorized input rather than embedding a large payload in code. This does not grant permission to overwrite existing files.` : '') +
-      (canWrite ? ` Set outputDir to an allowed workspace-relative directory ("." for the workspace root) and put final files under outputs/. Nested regular files are saved as bytes, without declaring each file or converting to text. Existing files are not overwritten by directory export. For a single file, output.name must exactly match the filename the code creates under outputs/, including its extension. output.path is the separate destination. Example: write outputs/report.txt and declare {"name":"report.txt","path":"results/report.txt"}. For a recoverable export failure, use resumeExport with the returned receipt and the same destination, without code. Do not rerun ${language} to repair registration.` : ` This run cannot save results to host files; use ${isPython ? 'print()' : 'Write-Output'} to return results.`) +
+      (canWrite ? ` For directory export, outputDir is an allowed workspace-relative directory ("." for the workspace root). Put all final files under outputs/. Nested regular files are saved as bytes and existing files are not overwritten. For single-file export, output.name must exactly match the filename under outputs/, including its extension. output.path includes the destination directory. Example: write outputs/report.txt and use output {"name":"report.txt","path":"results/report.txt"}. For a recoverable export failure, use resumeExport with the returned receipt and the same destination, without code. Do not rerun ${language} to repair registration.` : ` This run cannot save results to host files; use ${isPython ? 'print()' : 'Write-Output'} to return results.`) +
       (jobs ? ' For a long-running script, set run_in_background to return a job ID. A running script may also move to the background after two minutes. Only new files in the authorized workspace can be published by a background job. Use job_output to inspect the existing job. A job ID is not a successful result; do not rerun a submitted job or poll in a loop.' : '') +
       (attachedTimeout ? ' Script execution stays attached to this step. The default is 30 minutes. Set timeoutMs only when needed (maximum 2 hours). A scheduled run can shorten this limit. Check the result before continuing; do not automatically repeat a timed-out script with side effects.' : '') +
       (policy?.confirmFileWrites ? ' Each file saved to the host needs a fresh user approval, including in the workspace.' : '') +
       (canReplace ? ' Only when the user explicitly asks to modify the original DOCX, XLSX, PPTX or PDF, declare replaceOriginal {path: "@original/<attachmentId>", name: "document.<same-extension>"} instead of output. Read inputs/<name> and write the edited document to outputs/<name>. Office inputs are stored ZIP copies: use zipfile with ZIP_STORED and format-aware XML changes, preserving unmodified parts. Do not save extracted text as a document. State the precise intended changes in purpose. The host validates the result, applies the current write approval policy and keeps a backup.' : ''),
-    parameters: Type.Object({
-      purpose: Type.String({ minLength: 1, maxLength: purposeLimit }),
-      code: canWrite ? Type.Optional(Type.String({ minLength: 1, maxLength: PYTHON_CODE_LIMIT })) : Type.String({ minLength: 1, maxLength: PYTHON_CODE_LIMIT }),
-      ...(canRead ? {
-        inputs: Type.Optional(Type.Array(Type.Object({ ...pathFields, ...(isPython ? { mode: Type.Optional(Type.Union([Type.Literal('raw'), Type.Literal('office-compat')])) } : {}) }, { additionalProperties: false }), { maxItems: maxInputs })),
-        inputDirs: Type.Optional(Type.Array(Type.Object(pathFields, { additionalProperties: false }), { maxItems: maxInputs })),
-      } : {}),
-      ...(canWrite ? {
-        output: Type.Optional(Type.Object({
-          name: Type.String({ description: 'Exact filename written by the script under outputs/, including its extension. Do not include outputs/.' }),
-          path: Type.String({ description: 'Destination where the host saves the declared file; not the script path.' }),
-        }, { additionalProperties: false })), outputDir: Type.Optional(Type.String()),
-        resumeExport: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })),
-      } : {}),
-      ...(canReplace ? { replaceOriginal: Type.Optional(Type.Object({ name: Type.String(), path: Type.String() }, { additionalProperties: false })) } : {}),
-      ...(jobs ? { run_in_background: Type.Optional(Type.Boolean()) } : {}),
-      ...(jobs || attachedTimeout ? { timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_SCRIPT_JOB_TIMEOUT_MS })) } : {}),
-      ...(jobs && config.summarizeScriptJob ? { summarize_after: Type.Optional(Type.Boolean({ description: 'Request a later read-only model turn only when the user needs a written interpretation or conclusion, not for displaying submitted files or a deterministic status.' })) } : {}),
-    }, { additionalProperties: false }),
+    parameters,
+    prepareArguments: raw => prepareScriptArguments(raw) as Static<typeof parameters>,
     async execute(id, raw, toolSignal) {
       if (!(isPython ? pythonToolAllowed(config) : powerShellToolAllowed(config))) throw new Error(`${language} is not available under this task policy.`)
       const lifetime = config.scriptLifetime
@@ -160,12 +188,22 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
       }
       checkLifetime()
       signal?.throwIfAborted()
-      const parsed = inputSchema.safeParse(raw)
+      const parsed = inputSchema.safeParse(prepareScriptArguments(raw))
       if (!parsed.success) {
         if (parsed.error.issues.some(issue => issue.path[0] === 'timeoutMs')) throw new Error('脚本执行时限必须是 1 毫秒到 2 小时之间的整数。')
         throw new Error(`Provide a single-line purpose, valid file declarations, and up to 64 KiB of ${language} source.`)
       }
-      const { purpose, code, inputs = [], inputDirs = [], output, outputDir, replaceOriginal, resumeExport, run_in_background, timeoutMs, summarize_after } = parsed.data
+      const { resultMode, purpose, code, inputs = [], inputDirs = [], output, outputDir, replaceOriginal, resumeExport, run_in_background, timeoutMs, summarize_after } = parsed.data
+      const deliveryFields = [output && 'output', outputDir && 'outputDir', replaceOriginal && 'replaceOriginal'].filter(Boolean)
+      if (resultMode === 'stdout' && (deliveryFields.length || resumeExport)) {
+        return rejectedScriptCall('标准输出模式不能包含文件交付参数。')
+      }
+      if (resultMode === 'export' && deliveryFields.length === 0) {
+        return rejectedScriptCall('缺少文件交付参数。单文件请填写 output，批量文件请填写 outputDir。')
+      }
+      if (deliveryFields.length > 1) {
+        return rejectedScriptCall(`不能同时填写 ${deliveryFields.join('、')}。单文件用 output 指定完整保存路径，批量文件用 outputDir 指定保存目录。`)
+      }
       if (!isPython && (replaceOriginal || output?.path.startsWith('@original/') || inputs.some(file => file.mode !== undefined))) {
         throw new Error('Python-specific file declarations are not supported by PowerShell.')
       }
@@ -176,7 +214,6 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
       }
       if (inputs.some(file => file.path.startsWith('@original/') && file.path.slice('@original/'.length) !== replaceOriginal?.path.slice('@original/'.length)))
         throw new Error('An original attachment can be read only under its existing local file permission.')
-      if ([output, outputDir, replaceOriginal].filter(Boolean).length > 1) throw new Error('Choose a directory output, a single output, or an original replacement.')
       if (resumeExport ? !output && !outputDir || code || inputs.length || inputDirs.length : !code) throw new Error(`Provide ${language} code, or a resume receipt and its destination without code.`)
       const inputNames = [...inputs, ...inputDirs].map(file => file.name).concat(replaceOriginal ? [replaceOriginal.name] : [])
       if (new Set(inputNames.map(pythonPathKey)).size !== inputNames.length) throw new Error('Input names must be unique.')
@@ -282,7 +319,8 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
           const { job } = receipt
           if (receipt.type === 'background') return {
             content: [{ type: 'text' as const, text: JSON.stringify({ jobId: job.jobId, engine: job.engine,
-              mode: 'background', status: job.state, timeoutMs: job.timeoutMs }) }], details: { isError: false },
+              mode: 'background', status: job.state, timeoutMs: job.timeoutMs, outcome: submittedScriptJob }) }],
+            details: { isError: false, toolOutcome: submittedScriptJob },
           }
           checkLifetime()
           if (!job.execution) throw new Error(job.state === 'unknown'
@@ -294,26 +332,25 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
           inputs: files, inputDirectories: directories, binaryOutput: replaceOriginal?.name, timeoutMs: executionTimeout(),
           visitOutputs: exporter && (async root => {
             try { exported = await exporter.store.collect(root) }
-            catch (error) {
-              exported = failedExport(output && error instanceof PythonFileError && error.code === 'NO_OUTPUT'
-                ? new PythonFileError('NO_OUTPUT', `${language} did not produce outputs/${output.name}. Match output.name to the filename the script writes, including its extension. output.path is only the destination.`)
-                : error)
-            }
+            catch (error) { exported = failedExport(error, output?.name, language) }
           }),
         })
         checkLifetime()
         const execution = { status, exitCode, stdout, stderr, truncated, ...(isWasi && wasiFailure ? { wasiFailure } : {}) }
-        const response = pythonResponse(execution, exported, exporter?.key)
-        if (original && isSuccess(execution)) {
-          if (!binaryFile) throw new Error('Python did not produce the replacement document.')
+        if (original && replaceOriginal && isSuccess(execution)) {
           signal?.throwIfAborted()
+          if (!binaryFile) return pythonResponse(execution, failedExport(
+            new PythonFileError('NO_OUTPUT', `Python did not produce the replacement document outputs/${replaceOriginal.name}.`)))
           if (await realpath(config.workspaceDir) !== cwd) throw new Error('The task workspace changed before saving.')
-          response.content.push({ type: 'text', text: await original.replace(binaryFile, purpose) })
+          const replacement = await original.replace(binaryFile, purpose)
+          const response = pythonResponse(execution, exported)
+          response.content.push({ type: 'text', text: replacement })
+          return response
         }
         if (policy?.unattended && !config.scheduledBackupDirectory && exported.error?.code === 'OUTPUT_CONFLICT') {
           await config.reportPolicyEvent?.('tool_call_blocked', { reason: 'scheduled-file-exists' })
         }
-        return response
+        return pythonResponse(execution, exported, exporter?.key)
       } catch (error) {
         if (error instanceof PythonFileError) {
           return pythonResponse(undefined, failedExport(error))
@@ -324,20 +361,44 @@ function scriptFileTool(defineTool: PiDefineTool, config: PiAgentSessionConfig, 
   })
 }
 
-function failedExport(error: unknown): PythonExportResult {
+function failedExport(error: unknown, outputName?: string, language = 'Python'): PythonExportResult {
+  if (outputName && error instanceof PythonFileError && error.code === 'NO_OUTPUT') {
+    error = new PythonFileError('NO_OUTPUT', `${language} did not produce outputs/${outputName}. Match output.name to the filename the script writes, including its extension. output.path is only the destination.`)
+  }
   return { status: 'failed', files: [], error: pythonExportFailure(error) }
+}
+
+const submittedScriptJob = { state: 'submitted', message: '脚本任务已提交，执行和交付结果待确认。' } satisfies ToolDisplayOutcome
+
+function rejectedScriptCall(message: string) {
+  const outcome = { state: 'not-executed', message } satisfies ToolDisplayOutcome
+  return { content: [{ type: 'text' as const, text: JSON.stringify({ outcome }) }], details: { isError: true, notExecuted: true as const, toolOutcome: outcome } }
+}
+
+export function scriptCallOutcome(execution: PythonResult | undefined, exported: PythonExportResult | undefined):
+  { state: 'completed' } | ToolDisplayOutcome {
+  if (execution && !isSuccess(execution)) return { state: 'failed', message: scriptFailureMessage(execution) ?? '脚本执行失败。' }
+  if (exported?.status === 'partial') return { state: 'partial', message: '文件交付未全部完成。' }
+  if (exported?.status === 'failed') return { state: 'failed', message: exported.error?.code === 'NO_OUTPUT'
+    ? '文件交付失败，未生成声明的输出文件。' : '文件交付失败。' }
+  return { state: 'completed' }
 }
 
 function pythonResponse(execution: PythonResult | undefined, exported: PythonExportResult, key?: string) {
   const executionFailed = execution !== undefined && !isSuccess(execution)
-  const exportResult = key && executionFailed
+  const failureMessage = executionFailed ? scriptFailureMessage(execution) : undefined
+  const exportIssue = scriptExportIssue(execution, exported)
+  const outcome = scriptCallOutcome(execution, exported)
+  const exportResult = executionFailed && exported.status !== 'not_requested'
     ? { status: 'not_attempted', files: [], message: 'Script execution did not complete successfully. The host did not attempt to publish any declared outputs.' }
     : exported
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify({ execution: execution ?? null, export: exportResult,
+    content: [{ type: 'text' as const, text: JSON.stringify({ outcome, execution: execution ?? null, export: exportResult,
       ...(execution?.wasiFailure ? { recovery: wasiFailureHint[execution.wasiFailure] } : {}),
       ...(key && !executionFailed && (exported.status === 'partial' || exported.files.length > 0) ? { exportReceipt: key } : {}) }) }],
-    details: { isError: executionFailed || exported.status === 'failed' || exported.status === 'partial' },
+    details: { isError: outcome.state !== 'completed', ...(outcome.state !== 'completed' ? { toolOutcome: outcome } : {}),
+      ...(exportIssue ? { scriptExportIssue: exportIssue } : {}),
+      ...(failureMessage ? { failureMessage } : {}) },
   }
 }
 
@@ -454,6 +515,6 @@ function jobOutputCollector(config: PiAgentSessionConfig, workspace: string, id:
         return store.collect(outputs)
       })
       context.delivered(result, result.files.length ? key : undefined)
-    } catch (error) { context.delivered(failedExport(error)) }
+    } catch (error) { context.delivered(failedExport(error, output?.name, toolName === RUN_PYTHON_TOOL ? 'Python' : 'PowerShell')) }
   }
 }

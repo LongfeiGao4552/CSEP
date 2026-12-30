@@ -36,6 +36,30 @@ export const arrangementToolDetailSchema = z.object({
 export type ArrangementToolDetail = z.infer<typeof arrangementToolDetailSchema>
 
 export const toolDeliveryConfirmationSchema = z.enum(['submitted', 'confirmed'])
+export const toolFailureMessageSchema = z.string().trim().min(1).max(240)
+  .regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u)
+
+/** Host-authored detail about the operation, independent of the SDK result flag. */
+export const toolDisplayOutcomeSchema = z.strictObject({
+  state: z.enum(['partial', 'failed', 'not-executed', 'submitted']),
+  message: toolFailureMessageSchema,
+})
+export type ToolDisplayOutcome = z.infer<typeof toolDisplayOutcomeSchema>
+
+export function selectToolDisplayOutcome(data: Record<string, unknown>): ToolDisplayOutcome | undefined {
+  const outcome = toolDisplayOutcomeSchema.safeParse(data.toolOutcome).data
+  if (data.failureReason === undefined || data.failureReason === 'execution-failed') return outcome
+  if (data.failureReason === 'not-executed' && outcome?.state === 'not-executed') return outcome
+}
+
+export const scriptExportIssueSchema = z.enum(['no-output', 'failed', 'partial'])
+export type ScriptExportIssue = z.infer<typeof scriptExportIssueSchema>
+
+export const scriptExportMessages: Readonly<Record<ScriptExportIssue, string>> = {
+  'no-output': '脚本执行成功，未生成可导出的文件。',
+  failed: '脚本执行成功，文件导出失败。',
+  partial: '脚本执行成功，文件导出未全部完成。',
+}
 
 const failureMessages: Readonly<Record<string, string>> = {
   'invalid-arguments': '工具参数有误。',

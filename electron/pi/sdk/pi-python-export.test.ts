@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { unzipSync, strFromU8 } from 'fflate'
+import { validateToolArguments } from '@earendil-works/pi-ai'
+import { defineTool } from '@earendil-works/pi-coding-agent'
 import { validateDeliveryFiles } from '../../data/arrangement-delivery-files'
 import { selectedAttachmentOriginal } from '../../data/attachment-original'
 import type { PythonExportResult } from '../../data/python-export-store'
@@ -11,12 +13,13 @@ import { effectivePermissionPolicy, type ArrangementNode } from '../../domain/ar
 import { runtimeFileToolPolicy } from '../../runtime/file-tool-policy'
 import { bundledPythonExecutable, type runPython } from '../../runtime/python-runtime'
 import { powerShellToolAllowed } from './pi-python-tool'
-import { powerShellTool, pythonTool } from './pi-coding-agent-adapter'
+import { normalizeEvent, powerShellTool, pythonTool } from './pi-coding-agent-adapter'
 import { collectTable } from './browser-table-collection'
 import type { PiAgentSessionConfig } from './pi-agent-runtime'
 import { ScopedScriptJobs } from '../../runtime/scoped-script-jobs'
 import { scriptJobDeferred } from '../../runtime/script-job-manager'
-import type { ConversationScriptExecution } from '../../runtime/conversation-script-runtime'
+import { bindConversationScriptBackend, type ConversationScriptExecution } from '../../runtime/conversation-script-runtime'
+import { scriptJobTools } from './pi-script-job-tools'
 
 async function fixture(t: TestContext, unattended = true) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'csep-python-export-test-')))
@@ -36,11 +39,15 @@ async function fixture(t: TestContext, unattended = true) {
 }
 
 const request = { purpose: 'Save outputs', code: 'pass', outputDir: '.' }
-async function invoke(tool: ReturnType<typeof pythonTool>, input: unknown, id = 'call', signal?: AbortSignal) {
-  const { content } = await tool.execute(id, input as never, signal, undefined, {} as never)
-  const item = content[0]
+function scriptResult(response: { content: { type: string; text?: string }[] }) {
+  const item = response.content[0]
   assert.ok(item?.type === 'text')
-  return JSON.parse(item.text) as { export: PythonExportResult; exportReceipt?: string; jobId?: string; mode?: string }
+  return JSON.parse(item.text!) as { export: PythonExportResult; exportReceipt?: string; jobId?: string; mode?: string;
+    outcome: { state: string; message?: string }; execution?: { stdout: string; exitCode: number } }
+}
+
+async function invoke(tool: ReturnType<typeof pythonTool>, input: unknown, id = 'call', signal?: AbortSignal) {
+  return scriptResult(await tool.execute(id, input as never, signal, undefined, {} as never))
 }
 
 test('scheduled Python replaces binary outputs and preserves only the first version', async t => {
@@ -141,6 +148,11 @@ test('authorized managed script exports after its original turn closes and does 
   assert.equal(await readFile(report, 'utf8'), 'one result')
   assert.deepEqual(executions, [report])
   assert.ok(config.scriptJobs.get(result.jobId)?.delivery?.receipt)
+  assert.equal(result.outcome.state, 'submitted')
+  const readJob = scriptJobTools(defineTool, config.scriptJobs).find(tool => tool.name === 'job_output')!
+  const final = scriptResult(await readJob.execute('read-job', { jobId: result.jobId }, undefined, undefined, {} as never))
+  assert.equal(final.outcome.state, 'completed')
+  assert.equal(final.export.status, 'saved')
   const next = { ...config, runId: 'next', scriptLifetime: undefined }
   await assert.rejects(invoke(pythonTool(next, '', execute), { code: 'pass', purpose: 'Overwrite', run_in_background: true,
     output: { name: 'report.txt', path: 'reports/report.txt' } }, 'overwrite'), /cannot be handed/)
@@ -173,13 +185,62 @@ test('both script tools opt into SDK serial execution and keep the shared worksp
   assert.equal((await invoke(powershell, code)).export.status, 'not_requested')
 })
 
+test('direct and managed executions report that declared outputs were not published after a nonzero exit', async t => {
+  const { config, root, workspaceDir } = await fixture(t, false)
+  config.toolPolicy = runtimeFileToolPolicy(undefined, workspaceDir, { desktopConversation: true })
+  const scope = { memberId: 'member', enterpriseId: 'enterprise' }
+  const jobs = new ScopedScriptJobs(root, { getCurrentUserScope: () => scope, captureCurrentScopeAssertion: () => () => {} }, () => {})
+  jobs.enable()
+  t.after(() => jobs.stopAll())
+  config.scriptJobs = await jobs.forWork('work')
+  config.scriptPublication = {
+    publish: async () => assert.fail('publication must not run after a nonzero exit'),
+    register: async () => assert.fail('no files were published'),
+  }
+  for (const engine of ['python', 'powershell'] as const) {
+    const execute = bindConversationScriptBackend({
+      async allocateActiveScriptStaging() { return { root: join(root, 'script-stage'), assertActive() {} } },
+    }, async (_engine, _code, layout, _assert, _signal, _access, _timeout, lifecycle) => {
+      if (lifecycle) lifecycle.started()
+      await writeFile(join(layout.outputs, 'report.txt'), 'unpublished')
+      if (lifecycle) lifecycle.exited()
+      return { state: 'reaped', execution: { status: 'finished', exitCode: 7, stdout: '', stderr: '', truncated: false } }
+    }, engine, true)({ policy: config.toolPolicy, signal: new AbortController().signal, assertCurrent() {} })!
+    const tool = (settings: PiAgentSessionConfig) => engine === 'python'
+      ? pythonTool(settings, '', execute) : powerShellTool({ ...settings, executePowerShell: execute }, execute)
+    const output = { name: 'report.txt', path: `${engine}.txt` }
+    const stdout = await invoke(tool(config), { purpose: request.purpose, code: request.code }, `${engine}-stdout`)
+    assert.equal(stdout.export.status, 'not_requested')
+    const input = { purpose: request.purpose, code: request.code, output, resultMode: 'export' }
+    const direct = await invoke(tool({ ...config, scriptJobs: undefined }), input, `${engine}-direct`)
+    const managed = await invoke(tool(config), input, `${engine}-managed`)
+    assert.deepEqual(managed, direct)
+    assert.deepEqual(managed.outcome, { state: 'failed', message: '脚本退出，退出码为 7。' })
+    assert.equal(managed.export.status, 'not_attempted')
+    assert.equal(managed.exportReceipt, undefined)
+    await assert.rejects(readFile(join(workspaceDir, output.path)), { code: 'ENOENT' })
+  }
+})
+
 test('both script tools explain a missing guest filename without publishing the wrong file', async t => {
   const { config, workspaceDir, guest, fake } = await fixture(t, false)
   config.executePowerShell = fake
   await writeFile(join(guest, 'report.txt'), 'result')
   for (const [language, tool] of [['Python', pythonTool(config, '', fake)], ['PowerShell', powerShellTool(config, fake)]] as const) {
     const path = `outputs/${language}.txt`
-    const result = await invoke(tool, { purpose: 'Save a report', code: 'fixture', output: { name: 'report', path } }, 'missing')
+    const response = await tool.execute('missing', { resultMode: 'export', purpose: 'Save a report', code: 'fixture', output: { name: 'report', path } },
+      undefined, undefined, {} as never)
+    const result = scriptResult(response)
+    assert.equal(result.execution?.exitCode, 0)
+    const outcome = { state: 'failed', message: '文件交付失败，未生成声明的输出文件。' }
+    assert.deepEqual(result.outcome, outcome)
+    assert.deepEqual(response.details, { isError: true, scriptExportIssue: 'no-output', toolOutcome: outcome })
+    const event = normalizeEvent({ type: 'tool_execution_end', toolCallId: 'missing', toolName: tool.name, result: response, isError: true })
+    const data = event?.data as Record<string, unknown>
+    assert.equal(data.scriptExportIssue, 'no-output')
+    assert.deepEqual(data.toolOutcome, outcome)
+    assert.equal(data.error, undefined)
+    assert.equal(data.failureMessage, undefined)
     assert.equal(result.export.error?.code, 'NO_OUTPUT')
     assert.match(result.export.error?.message ?? '', new RegExp(`^${language} did not produce outputs/report\\.`))
     assert.match(result.export.error?.message ?? '', /including its extension/)
@@ -188,6 +249,71 @@ test('both script tools explain a missing guest filename without publishing the 
     const saved = await invoke(tool, { purpose: 'Save a report', code: 'fixture', output: { name: 'report.txt', path } }, 'correct')
     assert.equal(saved.export.status, 'saved')
     assert.equal(await readFile(join(workspaceDir, path), 'utf8'), 'result')
+  }
+})
+
+test('each script call selects its own results and rejects conflicting modes before approval', async t => {
+  const { config, guest, workspaceDir } = await fixture(t, false)
+  let approvals = 0
+  config.authorizeTool = async () => { approvals++; return true }
+  const execute: ConversationScriptExecution = async (_executable, code, _signal, options) => {
+    if (code === 'write') {
+      await writeFile(join(guest, 'chart.svg'), '<svg/>')
+      assert.ok(options?.visitOutputs)
+      await options.visitOutputs(guest)
+    } else if (code === 'write-batch') {
+      await writeFile(join(guest, 'summary.txt'), 'chart summary')
+      assert.ok(options?.visitOutputs)
+      await options.visitOutputs(guest)
+    } else if (code === 'check') {
+      assert.equal(options?.visitOutputs, undefined)
+    }
+    return { files: new Map(), status: 'finished', exitCode: code === 'fail' ? 7 : 0, stdout: code === 'check' ? 'SVG checked' : '', stderr: '', truncated: false }
+  }
+  config.executePowerShell = execute
+  const output = { name: 'chart.svg', path: 'chart.svg' }
+  for (const tool of [pythonTool(config, '', execute), powerShellTool(config, execute)]) {
+    const call = { purpose: 'Check SVG', code: 'check' }
+    const oldCall = (args: unknown) => validateToolArguments(tool, { type: 'toolCall', id: 'old', name: tool.name, arguments: tool.prepareArguments!(args) })
+    assert.match(tool.description, /even when an earlier call exported files/)
+    assert.ok(tool.parameters.required?.includes('resultMode'))
+    assert.equal(oldCall(call).resultMode, 'stdout')
+    assert.equal(oldCall({ ...call, output }).resultMode, 'export')
+    const saved = await invoke(tool, { ...call, code: 'write', resultMode: 'export', output }, 'write')
+    assert.deepEqual([saved.outcome.state, saved.export.status], ['completed', 'saved'])
+    assert.equal(await readFile(join(workspaceDir, output.path), 'utf8'), '<svg/>')
+    const checked = await invoke(tool, { ...call, resultMode: 'stdout' }, 'check')
+    assert.deepEqual([checked.outcome.state, checked.export.status, checked.execution?.stdout], ['completed', 'not_requested', 'SVG checked'])
+    const failed = await invoke(tool, { ...call, resultMode: 'stdout', code: 'fail' }, 'fail')
+    assert.deepEqual(failed.outcome, { state: 'failed', message: '脚本退出，退出码为 7。' })
+    const failedExport = await invoke(tool, { ...call, resultMode: 'export', code: 'fail', output }, 'fail-export')
+    assert.deepEqual(failedExport.outcome, failed.outcome)
+    assert.equal(failedExport.export.status, 'not_attempted')
+    assert.equal(failedExport.exportReceipt, undefined)
+    const batch = await invoke(tool, { ...call, code: 'write-batch', resultMode: 'export', outputDir: tool.name }, 'batch')
+    assert.deepEqual([batch.outcome.state, batch.export.status], ['completed', 'saved'])
+    assert.deepEqual(batch.export.files.map(file => file.path).sort(), [`${tool.name}/chart.svg`, `${tool.name}/summary.txt`])
+    assert.equal(await readFile(join(workspaceDir, tool.name, 'summary.txt'), 'utf8'), 'chart summary')
+    const before = approvals
+    for (const [input, message] of [
+      [{ ...call, resultMode: 'stdout', output }, /标准输出模式/],
+      [{ ...call, resultMode: 'stdout', resumeExport: 'a'.repeat(64) }, /标准输出模式/],
+      [{ ...call, resultMode: 'export' }, /缺少文件交付参数/],
+      [{ ...call, resultMode: 'export', output, outputDir: '.' }, /不能同时填写 output、outputDir/],
+    ] as const) {
+      const response = await tool.execute('rejected', input, undefined, undefined, {} as never)
+      assert.equal(response.details.isError, true)
+      const event = normalizeEvent({ type: 'tool_execution_end', toolCallId: 'rejected', toolName: tool.name, result: response, isError: true })
+      const data = event?.data as Record<string, unknown>
+      const outcome = scriptResult(response).outcome
+      assert.equal(outcome.state, 'not-executed')
+      assert.match(outcome.message ?? '', message)
+      assert.equal(data.failureReason, 'not-executed')
+      assert.equal(data.error, undefined)
+      assert.deepEqual(data.toolOutcome, outcome)
+    }
+    assert.equal(approvals, before)
+    await rm(join(workspaceDir, output.path))
   }
 })
 
@@ -237,7 +363,7 @@ test('PowerShell cannot use Python original replacement, Office input modes or P
     { replaceOriginal: { path: '@original/id', name: 'input.docx' } },
     { output: { path: '@original/id', name: 'input.docx' } },
     { access: 'full-local' },
-  ]) await assert.rejects(invoke(tool, { ...request, ...declaration }))
+  ]) await assert.rejects(invoke(tool, { purpose: request.purpose, code: request.code, ...declaration }))
   await writeFile(join(guest, 'result.bin'), 'data')
   const python = await invoke(pythonTool(config, '', fake), request)
   assert.ok(python.exportReceipt)
@@ -647,7 +773,7 @@ with ZipFile('outputs/report.zip', 'w', ZIP_DEFLATED) as archive:
     archive.writestr('report.txt', 'ready')
 `,
     }
-    const failure = await tool.execute('compression-failure', input, undefined, undefined, {} as never)
+    const failure = await tool.execute('compression-failure', { ...input, resultMode: 'export' }, undefined, undefined, {} as never)
     assert.equal(failure.details.isError, true)
     const content = failure.content[0]
     assert.equal(content.type, 'text')

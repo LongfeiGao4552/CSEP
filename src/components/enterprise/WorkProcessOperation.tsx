@@ -4,7 +4,7 @@ import { toolOperationState, toolOperationText, type ProcessEntry } from '../../
 import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../shared/python-tool'
 
 const statusText = {
-  running: '进行中', completed: '已完成', failed: '失败', 'waiting-user': '待确认',
+  running: '进行中', completed: '已完成', partial: '部分完成', failed: '失败', 'waiting-user': '待确认',
   'not-executed': '未执行', unconfirmed: '待核实', submitted: '待确认结果', interrupted: '已中断',
 } as const
 
