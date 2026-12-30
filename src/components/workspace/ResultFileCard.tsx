@@ -1,10 +1,10 @@
-import { Box, Copy, Eye, FileText, Film, FolderOpen, Image, LoaderCircle, RefreshCw, X } from 'lucide-react'
+import { Box, Eye, FileText, Film, FolderOpen, Image, LoaderCircle, RefreshCw, X } from 'lucide-react'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import type { WorkDeliverable } from '../../features/enterprise/types'
 import { useResultFilePreview, type ResultFilePreviewSource } from '../../features/enterprise/use-result-file-preview'
 import { supportsDocumentPreview } from '../../shared/document-preview'
 import { isStepFile, resultFileReleaseSchema, type ResultArchiveStatus, type ResultFileRequest } from '../../shared/result-files'
-import { imageCopyHandlers, useContentCopy, useImagePreviewCopy, type ContentMenuCommand, type CopyMenuHandler } from '../ContentCopyMenu'
+import { imageCopyHandlers, ImagePreviewCopyButton, useContentCopy, useImagePreviewCopy, type ContentMenuCommand, type CopyMenuHandler } from '../ContentCopyMenu'
 import { useFeedback } from '../feedback/FeedbackProvider'
 import { FileActionPrompt } from '../feedback/FileActionPrompt'
 import { DocumentPreviewButton } from './DocumentPreviewButton'
@@ -61,7 +61,7 @@ export function ResultFileMedia({ preview, name, onZoom, onError, onCopyMenu, co
 function EnlargedImage({ request, preview, name, onClose, onError }: { request: ResultFileRequest; preview: ResultFilePreviewSource; name: string; onClose: () => void; onError: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const commands = useFileMenuCommands(request, name, onClose)
-  const { imageProps, copyButtonProps, menu, triggerProps } = useImagePreviewCopy(preview.url, readResultImage, commands)
+  const { imageProps, copyButtonProps, copyState, menu, triggerProps } = useImagePreviewCopy(preview.url, readResultImage, commands)
   useEffect(() => {
     const element = dialog.current
     element?.showModal()
@@ -71,7 +71,7 @@ function EnlargedImage({ request, preview, name, onClose, onError }: { request: 
     onContextMenu={triggerProps.onContextMenu} onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation(); else triggerProps.onKeyDown(event) }}
     onClick={event => { if (event.target === event.currentTarget) onClose() }}>
     <div className="result-image-heading"><strong>{name}</strong><div className="result-image-actions">
-      <button type="button" className="ent-icon-btn" {...copyButtonProps}><Copy size={18} aria-hidden /></button>
+      <ImagePreviewCopyButton className="ent-icon-btn" copyButtonProps={copyButtonProps} copyState={copyState} />
       <button type="button" className="ent-icon-btn" title="关闭图片预览" aria-label="关闭图片预览" onClick={onClose} autoFocus><X size={18} aria-hidden /></button>
     </div></div>
     <img {...imageProps} src={preview.url} alt={name} onError={() => { imageProps.onError(); onClose(); onError() }} />
