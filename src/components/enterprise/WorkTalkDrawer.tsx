@@ -13,6 +13,7 @@ import { AttachmentComposer, type AttachmentComposerOperations } from './attachm
 import { AttachmentDropZone } from './attachments/AttachmentDropZone';
 import { FileMentionChips, FileMentionPicker, useFileMention, type MentionCandidate } from './attachments/FileMentionPicker';
 import { FileMentionEditor } from './attachments/FileMentionEditor';
+import { ComposerSkillChips, mergeComposerAria, SlashCommandPicker, useSlashCommand } from './slash/SlashCommandPicker';
 import { resultFileRequest } from '../workspace/ResultFileCard';
 import { useConversationMedia } from '../../features/enterprise/conversation-media';
 import type { AttachmentImportSession, AttachmentView } from '../../shared/attachment-contracts';
@@ -362,6 +363,24 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
   const scheduledRerun = Boolean(work.scheduledFollowup) && draft.trim() === scheduledRerunMessage;
   const canChooseCustomMcp = work.kind === 'conversation' && !work.scheduledOrigin && !editingQueueItem && !scheduledRerun;
   const connector = typeof savedSession.connectorId === 'object' && !canChooseCustomMcp ? undefined : savedSession.connectorId;
+  const slash = useSlashCommand({
+    input: speech.inputProps.ref,
+    text: draft,
+    update: value => { setDraft(value); setEditorVersion(version => version + 1); },
+    disabled: workspace.busy || sending || speech.busy || attachmentsBusy || Boolean(editingQueueItem),
+    scopeKey: workspace.attachmentScopeKey,
+    selectedSkillIds: standaloneSkillIds ?? [],
+    onSkillsChange: editingQueueItem ? undefined : savedSession.setStandaloneSkillIds,
+    selectedConnector: connector,
+    onConnectorChange: savedSession.setConnector,
+    onSelectCustomMcp: canChooseCustomMcp ? savedSession.setConnector : undefined,
+    allowSkills: !editingQueueItem,
+    allowConnectors: !editingQueueItem && !scheduledRerun,
+    allowCustomMcp: canChooseCustomMcp,
+    onAttachFile: () => { void attachmentOps.current?.select(); },
+    onOpenFileMention: mention.open,
+    onBeforeOpen: mention.close,
+  });
   const canSend = editingQueueItem
     ? (Boolean(mention.submissionText.trim()) || editingQueueItem.item.attachmentNames.length > 0)
       && !conversationBusy && !queued.busy && !sending && !speech.busy && !attachmentsBusy && !mention.invalid && !mention.pending
@@ -497,22 +516,33 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
             />
             <AttachmentDropZone className="ent-ask" composerId={composerId} disabled={workspace.busy || sending || speech.busy || attachmentsBusy || mention.pending || !attachmentSession}>
           <div className="ent-composer-attachments" ref={setAttachmentListContainer} />
+          {!editingQueueItem && Boolean(standaloneSkillIds?.length) && (
+            <div className="ent-composer-chips-row">
+              <ComposerSkillChips
+                skillIds={standaloneSkillIds}
+                scopeKey={workspace.attachmentScopeKey}
+                disabled={workspace.busy || sending}
+                onRemove={id => savedSession.setStandaloneSkillIds((standaloneSkillIds ?? []).filter(item => item !== id))}
+              />
+            </div>
+          )}
           <FileMentionEditor mention={mention}
             data-composer-id={composerId}
             data-editor-version={editorVersion}
                 {...speech.inputProps}
                 className="ent-ask-input"
                 value={draft}
-                placeholder={editingQueueItem ? '修改排队消息内容（回车保存，Esc 取消）' : canSkip ? '队列已暂停，跳过本轮后可发送新消息' : queued.queue.paused ? blockedRetry ? '新消息将排队，当前队列已暂停' : '可继续添加信息，点击继续处理后依次执行' : isReplying ? '补充信息将排队依次处理' : `告诉 ${work.currentEmployeeName} 下一步要做什么`}
+                placeholder={editingQueueItem ? '修改排队消息内容（回车保存，Esc 取消）' : canSkip ? '队列已暂停，跳过本轮后可发送新消息' : queued.queue.paused ? blockedRetry ? '新消息将排队，当前队列已暂停' : '可继续添加信息，点击继续处理后依次执行' : isReplying ? '补充信息将排队依次处理' : `告诉 ${work.currentEmployeeName} 下一步要做什么（输入 / 调用技能与工具）`}
                 aria-label="给员工的下一句话"
-                {...mention.editorAria}
-                onChange={event => mention.change(event.currentTarget, (event.nativeEvent as InputEvent).inputType)}
-                onCompositionStart={() => { speech.inputProps.onCompositionStart(); mention.compositionStart(); }}
-                onCompositionEnd={event => { speech.inputProps.onCompositionEnd(); mention.compositionEnd(event.currentTarget); }}
+                {...mergeComposerAria(mention.editorAria, slash)}
+                onChange={event => { mention.change(event.currentTarget, (event.nativeEvent as InputEvent).inputType); slash.change(event.currentTarget); }}
+                onCompositionStart={() => { speech.inputProps.onCompositionStart(); mention.compositionStart(); slash.compositionStart(); }}
+                onCompositionEnd={event => { speech.inputProps.onCompositionEnd(); mention.compositionEnd(event.currentTarget); slash.compositionEnd(event.currentTarget); }}
                 onKeyDown={event => {
-                  mention.keyDown(event);
+                  slash.keyDown(event);
+                  if (!event.defaultPrevented) mention.keyDown(event);
                   speech.inputProps.onKeyDown(event);
-                  if (event.key === 'Escape' && editingQueueItem) {
+                  if (!event.defaultPrevented && event.key === 'Escape' && editingQueueItem) {
                     event.preventDefault();
                     cancelQueueEdit();
                     return;
@@ -524,6 +554,7 @@ function EditableConversation({ work, workspace, onClose, mediaRetryState = 'cle
               <div className="ent-ask-bar">
                 <div className="ent-ask-tools">
                   <AttachmentComposer operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} addFileRef={importFileRef} connectorId={connector} onConnectorChange={savedSession.setConnector} onSelectCustomMcp={canChooseCustomMcp ? savedSession.setConnector : undefined} key={savedSession.attachmentEpoch} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId }} bindingKey={`${workspace.attachmentScopeKey}:${work.id}`} retainedState={retainedAttachments} disabled={workspace.busy || sending || speech.busy} onChange={setAttachments} onSessionChange={setAttachmentSession} onBusyChange={setAttachmentsBusy} onPasteEdit={onPasteEdit} />
+                  <SlashCommandPicker slash={slash} />
                   <FileMentionPicker mention={mention} />
                   {/* 换人只对对话式工作有意义：流程工作的每一步都各自写了由谁来做，
                       在这里换掉「当前员工」会和步骤上的安排对不上。 */}

@@ -17,6 +17,7 @@ import { AttachmentComposer, type AttachmentComposerOperations } from '../attach
 import { AttachmentDropZone } from '../attachments/AttachmentDropZone';
 import { FileMentionChips, FileMentionPicker, useFileMention } from '../attachments/FileMentionPicker';
 import { FileMentionEditor } from '../attachments/FileMentionEditor';
+import { ComposerSkillChips, mergeComposerAria, SlashCommandPicker, useSlashCommand } from '../slash/SlashCommandPicker';
 import type { AttachmentImportSession, AttachmentView } from '../../../shared/attachment-contracts';
 import { KnowledgeSelector } from '../KnowledgeSelector';
 import { StandaloneSkillSelector } from '../StandaloneSkillSelector';
@@ -98,6 +99,25 @@ export function ChatArrange({ employees, busy, employeeId, onEmployeeChange, onS
     setResultError(null);
   };
   const mention = useFileMention({ input, text, update: value => { setText(value); setEditorVersion(version => version + 1); }, attachments, attachmentSessionId: attachmentSession?.sessionId, operations: attachmentOps, disabled: busy || speech.busy || attachmentsBusy });
+  const allowSkills = !isFollowup || Boolean(followup?.scheduled);
+  const slash = useSlashCommand({
+    input,
+    text,
+    update: value => { setText(value); setEditorVersion(version => version + 1); },
+    disabled: busy || speech.busy || attachmentsBusy,
+    scopeKey: attachmentBindingKey,
+    selectedSkillIds: settings.standaloneSkillIds ?? [],
+    onSkillsChange: allowSkills ? standaloneSkillIds => onSettingsChange({ standaloneSkillIds }) : undefined,
+    selectedConnector: visibleConnector,
+    onConnectorChange: setConnectorId,
+    onSelectCustomMcp: rerun ? undefined : setConnectorId,
+    allowSkills,
+    allowConnectors: !rerun,
+    allowCustomMcp: !rerun,
+    onAttachFile: () => { void attachmentOps.current?.select(); },
+    onOpenFileMention: mention.open,
+    onBeforeOpen: mention.close,
+  });
   const employee = employees.find(item => item.id === employeeId);
   const submissionText = rerun ? scheduledRerunMessage : withComposerConnector(mention.submissionText, connectorId);
   const canSend = Boolean(employee && models.includes(settings.modelId)) && !busy && !speech.busy && (rerun ? !followup?.rerunDisabled : !attachmentsBusy && resultsReady)
@@ -146,6 +166,16 @@ export function ChatArrange({ employees, busy, employeeId, onEmployeeChange, onS
       }} />}
       <AttachmentDropZone className="ent-chat-ask" composerId={composerId.current} disabled={busy || speech.busy || attachmentsBusy || mention.pending || !attachmentSession}>
         <div className="ent-composer-attachments" ref={setAttachmentListContainer} />
+        {allowSkills && Boolean(settings.standaloneSkillIds?.length) && (
+          <div className="ent-composer-chips-row">
+            <ComposerSkillChips
+              skillIds={settings.standaloneSkillIds}
+              scopeKey={attachmentBindingKey}
+              disabled={busy || speech.busy}
+              onRemove={id => onSettingsChange({ standaloneSkillIds: (settings.standaloneSkillIds ?? []).filter(item => item !== id) })}
+            />
+          </div>
+        )}
         {!includeResults && !!resultFiles?.length && !rerun && <button type="button" className="ent-btn sm ghost" disabled={busy || speech.busy || attachmentsBusy} onClick={() => {
           if (!attachmentSession) setAttachmentAttempt(value => value + 1);
           setIncludeResults(true);
@@ -166,16 +196,17 @@ export function ChatArrange({ employees, busy, employeeId, onEmployeeChange, onS
           {...speech.inputProps}
           className="ent-chat-input"
           value={text}
-          placeholder={followup?.placeholder ?? (isFollowup ? '说说你想怎么调整本次产物' : '随心输入')}
+          placeholder={followup?.placeholder ?? (isFollowup ? '说说你想怎么调整本次产物' : '随心输入，键入 / 调用技能与工具，@ 引用文件')}
           aria-label={followup?.label ?? (isFollowup ? '对本次产物的修改意见' : '工作目标')}
           readOnly={isFollowup && busy}
           maxLength={followup?.maxLength}
-          {...mention.editorAria}
-          onChange={event => mention.change(event.currentTarget, (event.nativeEvent as InputEvent).inputType)}
-          onCompositionStart={() => { speech.inputProps.onCompositionStart(); mention.compositionStart(); }}
-          onCompositionEnd={event => { speech.inputProps.onCompositionEnd(); mention.compositionEnd(event.currentTarget); }}
+          {...mergeComposerAria(mention.editorAria, slash)}
+          onChange={event => { mention.change(event.currentTarget, (event.nativeEvent as InputEvent).inputType); slash.change(event.currentTarget); }}
+          onCompositionStart={() => { speech.inputProps.onCompositionStart(); mention.compositionStart(); slash.compositionStart(); }}
+          onCompositionEnd={event => { speech.inputProps.onCompositionEnd(); mention.compositionEnd(event.currentTarget); slash.compositionEnd(event.currentTarget); }}
           onKeyDown={event => {
-            mention.keyDown(event);
+            slash.keyDown(event);
+            if (!event.defaultPrevented) mention.keyDown(event);
             speech.inputProps.onKeyDown(event);
             if (isSubmitEnter(event, speech.isComposing())) {
               event.preventDefault();
@@ -187,6 +218,7 @@ export function ChatArrange({ employees, busy, employeeId, onEmployeeChange, onS
         <div className="ent-chat-askbar">
           <AttachmentComposer key={attachmentAttempt} onSelectCustomMcp={rerun ? undefined : setConnectorId} conversationXlsx compactList={isFollowup} operationsRef={attachmentOps} visibleAttachments={mention.unreferencedAttachments} connectorId={visibleConnector} onConnectorChange={setConnectorId} listContainer={attachmentListContainer} target={{ kind: 'compose', composerId: composerId.current }} bindingKey={attachmentBindingKey} disabled={busy || speech.busy} onChange={setAttachments} onSessionChange={setAttachmentSession} onBusyChange={setAttachmentsBusy} onPasteEdit={onPasteEdit}
             onError={waitingForResults && !attachmentSession ? setResultError : undefined} />
+          <SlashCommandPicker slash={slash} />
           <FileMentionPicker mention={mention} />
           <ConversationEmployeePicker employees={employees} employeeId={employeeId} disabled={busy} onChange={onEmployeeChange} onChoose={() => input.current?.focus()} />
           <KnowledgeSelector value={settings.knowledge} onChange={knowledge => onSettingsChange({ knowledge })} disabled={busy} scopeKey={attachmentBindingKey} />

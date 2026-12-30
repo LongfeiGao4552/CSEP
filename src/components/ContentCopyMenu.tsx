@@ -1,6 +1,11 @@
-import { Copy, type LucideIcon } from 'lucide-react'
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
+import { Check, CircleAlert, Copy, LoaderCircle, type LucideIcon } from 'lucide-react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import { useOperationFeedback } from './feedback/use-operation-feedback'
+
+const IMAGE_COPY_SUCCESS_MS = 2000
+const IMAGE_COPY_ERROR_MS = 2500
+
+export type ImageCopyStatus = 'idle' | 'copying' | 'copied' | 'failed'
 
 export interface ContentMenuItem {
   label: string
@@ -85,7 +90,7 @@ export function imageCopyHandlers(showMenu: CopyMenuHandler, readImage?: ReadIma
   return { onContextMenu: open, onKeyDown: open }
 }
 
-export function useContentCopy(menuLabel?: string) {
+export function useContentCopy(menuLabel?: string, options?: { silentErrorLabels?: readonly string[] }) {
   const [request, setRequest] = useState<CopyMenuRequest | null>(null)
   const pending = useRef<AbortController | null>(null)
   const { capture } = useOperationFeedback()
@@ -107,33 +112,156 @@ export function useContentCopy(menuLabel?: string) {
       })
     }
   }
-  const copy = async (command: ContentMenuCommand) => {
+  const copy = async (command: ContentMenuCommand, copyOptions?: { silentError?: boolean }): Promise<boolean> => {
     const notice = capture()
     pending.current?.abort()
     const controller = new AbortController()
     pending.current = controller
-    try { await command.run(controller.signal) }
-    catch (error) { if (!controller.signal.aborted) notice.show(error instanceof ContentMenuError ? error.message : `${command.label}失败，请重试。`) }
-    finally { if (pending.current === controller) pending.current = null }
+    const silent = copyOptions?.silentError || options?.silentErrorLabels?.includes(command.label)
+    try {
+      await command.run(controller.signal)
+      return !controller.signal.aborted
+    } catch (error) {
+      if (!controller.signal.aborted && !silent) {
+        notice.show(error instanceof ContentMenuError ? error.message : `${command.label}失败，请重试。`)
+      }
+      return false
+    } finally {
+      if (pending.current === controller) pending.current = null
+    }
   }
   return { showMenu, copy, menu: request ? <ContentMenu trigger={request.trigger} point={request} items={request.commands}
-    label={menuLabel ?? (request.commands.length === 1 ? '复制操作' : '文件操作')} onClose={onClose} onSelect={copy} popover="manual" /> : null }
+    label={menuLabel ?? (request.commands.length === 1 ? '复制操作' : '文件操作')} onClose={onClose} onSelect={item => { void copy(item) }} popover="manual" /> : null }
 }
 
+const SILENT_IMAGE_COPY_LABELS = ['复制图片'] as const
+
 export function useImagePreviewCopy(url: string | null, readImage?: ReadImage, commands?: readonly ContentMenuCommand[]) {
-  const { showMenu, copy, menu } = useContentCopy()
+  const { showMenu, copy, menu } = useContentCopy(undefined, { silentErrorLabels: SILENT_IMAGE_COPY_LABELS })
   const imageRef = useRef<HTMLImageElement>(null)
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null)
+  const [copyState, setCopyState] = useState<ImageCopyStatus>('idle')
+  const copyRunId = useRef(0)
+  const resetTimer = useRef<number | null>(null)
+  const clearResetTimer = useCallback(() => {
+    if (resetTimer.current !== null) {
+      window.clearTimeout(resetTimer.current)
+      resetTimer.current = null
+    }
+  }, [])
+  useEffect(() => {
+    copyRunId.current++
+    clearResetTimer()
+    setCopyState('idle')
+  }, [clearResetTimer, url])
+  useEffect(() => () => {
+    copyRunId.current++
+    clearResetTimer()
+  }, [clearResetTimer])
+
   const enabled = Boolean(url && url === loadedUrl)
-  const triggerProps = imageCopyHandlers(showMenu, readImage, commands)
+  const runCopy = useCallback(async (command: ContentMenuCommand) => {
+    const runId = ++copyRunId.current
+    clearResetTimer()
+    setCopyState('copying')
+    const ok = await copy(command, { silentError: true })
+    if (runId !== copyRunId.current) return
+    setCopyState(ok ? 'copied' : 'failed')
+    resetTimer.current = window.setTimeout(() => {
+      resetTimer.current = null
+      if (runId === copyRunId.current) setCopyState('idle')
+    }, ok ? IMAGE_COPY_SUCCESS_MS : IMAGE_COPY_ERROR_MS)
+  }, [clearResetTimer, copy])
+
+  const triggerProps = imageCopyHandlers((event, menuCommands) => {
+    const list = ('label' in menuCommands ? [menuCommands] : menuCommands).map(item =>
+      item.label === '复制图片' ? {
+        ...item,
+        run: async (signal: AbortSignal) => {
+          const runId = ++copyRunId.current
+          clearResetTimer()
+          setCopyState('copying')
+          try {
+            await item.run(signal)
+            if (runId === copyRunId.current && !signal.aborted) {
+              setCopyState('copied')
+              resetTimer.current = window.setTimeout(() => {
+                resetTimer.current = null
+                if (runId === copyRunId.current) setCopyState('idle')
+              }, IMAGE_COPY_SUCCESS_MS)
+            }
+          } catch (error) {
+            if (runId === copyRunId.current && !signal.aborted) {
+              setCopyState('failed')
+              resetTimer.current = window.setTimeout(() => {
+                resetTimer.current = null
+                if (runId === copyRunId.current) setCopyState('idle')
+              }, IMAGE_COPY_ERROR_MS)
+            }
+            throw error
+          }
+        },
+      } : item,
+    )
+    showMenu(event, list)
+  }, readImage, commands)
+
+  const copyButtonProps: ButtonHTMLAttributes<HTMLButtonElement> = {
+    disabled: !enabled || copyState === 'copying',
+    'aria-label': '复制图片',
+    'aria-busy': copyState === 'copying' || undefined,
+    onClick: () => {
+      if (enabled && imageRef.current) void runCopy(imageCommand(imageRef.current, readImage))
+    },
+  }
+
   return {
-    menu, triggerProps,
+    menu, triggerProps, copyState,
     imageProps: { ref: imageRef, tabIndex: 0, ...triggerProps, className: 'ent-copyable-preview-image',
       onLoad: () => setLoadedUrl(url), onError: () => setLoadedUrl(null) },
-    copyButtonProps: { disabled: !enabled, title: '复制图片', 'aria-label': '复制图片', onClick: () => {
-      if (enabled && imageRef.current) void copy(imageCommand(imageRef.current, readImage))
-    } },
+    copyButtonProps,
   }
+}
+
+export function ImagePreviewCopyButton({ copyButtonProps, copyState, className }: {
+  copyButtonProps: ButtonHTMLAttributes<HTMLButtonElement>
+  copyState: ImageCopyStatus
+  className?: string
+}) {
+  const activeStatus = copyState === 'copying'
+    ? '正在复制…'
+    : copyState === 'copied'
+      ? '已复制图片'
+      : copyState === 'failed'
+        ? '复制失败，请重试'
+        : null
+  return (
+    <div className="ent-image-copy-control" data-copy-state={copyState}>
+      <button
+        type="button"
+        className={[className, 'ent-image-copy-btn'].filter(Boolean).join(' ')}
+        data-copy-state={copyState}
+        {...copyButtonProps}
+      >
+        {copyState === 'copying' ? <LoaderCircle size={17} className="ent-spin" aria-hidden />
+          : copyState === 'copied' ? <Check size={18} aria-hidden />
+          : copyState === 'failed' ? <CircleAlert size={17} aria-hidden />
+          : <Copy size={18} aria-hidden />}
+      </button>
+      {activeStatus ? (
+        <span
+          className={`ent-image-copy-hint is-visible is-${copyState}`}
+          role={copyState === 'failed' ? 'alert' : 'status'}
+          aria-live="polite"
+        >
+          {copyState === 'copied' ? <Check size={13} aria-hidden /> : copyState === 'failed' ? <CircleAlert size={13} aria-hidden /> : null}
+          {activeStatus}
+        </span>
+      ) : !copyButtonProps.disabled ? (
+        <span className="ent-image-copy-hint is-tooltip" aria-hidden="true">复制图片</span>
+      ) : null}
+    </div>
+  )
 }
 
 export function ContentActionMenu<T extends ContentMenuItem>({ label, triggerLabel, triggerTitle = '更多操作', triggerClassName, triggerIcon, className, children, items, onSelect, openOnContextMenu = true, busy = false }: {

@@ -1,4 +1,4 @@
-import { Copy, Download, ImagePlus, Image as ImageIcon, LoaderCircle, Play, RefreshCw, RotateCcw, Square, X } from 'lucide-react'
+import { Download, ImagePlus, Image as ImageIcon, LoaderCircle, Play, RefreshCw, RotateCcw, Square, X } from 'lucide-react'
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type { ElectronAPI, IpcCommandResult } from '../../shared/ipc'
 import type { MediaAssetView, MediaGenerationInput, MediaJobView, MediaOperation, MediaPreview, MediaProfile, MediaTaskView } from '../../shared/media'
@@ -18,7 +18,7 @@ import { operationFailure, responseError, type FeedbackOperation } from '../../s
 import { mediaIssueMessage, mediaSpecFailureMessage, mediaUnconfirmedNotice } from '../../shared/media-feedback'
 import { MediaSubmissionNotice } from './MediaSubmissionNotice'
 import { ResultFileCard } from './ResultFileCard'
-import { useImagePreviewCopy } from '../ContentCopyMenu'
+import { ImagePreviewCopyButton, useImagePreviewCopy } from '../ContentCopyMenu'
 import { useFileMenuCommands } from './file-menu-actions'
 import type { WorkDeliverable } from '../../features/enterprise/types'
 
@@ -129,7 +129,7 @@ function AssetImage({ taskId, asset, presentation }: { taskId: string; asset: Me
   const url = error ? null : preview.url
   const commands = useFileMenuCommands(asset.status === 'SAVED' ? { taskId, assetId: asset.localAssetId } : null,
     'image.' + asset.mime.slice('image/'.length), presentation.kind === 'dialog' ? presentation.onAdded : undefined)
-  const { imageProps, copyButtonProps, triggerProps, menu } = useImagePreviewCopy(url, undefined, commands)
+  const { imageProps, copyButtonProps, copyState, triggerProps, menu } = useImagePreviewCopy(url, undefined, commands)
   const large = presentation.kind === 'dialog'
   useEffect(() => { if (decodeError) capture().show(operationFailure('imagePreview'), 'error', `image-decode:${taskId}:${asset.localAssetId}`, true) }, [decodeError, capture, taskId, asset.localAssetId])
   const image = <div className={`media-image ${large ? 'media-image-large' : ''}`}>
@@ -139,7 +139,7 @@ function AssetImage({ taskId, asset, presentation }: { taskId: string; asset: Me
     {error && large && <button type="button" className="media-command" onClick={preview.retry}><RefreshCw size={14} />重新读取</button>}
   </div>
   return <>{presentation.kind === 'dialog'
-    ? <>{presentation.header(<button type="button" className="media-icon-button" {...copyButtonProps}><Copy size={18} aria-hidden /></button>)}{image}</>
+    ? <>{presentation.header(<ImagePreviewCopyButton className="media-icon-button" copyButtonProps={copyButtonProps} copyState={copyState} />)}{image}</>
     : <button type="button" className="media-preview-button" disabled={asset.status !== 'SAVED'} onClick={presentation.onOpen}
       title={presentation.label} aria-label={presentation.label} {...triggerProps}>{image}</button>}
     {menu}</>
