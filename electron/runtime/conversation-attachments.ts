@@ -4,7 +4,7 @@ import { redactAttachmentSource } from './attachment-source-privacy'
 import { logger } from '../common/logger'
 import { clientPrivacySettings } from '../pi/sdk/client-privacy'
 import type { ConversationPrivacyStatus } from '../../src/shared/conversation-privacy'
-import { columnKey, privacyColumnCandidate, inferPrivacyColumnKind, isPrivacyBusinessField, privacyCandidates, redactKnowledgeText, tokenPattern, type PrivacyCandidate } from '../pi/sdk/gateway-egress-privacy'
+import { columnKey, privacyColumnCandidate, inferPrivacyColumnKind, isCoarseLocationCell, isCoarseLocationField, isPrivacyBusinessField, privacyCandidates, redactKnowledgeText, tokenPattern, type PrivacyCandidate } from '../pi/sdk/gateway-egress-privacy'
 import { groupPrivacyColumns, privacyTextRecordViews, samplePrivacyColumn, spansInPrivacyRange } from '../domain/privacy-fields'
 import { DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD } from '../../src/shared/ipc'
 import type { Kind } from '../pi/sdk/gateway-privacy-cache'
@@ -67,7 +67,7 @@ export function createConversationAttachmentPrivacy(
   async function draft(item: ResolvedAttachmentInput, requestSignal = signal, inline = false, page?: number) {
     requestSignal.throwIfAborted()
     const format = attachmentSourceFormat(item)
-    const document = isConversationDocumentMediaType(item.mediaType) || !!format
+    const document = isConversationDocumentMediaType(item.mediaType) || (!!format && format !== 'markdown')
     const original = { protected: false, text: item.extractedText ?? '' } as const
     const settings = await turnSettings().catch(error => {
       if (!document) throw error
@@ -120,7 +120,7 @@ export function createConversationAttachmentPrivacy(
             })
             if (masked !== undefined) {
               requestSignal.throwIfAborted()
-              return stillCurrent(await loadSettings()) ? { text: masked, nerIncomplete } : undefined
+              return stillCurrent(await loadSettings()) ? { text: masked.markdown, nerIncomplete } : undefined
             }
           }
           let spans: Awaited<ReturnType<typeof scanDocumentPrivacyText>> = []
@@ -137,10 +137,12 @@ export function createConversationAttachmentPrivacy(
               }
             }
             if (settings.nerEnabled) {
-              const records = [...privacyTextRecordViews(text, columnKey)]
-              const business = records.flatMap(record => record.targets.filter(cell => isPrivacyBusinessField(cell.field)))
-              spans = spans.filter(([start, end, kind]) => !/^(?:phone|bank|identity|account|private_date)$/.test(kind) ||
-                !business.some(cell => start < cell.sourceEnd && cell.sourceStart < end))
+              const records = [...privacyTextRecordViews(text, field => columnKey(field) ?? (isCoarseLocationField(field) ? 'location' : undefined))]
+              const cells = records.flatMap(record => record.targets)
+              const business = cells.filter(cell => isPrivacyBusinessField(cell.field))
+              const locations = cells.filter(cell => isCoarseLocationCell(cell.field, cell.value))
+              spans = spans.filter(([start, end, kind]) => !(kind === 'address' && locations.some(cell => start < cell.sourceEnd && cell.sourceStart < end)) &&
+                (!/^(?:phone|bank|identity|account|private_date)$/.test(kind) || !business.some(cell => start < cell.sourceEnd && cell.sourceStart < end)))
               for (let i = 0; i < records.length; i += 32) {
                 let scanText = ''
                 const cells = records.slice(i, i + 32).flatMap(record => {
@@ -152,7 +154,7 @@ export function createConversationAttachmentPrivacy(
                 if (!cells.length) continue
                 const found = await scan(scanText, deadline, undefined, true, () => { nerIncomplete = true })
                 for (const cell of cells) for (const [start, end, kind] of spansInPrivacyRange(found, cell.start, cell.end)) {
-                  spans.push([cell.sourceStart + start, cell.sourceStart + end, kind])
+                  if (kind !== 'address' || !isCoarseLocationCell(cell.field, cell.value)) spans.push([cell.sourceStart + start, cell.sourceStart + end, kind])
                 }
               }
               if (threshold < 1 && !nerIncomplete && attachmentSpreadsheetFormat(item)) {
@@ -223,7 +225,8 @@ export function createConversationAttachmentPrivacy(
     const entries: string[] = []
     let inlineUnits = inlineTextLimit
     for (const item of items) {
-      const document = isConversationDocumentMediaType(item.mediaType) || !!attachmentSourceFormat(item)
+      const format = attachmentSourceFormat(item)
+      const document = isConversationDocumentMediaType(item.mediaType) || (!!format && format !== 'markdown')
       // Keep the original inline delivery policy for documents and source attachments.
       const enabled = !document && (await turnSettings()).enabled
       const budgetedCopy = preparesCopy(item, enabled)

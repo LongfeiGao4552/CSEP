@@ -62,6 +62,22 @@ it('uploads only the reviewed Markdown draft for new documents and replacements'
   assert.equal(new TextDecoder().decode(file.bytes), original)
 })
 
+it('projects Markdown cell rules and column evidence into the irreversible knowledge draft', async () => {
+  const raw = '说明\r\n\r\n| 经办 | **手机号** | 订单号 |\r\n| :--- | ---: | --- |\r\n| 林小禾 | `13800000001` | 13800000001 |\r\n| 甲乙 | 13800000002 | ORDER-002 |\r\n';
+  const file = { filename: 'fixture.markdown', bytes: strToU8(raw) }
+  const signal = new AbortController().signal
+  const settings = async () => ({ enabled: true, types: ['phone', 'person'] as Array<'phone' | 'person'>, nerEnabled: true, columnThreshold: 0.35 as const })
+  const scan = async (texts: readonly string[]) => texts.map(text => [...text.matchAll(/经办: 林小禾/gu)].map(m =>
+    [m.index! + '经办: '.length, m.index! + m[0].length, 'person'] as ModelSpan))
+  const result = await prepareKnowledgeMarkdown(file, { extract: extractAttachment }, signal, scan, settings)
+  assert.equal(result.replacements, 4)
+  assert.match(result.markdown, /\| :--- \| ---: \| --- \|\n\| \[姓名已隐藏\] \| `\[手机号已隐藏\]` \| 13800000001 \|/u)
+  assert.match(result.markdown, /\| \[姓名已隐藏\] \| \[手机号已隐藏\] \| ORDER-002 \|/u)
+  assert.doesNotMatch(result.markdown, /林小禾|甲乙|13800000002|\[\[SEP_|经办: /u)
+  await assert.rejects(prepareKnowledgeMarkdown(file, { extract: extractAttachment }, signal, async () => undefined,
+    async () => ({ ...await settings(), types: ['phone', 'person'] })), /智能识别未完成/u)
+})
+
 it('blocks preparing or sending a protected upload while the master switch is off', async () => {
   let enabled = true, prepared = 0, sent = 0
   const service = new KnowledgeService({

@@ -1,14 +1,14 @@
 import { XMLValidator } from 'fast-xml-parser'
 // @ts-expect-error Existing js-yaml dependency has no local TypeScript declarations.
 import { load as loadYaml, CORE_SCHEMA } from 'js-yaml'
-import { groupPrivacyColumns, privacyValueFragments, samplePrivacyColumn, type PrivacyFieldSpan } from '../domain/privacy-fields'
-import { columnKey, inferPrivacyColumnKind, isPrivacyBusinessField, privacyCandidates, privacyColumnCandidate, redactKnowledgeText } from '../pi/sdk/gateway-egress-privacy'
+import { groupPrivacyColumns, markdownTableFields, privacyValueFragments, samplePrivacyColumn, type PrivacyFieldSpan } from '../domain/privacy-fields'
+import { clientPrivacyNerInput, columnKey, inferPrivacyColumnKind, isCoarseLocationCell, isPrivacyBusinessField, privacyCandidates, privacyColumnCandidate, redactKnowledgeText } from '../pi/sdk/gateway-egress-privacy'
 import type { Kind } from '../pi/sdk/gateway-privacy-cache'
 import type { ModelSpan } from '../pi/sdk/client-privacy-model'
 import type { attachmentSourceFormat } from '../../src/shared/document-formats'
 
 export type AttachmentSourceFormat = NonNullable<ReturnType<typeof attachmentSourceFormat>>
-type Slot = { start: number; end: number; field?: string; column?: string; quote?: 'json' | 'yaml' | 'source' }
+type Slot = { start: number; end: number; field?: string; column?: string; quote?: 'json' | 'yaml' | 'source' | 'sql' }
 type Scan = (text: string, signal: AbortSignal, scan: undefined, enabled: boolean, incomplete: () => void) => Promise<ModelSpan[]>
 
 // Only complete, validated JSON is treated as a table. Keep lexical offsets instead
@@ -181,14 +181,109 @@ function yamlSlots(text: string): Slot[] | undefined {
   return slots
 }
 
+type SqlToken = { raw: string; start: number; end: number; kind: 'word' | 'identifier' | 'string' | 'number' | 'punct' }
+
+// A lexical view only: no execution, schema lookup, or guess at the order of implicit columns.
+function sqlSlots(text: string): Slot[] {
+  const tokens: SqlToken[] = [], slots: Slot[] = []
+  const lex = /\s+|--[^\r\n]*|\/\*[^]*?\*\/|(\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$)[^]*?\1|(?:[nNeE])?'(?:''|\\[^]|[^'\\])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[(?:\]\]|[^\]])*\]|[\p{L}_][\p{L}\p{N}_$]*|[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[^]/gu
+  const strings = new Map<number, Slot>()
+  for (const match of text.matchAll(lex)) {
+    const raw = match[0], start = match.index!, end = start + raw.length
+    if (!raw.trim()) continue
+    if (/^(?:--|\/\*)/u.test(raw)) {
+      if (end > start + (raw.startsWith('/*') ? 4 : 2)) slots.push({ start: start + 2, end: end - (raw.startsWith('/*') ? 2 : 0) })
+      continue
+    }
+    const delimiter = match[1] ?? (/^[nNeE]?'/u.test(raw) && raw.length > 1 ? raw.slice(0, raw.indexOf("'") + 1) : undefined)
+    const kind = delimiter ? 'string' : /^["`\[]/u.test(raw) && raw.length > 1 ? 'identifier' : /^[\p{L}_]/u.test(raw) ? 'word'
+      : /^[+-]?\d/u.test(raw) ? 'number' : 'punct'
+    tokens.push({ raw, start, end, kind })
+    if (delimiter) {
+      const width = match[1]?.length ?? 1
+      if (end - width > start + delimiter.length) {
+        const slot = { start: start + delimiter.length, end: end - width }
+        slots.push(slot); strings.set(start, slot)
+      }
+    }
+  }
+  const word = (i: number, keyword: string) => tokens[i]?.kind === 'word' && tokens[i].raw.toUpperCase() === keyword
+  const punct = (i: number, value: string) => tokens[i]?.kind === 'punct' && tokens[i].raw === value
+  const name = (i: number) => {
+    const token = tokens[i]
+    if (token?.kind !== 'word' && token?.kind !== 'identifier') return
+    const label = token.kind === 'word' ? token.raw : token.raw.slice(1, -1)
+    return /^[\p{L}_][\p{L}\p{N}_$ -]{0,79}$/u.test(label) ? label : undefined
+  }
+  const qualified = (i: number) => {
+    if (!name(i)) return i
+    while (punct(i + 1, '.') && name(i + 2)) i += 2
+    return i + 1
+  }
+  const bind = (token: SqlToken | undefined, field: string, column?: string) => {
+    if (!token) return
+    if (token.kind === 'string') { const slot = strings.get(token.start); if (slot) Object.assign(slot, { field, column }) }
+    else if (token.kind === 'number' && columnKey(field)) slots.push({ start: token.start, end: token.end, field, column, quote: 'sql' })
+  }
+  for (let start = 0; start < tokens.length;) {
+    let end = start
+    while (end < tokens.length && !punct(end, ';')) end++
+    if (word(start, 'INSERT') && word(start + 1, 'INTO')) {
+      let pos = qualified(start + 2)
+      const fields: string[] = []
+      if (pos > start + 2 && punct(pos++, '(')) {
+        while (pos < end && name(pos)) {
+          fields.push(name(pos++)!)
+          if (!punct(pos, ',')) break
+          pos++
+        }
+        if (fields.length && punct(pos, ')') && word(pos + 1, 'VALUES')) {
+          pos += 2
+          while (pos < end && punct(pos, '(')) {
+            const values: Array<SqlToken | undefined> = []
+            let left = ++pos, depth = 0
+            for (; pos < end; pos++) {
+              if (!depth && (punct(pos, ')') || punct(pos, ','))) {
+                values.push(pos === left + 1 ? tokens[left] : undefined)
+                if (punct(pos, ')')) break
+                left = pos + 1
+              } else if (punct(pos, '(')) depth++
+              else if (punct(pos, ')')) depth--
+            }
+            if (!punct(pos, ')')) break
+            if (values.length === fields.length) values.forEach((value, col) => bind(value, fields[col], `sql:${tokens[start].start}:${col}`))
+            pos++
+            if (!punct(pos, ',') || !punct(pos + 1, '(')) break
+            pos++
+          }
+        }
+      }
+    } else if (['UPDATE', 'SELECT', 'DELETE'].some(keyword => word(start, keyword))) {
+      let clause = ''
+      for (let i = start + 1; i < end; i++) {
+        if (word(i, 'WHERE') || word(start, 'UPDATE') && word(i, 'SET')) { clause = tokens[i].raw.toUpperCase(); continue }
+        if (['RETURNING', 'ORDER', 'GROUP', 'LIMIT', 'HAVING', 'UNION'].some(keyword => word(i, keyword))) clause = ''
+        if (!clause || !name(i) || punct(i - 1, '.')) continue
+        const after = qualified(i), field = name(after - 1)!
+        if (!punct(after, '=') || after + 1 >= end) continue
+        const next = after + 2
+        if (next === end || punct(next, ')') || (clause === 'SET' && (punct(next, ',') || word(next, 'WHERE'))) ||
+            ['AND', 'OR', 'RETURNING', 'ORDER', 'GROUP', 'LIMIT', 'HAVING'].some(keyword => word(next, keyword))) bind(tokens[after + 1], field)
+        i = after
+      }
+    }
+    start = end + 1
+  }
+  return slots.sort((a, b) => a.start - b.start)
+}
+
 function sourceSlots(text: string, language = ''): Slot[] {
+  if (language === 'sql') return sqlSlots(text)
   const slots: Slot[] = []
   const comments = language === 'css' ? String.raw`\/\*[^]*?\*\/`
     : language === 'py' ? String.raw`#[^\r\n]*`
-    : language === 'sql' ? String.raw`\/\*[^]*?\*\/|--[^\r\n]*`
     : String.raw`\/\*[^]*?\*\/|\/\/[^\r\n]*`
-  const strings = language === 'py' ? String.raw`"""[^]*?"""|'''[^]*?'''|`
-    : language === 'sql' ? String.raw`'(?:[^']|'')*'|` : ''
+  const strings = language === 'py' ? String.raw`"""[^]*?"""|'''[^]*?'''|` : ''
   const literals = new RegExp(`${comments}|${strings}` + String.raw`"(?:[^"\\\r\n]|\\[^])*"|'(?:[^'\\\r\n]|\\[^])*'|` +
     '`' + String.raw`(?:[^` + '`' + String.raw`\\]|\\[^])*` + '`|' +
     String.raw`[\p{L}_$][\p{L}\p{N}_$.-]*[ \t]*[:=][ \t]*[+]?[0-9]+(?:\.[0-9]+)?(?![\w.]|[ \t]*[-+*/])`, 'gu')
@@ -230,9 +325,10 @@ function officeSlots(text: string, fields: readonly PrivacyFieldSpan[]): Slot[] 
 
 export async function redactAttachmentSource(text: string, format: AttachmentSourceFormat,
   settings: { types: readonly Kind[]; nerEnabled: boolean; threshold: number }, signal: AbortSignal,
-  scan: Scan, replace: (kind: Kind, original: string) => string | undefined, incomplete: () => void,
-  officeFields?: readonly PrivacyFieldSpan[], scanSignal = signal, extension = '') {
-  const slots = officeFields ? officeSlots(text, officeFields)
+  scan: Scan, replace: ((kind: Kind, original: string) => string | undefined) | undefined, incomplete: () => void,
+  officeFields?: readonly PrivacyFieldSpan[], scanSignal = signal, extension = '', strictNer = false) {
+  const fields = officeFields ?? (format === 'markdown' ? markdownTableFields(text) : undefined)
+  const slots = fields?.length ? officeSlots(text, fields)
     : format === 'json' ? jsonSlots(text) : format === 'yaml' ? yamlSlots(text)
     : format === 'html' || format === 'xml' ? markupSlots(text, format) : format === 'source' ? sourceSlots(text, extension) : undefined
   // Failed structural decoding stays on the text path. Do not invent fields or columns.
@@ -243,7 +339,11 @@ export async function redactAttachmentSource(text: string, format: AttachmentSou
   let incompleteNer = false
   const markIncomplete = () => { incompleteNer = true; incomplete() }
   if (settings.nerEnabled) {
-    const jobs = targets.flatMap(target => [...privacyValueFragments(target.value, target.field)].map(part => ({ target, part })))
+    const nerText = format === 'markdown' ? clientPrivacyNerInput(text) : text
+    const jobs = targets.flatMap(target => {
+      const value = nerText.slice(target.start, target.end)
+      return value.trim() ? [...privacyValueFragments(value, target.field)].map(part => ({ target, part })) : []
+    })
     // Scan windows stay attached to their own field. The shared scanner also inspects each paragraph independently.
     for (let i = 0; i < jobs.length; i += 24) {
       signal.throwIfAborted()
@@ -259,9 +359,11 @@ export async function redactAttachmentSource(text: string, format: AttachmentSou
       try {
         const hits = await scan(input, scanSignal, undefined, true, markIncomplete)
         for (const { target, start, end, offset } of locations) for (const [a, b, kind] of hits) {
-          if (a >= start && b <= end) target.hits.push([a - start + offset, b - start + offset, kind])
+          if (a >= start && b <= end && !(kind === 'address' && isCoarseLocationCell(target.field, target.value))) {
+            target.hits.push([a - start + offset, b - start + offset, kind])
+          }
         }
-      } catch { signal.throwIfAborted(); markIncomplete() }
+      } catch (error) { signal.throwIfAborted(); if (strictNer) throw error; markIncomplete() }
     }
   }
   const columnKinds = new Map<string, Kind>()
@@ -275,7 +377,7 @@ export async function redactAttachmentSource(text: string, format: AttachmentSou
       if (kind) columnKinds.set(column, kind)
     }
   }
-  let cursor = 0, output = ''
+  let cursor = 0, output = '', replacements = 0
   for (const target of targets) {
     if (target.start < cursor) continue
     const kind = target.column && columnKinds.get(target.column)
@@ -286,16 +388,18 @@ export async function redactAttachmentSource(text: string, format: AttachmentSou
     const field = target.field && !/^(?:地址|详细地址|address(?:[ _-]?line[12])?|detailed[ _-]?address)$/iu.test(target.field.trim()) ? target.field : undefined
     const prefix = field ? `${field}: ` : 'Value: '
     // Project only the value. A rule must never consume the synthetic label or a syntax delimiter.
-    const masked = redactKnowledgeText(prefix + target.value,
+    const { markdown: masked, replacements: count } = redactKnowledgeText(prefix + target.value,
       candidates.map(candidate => ({ ...candidate, start: candidate.start + prefix.length, end: candidate.end + prefix.length })),
-      settings.types, replace, target.field ? [{ start: prefix.length, end: prefix.length + target.value.length, field: target.field }] : []).markdown
+      settings.types, replace, target.field ? [{ start: prefix.length, end: prefix.length + target.value.length, field: target.field }] : [])
     if (!masked.startsWith(prefix)) continue
     const value = masked.slice(prefix.length)
     if (value === target.value) continue
-    if (target.quote === 'json' || target.quote === 'source') output += text.slice(cursor, target.start) + JSON.stringify(value)
+    replacements += count
+    if (target.quote === 'sql') output += text.slice(cursor, target.start) + "'" + value.replace(/'/g, "''") + "'"
+    else if (target.quote === 'json' || target.quote === 'source') output += text.slice(cursor, target.start) + JSON.stringify(value)
     else if (target.quote === 'yaml' && /^[\s]*\[\[SEP_/u.test(value)) output += text.slice(cursor, target.start) + JSON.stringify(value)
     else output += text.slice(cursor, target.start) + value
     cursor = target.end
   }
-  return cursor ? output + text.slice(cursor) : text
+  return { markdown: cursor ? output + text.slice(cursor) : text, replacements }
 }

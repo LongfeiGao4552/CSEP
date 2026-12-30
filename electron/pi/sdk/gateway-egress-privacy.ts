@@ -869,11 +869,23 @@ export function columnPrivacyKind(field?: string): Kind | undefined {
   return key ? kinds.find(kind => exactFields[kind].test(key)) : undefined;
 }
 
+export function isCoarseLocationField(field: string): boolean {
+  return /^(?:(?:所在|所属|当前|收货|收件|居住|工作|户籍)?(?:省|省份|省市|市|城市|区县|行政区划)|(?:current|home|shipping|delivery|billing|work)?(?:city|province|district))$/u.test(normalizedKey(field.trim()));
+}
+
+export function isCoarseLocationCell(field: string | undefined, value: string): boolean {
+  if (!field || !isCoarseLocationField(field)) return false;
+  const clean = fold(value).trim();
+  return /^(?:[\p{Script=Han}]{1,8}(?:[、，, /][\p{Script=Han}]{1,8}){0,2}|[A-Za-z]{2,20}(?:[ '-][A-Za-z]{2,20}){0,2})$/u.test(clean) &&
+    !/(?:街道|大道|公路|路|街|巷|弄|小区|社区|公寓|花园|门牌|楼|室|单元|\bstreet\b|\broad\b|\bavenue\b)/iu.test(clean);
+}
+
 const organizationNameEnding = /(?:公司|集团|银行|有限合伙|事务所|委员会|协会|学校|医院|分店|分行|工作室|大学|研究院|中心)$/u;
 
 function conflictsWithPrivacyColumn(kind: Kind, value: string, field?: string): boolean {
   const declared = columnPrivacyKind(field);
   return (field !== undefined && isPrivacyBusinessField(field)) ||
+    (kind === 'address' && isCoarseLocationCell(field, value)) ||
     (declared !== undefined && declared !== kind) ||
     (kind === 'person' && organizationNameEnding.test(fold(value).trim()));
 }

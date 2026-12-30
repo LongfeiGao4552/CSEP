@@ -1412,6 +1412,8 @@ describe('conversation attachments through the real Pi SDK', () => {
         yaml: 'phone: "13900001234"\norderId: ORDER-001',
         xml: '<row><phone>13900001234</phone><orderId>ORDER-001</orderId></row>',
         json: '{ "phone": "13900001234", "orderId": "ORDER-001" }',
+        md: '| 手机号 | 订单号 |\n| --- | --- |\n| 13900001234 | ORDER-001 |',
+        sql: "INSERT INTO fixture (phone, order_id) VALUES ('13900001234', 'ORDER-001');",
       }
       for (const [ext, body] of Object.entries(fixtures)) {
         const file = { attachmentId: `file-${ext}`, sha256: 'a'.repeat(64), displayName: `notes.${ext}`,

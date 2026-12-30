@@ -562,6 +562,43 @@ test('masks source and slide attachments in both conversation paths and suppleme
   }
 })
 
+test('masks Markdown and SQL values with field rules even when NER finds nothing', async () => {
+  const { documentMediaType } = await import('../../src/shared/document-formats')
+  const { createAttachmentAliasRegistry } = await import('../runtime/conversation-attachments')
+  const mobile = '13800000001', identity = '330106199001011234'
+  const markdown = `# Fixture\r\n\r\n| **手机号** | 订单号 | 备注 |\r\n| :--- | ---: | --- |\r\n| \`${mobile}\` | ${mobile} | 左\\|右 |\r\n\r\n~~~md\r\n| 手机号 | 订单号 |\r\n| --- | --- |\r\n| 13800000009 | J9 |\r\n~~~\r\n\r\n手机号 | 订单号\r\n--- | ---\r\n13800000003 | J3`
+  const sql = `-- synthetic fixture
+INSERT INTO [customer] (name, phone, id_card, order_id, amount) VALUES
+  ('O''Neil', '${mobile}', '${identity}', '${mobile}', 12.50),
+  ('Example', '13800000002', '330106199001011235', 'ORDER-002', round(22.35, 1));
+UPDATE customer SET phone = '13800000003', order_id = '${mobile}' WHERE customer.id_card = '${identity}';
+SELECT * FROM customer WHERE phone = 13800000004 AND order_id = '${mobile}';
+INSERT INTO audit VALUES ('13800000005', 'unknown columns');`
+  for (const [ext, source] of [['md', markdown], ['sql', sql]] as const) {
+    const mediaType = documentMediaType(ext)!, bytes = strToU8(source)
+    const extraction = await extractAttachment(mediaType, bytes)
+    const item = { attachmentId: ext, sha256: 'c'.repeat(64), displayName: `fixture.${ext}`, mediaType,
+      byteLength: bytes.length, extractionStatus: extraction.status, extractedText: extraction.text }
+    const aliases = createAttachmentAliasRegistry()
+    const privacy = createConversationAttachmentPrivacy(new AbortController().signal, async () => ({ enabled: true,
+      nerEnabled: true, types: ['phone', 'identity'] }), async () => [], aliases)
+    const draft = await privacy.draft(item)
+    assert.ok(draft.protected && draft.text)
+    assert.ok((await privacy.inlineContext([item])).endsWith(draft.text))
+    assert.doesNotMatch(draft.text, /13800000003|33010619900101123[45]/u)
+    if (ext === 'md') {
+      assert.match(draft.text, /`\[\[SEP_PHONE_[a-f0-9_]+\]\]` \| 13800000001 \| 左\\\|右/u)
+      assert.match(draft.text, /13800000009 \| J9/u)
+    } else {
+      assert.match(draft.text, /'O''Neil', '\[\[SEP_PHONE_.*', '\[\[SEP_IDENTITY_.*', '13800000001', 12\.50/u)
+      assert.match(draft.text, /WHERE phone = '\[\[SEP_PHONE_[a-f0-9_]+\]\]' AND order_id = '13800000001'/u)
+      assert.match(draft.text, /round\(22\.35, 1\)|13800000005/u)
+    }
+    const normalized = ext === 'sql' ? draft.text.replace(/WHERE phone = '(\[\[SEP_PHONE_[a-f0-9_]+\]\])'/u, 'WHERE phone = $1') : draft.text
+    assert.equal(normalized.replace(/\[\[SEP_[A-Z_]+_[a-f0-9_]+\]\]/gu, alias => aliases.lookup(alias) ?? alias), source)
+  }
+})
+
 test('masks aligned PDF table cells reversibly in all text paths while keeping the original page image', async () => {
   const { PDFDocument, StandardFonts } = await import('pdf-lib')
   const { renderPdfPage } = await import('../runtime/pdf-page-renderer')

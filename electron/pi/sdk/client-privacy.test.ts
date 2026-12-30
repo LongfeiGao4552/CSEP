@@ -167,6 +167,57 @@ test('xlsx source fields survive data-only ranges and grouped results without ch
   }
 })
 
+test('keeps coarse cities in real XLSX and XLS uploads and their tool results without suppressing detailed addresses', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sep-coarse-cities-'))
+  const uninstall = installClientPrivacy(dir, () => {})
+  const { createRequire } = await import('node:module')
+  const { documentMediaType } = await import('../../../src/shared/document-formats')
+  const xlsx = createRequire(import.meta.url)('xlsx') as typeof import('xlsx')
+  const book = xlsx.utils.book_new(), detail = '合成柳岸路81号'
+  xlsx.utils.book_append_sheet(book, xlsx.utils.aoa_to_sheet([['所在城市', '详细地址'], ['杭州', detail], ['上海', '']]), 'Cities')
+  const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => ['杭州', detail].flatMap(value =>
+    [...text.matchAll(new RegExp(value, 'gu'))].map(match => [match.index!, match.index! + value.length, 'address'] as ModelSpan)))
+  try {
+    await setClientPrivacySettings({ enabled: true, types: ['address'], nerEnabled: true })
+    for (const format of ['xlsx', 'xls'] as const) {
+      const bytes = new Uint8Array(xlsx.write(book, { type: 'buffer', bookType: format }))
+      const mediaType = documentMediaType(format)!
+      const extraction = await extractAttachment(mediaType, bytes)
+      const aliases = createAttachmentAliasRegistry()
+      const privacy = createConversationAttachmentPrivacy(new AbortController().signal, clientPrivacySettings, async text => (await scan([text]))[0], aliases)
+      const file = { attachmentId: format, sha256: format, displayName: `fixture.${format}`, mediaType, byteLength: bytes.length,
+        extractionStatus: extraction.status, extractedText: extraction.text, privacyFields: extraction.privacyFields, privacyScanRanges: extraction.privacyScanRanges }
+      const draft = await privacy.draft(file)
+      assert.match(draft.text ?? '', /杭州[\s\S]*上海/u)
+      assert.match(draft.text ?? '', /\[\[SEP_ADDRESS_/u)
+      assert.doesNotMatch(draft.text ?? '', /合成柳岸路81号/u)
+      const inline = `【已授权附件内容】\n${await privacy.inlineContext([file])}`
+      const prepare = createClientPrivacySession(`city-${format}`, scan)
+      const inlineRequest = { input: [{ role: 'user', content: [{ type: 'input_text', text: '独立文字：杭州' }, { type: 'input_text', text: inline }] }] }
+      const inlinePlan = await prepare(inlineRequest, undefined, 'responses', undefined, aliases.lookup, undefined, undefined, undefined,
+        { inlineAttachmentContext: inline, turnContext: inline })
+      try {
+        const wire = (inlinePlan.payload as typeof inlineRequest).input[0].content
+        assert.match(wire[0].text, /\[\[SEP_ADDRESS_/u, 'the same text outside the city cell is still eligible for address NER')
+        assert.match(wire[1].text, /杭州[\s\S]*上海/u)
+      } finally { inlinePlan.restore?.dispose() }
+      const query = { operation: 'xlsx_read_range', sheet: 'Cities', range: 'A2:B3' } as const
+      const { privacyFields, privacyScanBlocks, ...page } = await queryXlsx(bytes, query, format)
+      const io = JSON.stringify(page)
+      const request = { input: [{ type: 'function_call', call_id: 'cities', name: 'xlsx_file', arguments: JSON.stringify({ path: `fixture.${format}`, ...query }) },
+        { type: 'function_call_output', call_id: 'cities', output: io }] }
+      const plan = await prepare(request, undefined, 'responses', undefined, undefined, t => t === io ? privacyFields : undefined,
+        undefined, t => t === io ? privacyScanBlocks : undefined)
+      try {
+        const result = (plan.payload as typeof request).input[1].output!
+        assert.match(result, /杭州[\s\S]*上海/u)
+        assert.match(result, /\[\[SEP_ADDRESS_/u)
+        assert.doesNotMatch(result, /合成柳岸路81号/u)
+      } finally { plan.restore?.dispose() }
+    }
+  } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
+})
+
 test('shares source-anchored scan context across CSV attachments and paged results without exporting extra cells', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sep-sheet-context-'))
   installClientPrivacy(dir, () => {})
