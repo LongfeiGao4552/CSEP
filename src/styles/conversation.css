@@ -80,6 +80,7 @@
 .ent-work-process .ent-wk-activity-list:focus-visible { outline: 2px solid var(--ent-brand-solid); outline-offset: 2px; }
 
 .ent-conversation-foot .ent-composer-attachments:not(:empty) { width: auto; margin: 12px 15px 0; }
+.ent-conversation-foot .ent-composer-chips-row { margin: 8px 15px 0; }
 .ent-conversation-foot .ent-ask-bar { flex-wrap: nowrap; white-space: nowrap; }
 .ent-conversation-foot .ent-ask-tools { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; }
 .ent-conversation-foot .ent-ask-tools > .ent-attachment-composer { flex: none; }
@@ -132,6 +133,7 @@
   .ent-ask-tools .ent-chat-whobtn > :is(strong, svg) { display: none; }
   .ent-ask-tools .sep-composer-add { flex-basis: 28px; }
   .ent-ask-tools .sep-composer-add-trigger { width: 28px; }
+  .ent-ask-tools .ent-file-mention-trigger { width: 28px; height: 28px; }
   .ent-ask-actions .speech-icon { width: 28px; flex-basis: 28px; }
   .ent-ask-actions .ent-ask-stop { padding-inline: 6px; }
 }
