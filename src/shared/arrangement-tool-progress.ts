@@ -53,6 +53,7 @@ const failureMessages: Readonly<Record<string, string>> = {
   'connection-unavailable': '连接器当前不可用。',
   'target-unverified': '无法核实操作对象。',
   'scope-unverified': '无法核实本次操作的授权范围。',
+  'condition-not-met': '未核实触发条件及接收目标，操作未提交。',
   'approval-timeout': '确认超时，操作未执行。',
   'approval-denied': '未获批准，操作未执行。',
   'approval-cancelled': '任务已停止，操作未执行。',

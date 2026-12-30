@@ -6,6 +6,7 @@ import { TERMINAL_RUNS } from '../../../features/enterprise/scheduled-task-model
 const reasons: Record<NonNullable<ScheduledOperation['reason']>, string> = {
   'not-attempted': '没有提交记录',
   'scope-unverified': '无法核实任务要求的操作范围',
+  'condition-not-met': '未核实触发条件及接收目标',
   cancelled: '任务已停止或执行资格已变化',
   'connection-unavailable': '定时任务绑定的连接不可用',
   'target-unverified': '未能核实目标或参数',

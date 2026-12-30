@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import type { ArrangementWorkPlan, EmployeeWorkPlan, ScheduledOccurrence, ScheduledIssue } from '../../src/shared/scheduled-tasks'
 import { hasScheduledFullFileAccess, retiredScheduledExecutionMessage, scheduledWebsiteSources } from '../../src/shared/scheduled-tasks'
+import { scheduledQueryArgs } from '../domain/scheduled-query-args'
 import { scheduledCompletionIssue, scheduledOutcomeMissing } from '../../src/shared/scheduled-assessment'
 import { isScheduledLocalCompletionTool, scheduledCompletionContractIssue } from '../domain/scheduled-task'
 import { missingScheduledConnectors } from '../domain/scheduled-connector-intent'
@@ -160,12 +161,20 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
     if (run.input.dataRange && !range) throw new AppError('INVALID_STATE', { message: '本次数据范围尚未确定。' })
     const dataContext = range ? `\n【客户端已确定的数据范围】${localTime.format(range.from)} 至 ${localTime.format(range.until)}（含起点，不含终点）。UTC：${new Date(range.from).toISOString()} 至 ${new Date(range.until).toISOString()}。执行此数据范围时使用上述起止时间，不从规划文字、原计划时间或当前时钟重新推算，也不因无结果扩大或回溯范围。\n` : '\n'
     const publicationContext = destination ? '\n【本次交付位置】客户端已确认最终目录。先在本次工作目录生成全部文件并按相对路径提交验收；通过后客户端备份同名文件再发布。无需探测、写入最终目录或等待发布回执再提交。旧计划中任何要求工作节点先检查最终目录或等发布的指令以此为准。' : ''
+    const queryCommands = run.plan.completionRequirements?.flatMap(item => item.kind === 'query' && item.args ?
+      [{ id: item.id, tool: item.tool, args: scheduledQueryArgs(run, item) }] : []) ?? []
+    const queryContext = queryCommands.length ? '\n【本次必要查询参数】按以下实际参数执行，不扩大查询范围。\n' +
+      JSON.stringify(queryCommands) : ''
+    const replyContext = run.plan.completionRequirements?.some(item => item.kind === 'action' && item.reportRecipients)
+      ? '\n【日志回复】查阅群成员和本轮日志列表，使用真实通讯录 ID 映射全部日志作者，逐条读取组内日志内容，再按已核实的 openDingTalkId 单独回复有内容的成员。发送返回 openTaskId 后调用 chat message query-send-status --open-task-id 核实 SUCCESS，未确认时只查状态，不重复发送。'
+      : ''
     const context = `\n【本次执行上下文】\n原计划时间（UTC）：${new Date(run.scheduledAt).toISOString()}\n时区：${run.input.timezone}\n原计划当地时间：${localTime.format(run.scheduledAt)}\n本次启动基准（UTC）：${new Date(startedAt).toISOString()}\n${dateRule}用户明确指定的固定数据日期或实际启动时间口径不变。${dataContext}${externalContext}缺少必要输入时明确报告，不编造，不重复已完成操作。${publicationContext}`
+    const executionContext = context + queryContext + replyContext
     const workNodes = resolveScheduledDeliveryNodes(arrangement
-      ? (template?.nodes ?? arrangement.nodes).map(node => ({ ...structuredClone(node), skillIds: [], instruction: node.instruction + context,
+      ? (template?.nodes ?? arrangement.nodes).map(node => ({ ...structuredClone(node), skillIds: [], instruction: node.instruction + executionContext,
         mediaRequirements: arrangementNodeWorkContractSchema.shape.mediaRequirements.parse(node.mediaRequirements) }))
       : [{ id: 'employee-work', ...identity,
-        title: run.input.name, objective: employeePlan!.objective, instruction: employeePlan!.instruction + context, expectedOutput: employeePlan!.expectedOutput,
+        title: run.input.name, objective: employeePlan!.objective, instruction: employeePlan!.instruction + executionContext, expectedOutput: employeePlan!.expectedOutput,
         deliverables: employeePlan!.deliverables, ...(employeePlan!.mediaRequirements ? {
           mediaRequirements: arrangementNodeWorkContractSchema.shape.mediaRequirements.parse(employeePlan!.mediaRequirements),
         } : {}),
@@ -322,7 +331,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
         return { state: 'failed', error: scheduledOutcomeMissing('本次执行未完成必要的查询或外部操作，请查看执行记录。') }
       }
       const expectedNodes = run.plan.kind === 'arrangement' ? run.plan.nodes : [{ id: 'employee-work', deliverables: run.plan.deliverables }]
-      if (!expectedNodes.some(node => node.deliverables?.length)) return { state: 'completed' }
+      if (!expectedNodes.some(node => node.deliverables?.length)) return { state: 'completed', ...(completion ? { error: completion } : {}) }
       let publication: Awaited<ReturnType<ScheduledTaskRunner['publicationTarget']>>
       try { publication = await this.publicationTarget(run) }
       catch (error) { return { state: 'failed', error: classifyScheduledError(error) } }
@@ -386,7 +395,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
           return { state: 'failed', error: scheduledOutputNotDelivered }
         }
       }
-      return { state: 'completed' }
+      return { state: 'completed', ...(completion ? { error: completion } : {}) }
     }
     // Preserve failure diagnostics and interruption handling without regrading finished work.
     const fresh = (await this.options.storage.read(scope)).occurrences.find(item => item.id === run.id && item.revision === run.revision) ?? run

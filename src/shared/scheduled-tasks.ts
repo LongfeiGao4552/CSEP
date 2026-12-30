@@ -103,6 +103,23 @@ export const scheduledActionResultSchema = z.object({
 }).strict()
 export type ScheduledActionResult = z.infer<typeof scheduledActionResultSchema>
 export const scheduledDingTalkActionLabels = {
+  'report +inbox-list': '查询收件日志',
+  'report inbox list': '查询收件日志',
+  'report +outbox-list': '查询发件日志',
+  'report outbox list': '查询发件日志',
+  'report entry get': '读取日志详情',
+  'report entry stats': '读取日志已读统计',
+  'report +report-latest': '读取最近日志',
+  'report +template-search': '搜索日志模板',
+  'report template list': '列出日志模板',
+  'report template get': '读取日志模板',
+  'contact dept list-children': '列出钉钉子部门',
+  'contact dept list-members': '列出钉钉部门成员',
+  'calendar event list': '查询钉钉日程',
+  'calendar book list': '列出钉钉日历',
+  'calendar book get': '读取钉钉日历',
+  'todo task list': '查询钉钉待办',
+  'todo comment list': '查询钉钉待办评论',
   'aitable base search': '搜索 AI 表格',
   'aitable base list': '列出 AI 表格',
   'aitable base get': '读取 AI 表格',
@@ -122,6 +139,7 @@ export const scheduledDingTalkActionLabels = {
   'aitable record delete': '删除记录',
   'chat +dm': '发送单聊消息',
   'chat +messages-send': '发送钉钉消息',
+  'chat message send': '发送钉钉消息',
   'chat +send-to-group': '发送群消息',
 } as const
 type ScheduledDingTalkAction = keyof typeof scheduledDingTalkActionLabels
@@ -142,10 +160,11 @@ export const scheduledOperationSchema = z.object({
   status: z.enum(['submitting', 'succeeded', 'failed', 'unknown', 'not-executed']),
   target: z.string().max(256).regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u).optional(),
   receipt: z.string().max(256).optional(),
+  platformTaskId: z.string().min(1).max(256).optional(),
   delivery: scheduledDeliveryReceiptSchema.optional().catch(undefined),
   impact: z.literal('auxiliary').optional().catch(undefined),
   browserHttpStatus: z.number().int().min(400).max(599).optional(),
-  reason: z.enum(['not-attempted', 'scope-unverified', 'cancelled', 'connection-unavailable', 'target-unverified', 'platform-rejected', 'receipt-unverified', 'submission-uncertain', 'previous-submission-uncertain', 'file-not-published', 'interaction-required', 'authentication-required', 'website-authentication-required', 'resource-not-found', 'read-diagnostic-rejected', 'diagnostic-rejected', 'browser-redirect-unverified', 'wechat-unbound', 'wechat-rebind', 'wechat-no-context']).optional(),
+  reason: z.enum(['not-attempted', 'condition-not-met', 'scope-unverified', 'cancelled', 'connection-unavailable', 'target-unverified', 'platform-rejected', 'receipt-unverified', 'submission-uncertain', 'previous-submission-uncertain', 'file-not-published', 'interaction-required', 'authentication-required', 'website-authentication-required', 'resource-not-found', 'read-diagnostic-rejected', 'diagnostic-rejected', 'browser-redirect-unverified', 'wechat-unbound', 'wechat-rebind', 'wechat-no-context']).optional(),
 }).strict()
 export type ScheduledOperation = z.infer<typeof scheduledOperationSchema>
 export const scheduledClientImagesSchema = z.object({
@@ -295,6 +314,7 @@ const outcomeTool = z.string().regex(/^[a-zA-Z0-9_]{1,120}$/u)
 export const scheduledCompletionRequirementsSchema = z.array(z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('query'), id: outcomeId, tool: outcomeTool, action: assessmentText.optional(),
     args: z.array(z.string().max(64000)).min(1).max(128).optional(),
+    relativeDay: z.number().int().min(-366).max(0).optional(),
     metrics: scheduledMetricFieldsSchema.optional(),
   }).strict(),
   z.object({ kind: z.literal('action'), id: outcomeId, tool: outcomeTool, action: assessmentText, target: assessmentText,
@@ -302,6 +322,7 @@ export const scheduledCompletionRequirementsSchema = z.array(z.discriminatedUnio
     when: z.object({ queryId: outcomeId, path: z.array(z.string().min(1).max(128)).max(16),
       operator: z.enum(['eq', 'ne', 'lt', 'lte', 'gt', 'gte']), value: z.union([z.string().max(256), z.number().finite(), z.boolean(), z.null()]),
     }).strict().optional(),
+    reportRecipients: z.object({ groupQueryId: outcomeId, reportQueryId: outcomeId }).strict().optional(),
   }).strict(),
 ])).min(1).max(32).superRefine((items, context) => {
   if (new Set(items.map(item => item.id)).size !== items.length) context.addIssue({ code: 'custom', message: '成果 ID 不能重复。' })
@@ -313,6 +334,10 @@ export type ScheduledCompletionRequirement = z.infer<typeof scheduledCompletionR
 export const scheduledQueryEvidenceSchema = z.array(z.object({
   id: outcomeId, key: z.string().regex(/^[a-f0-9]{64}$/u),
   conditions: z.array(z.object({ actionId: outcomeId, met: z.boolean() }).strict()).max(32),
+  groupMembers: z.array(z.string().min(1).max(256)).max(10000).optional(),
+  reportAuthors: z.array(z.object({ reportId: z.string().min(1).max(256), staffId: z.string().min(1).max(256), createTime: z.number().int() }).strict()).max(10000).optional(),
+  identities: z.array(z.object({ staffId: z.string().min(1).max(256), openId: z.string().min(1).max(256) }).strict()).max(10000).optional(),
+  readReports: z.array(z.object({ reportId: z.string().min(1).max(256), hasContent: z.boolean() }).strict()).max(10000).optional(),
 }).strict()).max(32)
 export type ScheduledQueryEvidence = z.infer<typeof scheduledQueryEvidenceSchema>[number]
 export const scheduledContentEvidenceSchema = z.array(z.object({

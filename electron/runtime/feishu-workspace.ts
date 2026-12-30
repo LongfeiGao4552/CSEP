@@ -11,7 +11,8 @@ import { waitWithSignal } from '../common/with-timeout'
 import { ScheduledConnectorError } from '../domain/connectors'
 import type { ConnectorBinding, ConnectorRuntimePort, ConnectorCommandResult, ConnectorCommandBinding } from '../domain/connectors'
 import { FeishuAuthorizationExpired, FeishuOAuth, feishuAppSchema, feishuTokenSchema } from './feishu-oauth'
-import { feishuSchemaArgs, runFeishu, validateFeishuArgs, type FeishuRunner } from './feishu-command'
+import { feishuSchemaArgs, runFeishu, validateFeishuArgs, scheduledFeishuQueryAction, type FeishuRunner } from './feishu-command'
+import { connectorQueryResultComplete } from './connector-command'
 
 const recordSchema = z.object({ revision: z.string(), connectedAt: z.number().optional(), app: feishuAppSchema, token: feishuTokenSchema.optional() })
 const key = (scope: TaskOwnerScope): string => JSON.stringify([scope.enterpriseId, scope.memberId])
@@ -206,6 +207,9 @@ export class FeishuWorkspaceRuntime implements ConnectorRuntimePort {
         return z.object({ content: z.string() }).parse(JSON.parse(result.text)).content
       },
       schema: (path, source) => invoke(feishuSchemaArgs(path), undefined, source),
+      isScheduledReadOnly: args => scheduledFeishuQueryAction(args) !== undefined,
+      scheduledQueryAction: scheduledFeishuQueryAction,
+      scheduledQueryComplete: (_args, result) => connectorQueryResultComplete(result),
       execute: (args, workspace, source) => invoke(validateFeishuArgs(args), workspace, source),
     }
     return { revision: record.revision, servers: [], fetch, commands: [command] }

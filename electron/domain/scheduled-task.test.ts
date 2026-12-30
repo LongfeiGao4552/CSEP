@@ -1,11 +1,33 @@
 import { test } from 'node:test'
 import * as assert from 'node:assert/strict'
-import { buildEmployeePlanningPrompt } from './scheduled-task'
+import { buildEmployeePlanningPrompt, scheduledCompletionContractIssue } from './scheduled-task'
 import { scheduledTriggerPlanningRules } from './scheduled-planning'
 import { occurrenceId, parseEmployeePlan, classifyScheduledError, employeePlanSchemaForGoal, hasScheduledImageContract, latestScheduledOccurrence, nextWakeAt, nextScheduledAt, requestsRestrictedWindowsSchedulePath, resolveScheduledDeliveryNodes, scheduledCreateOnlyRule, scheduledDeliveryPlanningRules, scheduledFullFileAccessRule, scheduledWorkspaceGoal } from './scheduled-task'
 import type { ArrangementNode } from './arrangement-plan'
 import { scheduledExecutionBlocker, scheduledGoalDestination } from './scheduled-task'
 import { scheduledIssueSchema, scheduleInputSchema } from '../../src/shared/scheduled-tasks'
+import type { EmployeeWorkPlan } from '../../src/shared/scheduled-tasks'
+
+test('scheduled plan rejects invented connector tools, ambiguous queries and unresolved report recipients', () => {
+  const plan: EmployeeWorkPlan = { status: 'ready', objective: 'report', instruction: 'query', expectedOutput: 'reply',
+    deliverables: [], completionRequirements: [{ kind: 'query', id: 'report', tool: 'dingtalk', action: '查询日志' }] }
+  assert.match(scheduledCompletionContractIssue(plan) ?? '', /连接器 ID/)
+  plan.completionRequirements = [
+    { kind: 'query', id: 'first', tool: 'dingtalk_execute', action: 'report +inbox-list', args: ['report', '+inbox-list', '--start', 'start', '--end', 'end'] },
+    { kind: 'query', id: 'second', tool: 'dingtalk_execute', action: 'report +inbox-list', args: ['report', '+inbox-list', '--end=end', '--start=start', '--format', 'json'] },
+  ]
+  assert.match(scheduledCompletionContractIssue(plan) ?? '', /无法区分/)
+  plan.completionRequirements = [
+    { kind: 'query', id: 'group', tool: 'dingtalk_execute', action: 'chat +chat-members-list', args: ['chat', '+chat-members-list', '--group', 'project'] },
+    { kind: 'query', id: 'reports', tool: 'dingtalk_execute', action: 'report +inbox-list', relativeDay: -1,
+      args: ['report', '+inbox-list', '--start', '$day-start', '--end', '$day-end'] },
+    { kind: 'action', id: 'reply', tool: 'dingtalk_execute', action: 'chat message send', target: 'project',
+      reportRecipients: { groupQueryId: 'group', reportQueryId: 'reports' } },
+  ]
+  assert.equal(scheduledCompletionContractIssue(plan), undefined)
+  plan.completionRequirements.splice(0, 1)
+  assert.match(scheduledCompletionContractIssue(plan) ?? '', /群成员/)
+})
 
 test('a planned instant has one stable occurrence independent of definition revisions', () => {
   assert.equal(occurrenceId('task-a', 1000), occurrenceId('task-a', 1000))

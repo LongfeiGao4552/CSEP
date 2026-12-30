@@ -154,6 +154,58 @@ test('conditions require a successful business query and a typed value, never a 
   assert.equal(await tools.issue(true), undefined)
 })
 
+test('report replies require the complete previous-day list, verified recipient IDs and actual detail reads', async () => {
+  const owner = { enterpriseId: 'e', memberId: 'm' }
+  const groupArgs = ['chat', '+chat-members-list', '--group', 'project']
+  const reportArgs = ['report', '+inbox-list', '--start', '$day-start', '--end', '$day-end', '--cursor', '0', '--size', '20']
+  const run = { id: 'r', definitionId: 'd', revision: 1, taskId: 't', status: 'running',
+    scheduledAt: Date.parse('2026-12-23T09:00:00+08:00'), input: { timezone: 'Asia/Shanghai' },
+    plan: { deliverables: [], completionRequirements: [
+      { kind: 'query', id: 'group', tool: 'dingtalk_execute', action: 'chat +chat-members-list', args: groupArgs },
+      { kind: 'query', id: 'reports', tool: 'dingtalk_execute', action: 'report +inbox-list', relativeDay: -1, args: reportArgs },
+      { kind: 'action', id: 'send', tool: 'dingtalk_execute', action: 'chat message send', target: 'project',
+        reportRecipients: { groupQueryId: 'group', reportQueryId: 'reports' } },
+    ] } } as unknown as ScheduledOccurrence
+  const data = { definitions: [{ id: 'd', revision: 1 }], occurrences: [run] } as never
+  const tools = new ScheduledOperations({ async read() { return data }, async update(_scope, mutate) { return mutate(data) } }, () => owner)
+    .bind(owner, { definitionId: 'd', occurrenceId: 'r' }, 't', 'r:1')
+  const read = (action: string, args: string[], value: unknown) => tools.recordQuery!('dingtalk_execute', action,
+    { text: JSON.stringify(value), isError: false }, undefined, args)
+  const listArgs = ['report', '+inbox-list', '--size=20', '--cursor', '0', '--end', '2026-12-22T23:59:59.999+08:00',
+    '--start', '2026-12-22T00:00:00+08:00', '--format', 'json']
+  const reports = [{ reportId: 'r1', creatorUserId: 'staff1', createTime: Date.parse('2026-12-22T10:00:00+08:00') },
+    { reportId: 'r2', creatorUserId: 'staff2', createTime: Date.parse('2026-12-22T11:00:00+08:00') }]
+  const payload = (rows: typeof reports) => ({ ok: true, data: { complete: true, reports: rows, count: rows.length }, meta: { pagination: { endpoint_exhausted: true } } })
+  let sent = 0
+  const notify = (target: string, body = 'reply') => tools.submit('dingtalk_execute', { identity: ['send', target, body], target, dingTalkAction: 'chat message send' }, undefined,
+    async () => { sent++; return { text: JSON.stringify({ ok: true, outcome: 'pending', data: { success: true, result: { openTaskId: 'task1' } } }), isError: false } })
+  await read('chat +chat-members-list', groupArgs, { complete: true, hasMore: false, partial: false, users: [{ openDingtalkId: 'open1' }, { openDingtalkId: 'open3' }] })
+  await read('report +inbox-list', listArgs.map(arg => arg.replace('2026-12-22', '2026-12-21')), payload(reports))
+  assert.equal(run.queryEvidence?.some(item => item.id === 'reports'), false)
+  await read('report +inbox-list', listArgs, payload(reports))
+  assert.equal((await notify('open1')).notExecuted, true)
+  await read('contact user search', ['contact', 'user', 'search', '--query', 'first'], { success: true, result: [{ userId: 'staff1', openDingTalkId: 'open1' }] })
+  await read('contact user search', ['contact', 'user', 'search', '--query', 'second'], { success: true, result: [{ userId: 'staff2', openDingTalkId: 'open2' }] })
+  assert.equal((await notify('open1')).notExecuted, true)
+  await read('report entry get', ['report', 'entry', 'get', '--report-id', 'r1'], { success: true, result: { report_Id: 'r1', creatorId: 'staff1',
+    createTime: reports[0].createTime, report_content: [{ value: 'actual report' }] } })
+  assert.equal((await notify('open2')).notExecuted, true)
+  assert.equal((await notify('open3')).notExecuted, true)
+  assert.equal(scheduledCompletionIssue(run)?.code, 'SCHEDULED_OUTCOME_MISSING')
+  assert.equal((await notify('open1')).isError, false)
+  assert.equal(scheduledCompletionIssue(run)?.code, 'SCHEDULED_OUTCOME_MISSING')
+  assert.equal((await notify('open1', 'different body')).executionUncertain, true)
+  await read('chat message query-send-status', ['chat', 'message', 'query-send-status', '--open-task-id', 'task1'],
+    { openTaskId: 'task1', success: true, readyForMessageActions: true, result: { sendStatus: 'SUCCESS', openConversationId: 'c1', openMessageId: 'm1' } })
+  assert.equal((await notify('open1', 'different body')).isError, false)
+  assert.equal(sent, 1)
+  assert.equal(scheduledCompletionIssue(run), undefined)
+  await read('report +inbox-list', listArgs, payload([]))
+  assert.equal(scheduledCompletionIssue(run), undefined)
+  assert.equal((await notify('open1')).notExecuted, true)
+  assert.doesNotMatch(JSON.stringify(run.queryEvidence), /actual report/)
+})
+
 test('reports the underlying navigation HTTP error when a scheduled query produced no evidence', async () => {
   const owner = { enterpriseId: 'enterprise', memberId: 'member' }
   const run = { id: 'occurrence', definitionId: 'definition', taskId: 'task', revision: 1, status: 'running',
