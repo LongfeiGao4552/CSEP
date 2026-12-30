@@ -113,6 +113,13 @@ export function wecomExecutionMethod(args: string[]): string {
   return args.slice(0, args.findIndex(arg => arg.startsWith('-')) === -1 ? undefined : args.findIndex(arg => arg.startsWith('-'))).join('.')
 }
 
+export function scheduledWecomQueryAction(args: string[]): string | undefined {
+  try {
+    const method = wecomExecutionMethod(validateWecomArgs(args))
+    if (paginated.has(method) || method === 'message.aibot.sessions.list') return method
+  } catch { /* Invalid arguments remain subject to normal validation. */ }
+}
+
 export interface WecomProcessOptions extends Omit<ConnectorProcessOptions, 'environment'> { token?: string }
 export type WecomRunner = (options: WecomProcessOptions) => ReturnType<typeof runConnectorProcess>
 export const runWecom: WecomRunner = options => runConnectorProcess({ ...options, preferStdout: true, environment: {

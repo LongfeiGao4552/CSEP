@@ -53,7 +53,7 @@ export interface PiAgentSessionConfig {
   /** Host-owned, conversation-scoped browser; never supplied through IPC. */
   browserOwner?: import('./pi-browser-owner').SharedBrowserOwner
   connectorBinding?: import('../../domain/connectors').ConnectorBinding
-  scheduledConnectorCatalog?: import('../../../src/shared/scheduled-tasks').ScheduledConnectorCatalog
+  scheduledConnectorCatalog?: import('../../domain/connectors').ScheduledRuntimeConnectorCatalog
   resolveInteractiveConnector?: PiAgentSessionConfig['resolveConnectorBindingFor']
   resolveConnectorBindingFor?: (id: import('../../../src/shared/connectors').ConnectorId, signal?: AbortSignal) => Promise<import('../../domain/connectors').ConnectorBinding | undefined>
   modelTrace?: import('../../domain/model-trace').ModelTraceRecorder

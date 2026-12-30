@@ -30,6 +30,7 @@ interface OperationRow {
 }
 
 export function scheduledOperationName(operation: ScheduledOperation): string {
+  if (operation.mcpLabel) return operation.mcpLabel
   if (operation.tool === 'dingtalk_execute' && operation.dingTalkAction) return `钉钉 · ${scheduledDingTalkActionLabels[operation.dingTalkAction]}`
   return Object.hasOwn(operationNames, operation.tool) ? operationNames[operation.tool] : '外部操作'
 }
@@ -43,6 +44,7 @@ function sendChannel(operation: ScheduledOperation): string | undefined {
 
 function outcome(operation: ScheduledOperation, terminal: boolean): Outcome {
   if (operation.status === 'submitting' && terminal) return 'unknown'
+  if (operation.mcpLabel && operation.status === 'not-executed') return 'not-executed'
   if (operation.reason && ['receipt-unverified', 'submission-uncertain', 'previous-submission-uncertain',
     'scope-unverified', 'target-unverified', 'not-attempted'].includes(operation.reason)) return 'unknown'
   if (operation.status !== 'succeeded') return operation.status

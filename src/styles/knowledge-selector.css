@@ -1,7 +1,7 @@
 .ent-knowledge-picker { position: relative; flex: 0 0 auto; }
 .ent-knowledge-picker *, .ent-knowledge-picker *::before, .ent-knowledge-picker *::after, .ent-knowledge-popover, .ent-knowledge-popover *, .ent-model-picker *, .ent-model-popover, .ent-model-popover * { box-sizing: border-box; }
 .ent-tool-button { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 0 9px; border: 0; border-radius: 8px; color: var(--ent-ink-2); background: transparent; font: inherit; font-size: 12px; cursor: pointer; }
-.ent-tool-button:hover:not(:disabled), .ent-tool-button[aria-expanded="true"] { color: var(--ent-brand-ink); background: var(--ent-brand-softer); }
+.ent-tool-button:hover:not(:disabled), .ent-tool-button[aria-expanded="true"], .ent-tool-button.is-active { color: var(--ent-brand-ink); background: var(--ent-brand-softer); }
 .ent-tool-button:focus-visible { outline: 2px solid var(--ent-brand); outline-offset: 2px; }
 .ent-tool-button:disabled { opacity: .55; cursor: not-allowed; }
 .ent-tool-button svg.down { transform: rotate(180deg); }

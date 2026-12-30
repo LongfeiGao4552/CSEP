@@ -34,7 +34,7 @@ const terminalSchema = z.strictObject({
   stdout: z.string().max(4 * Math.ceil(captureLimit / 3)), stderr: z.string().max(4 * Math.ceil(captureLimit / 3)), truncated: z.boolean(),
 })
 const refusalSchema = z.strictObject({
-  ...replyIdentity, status: z.literal('not-started'), reason: z.enum(['elevated-host', 'host-integrity']),
+  ...replyIdentity, status: z.literal('not-started'), reason: z.enum(['elevated-host', 'host-integrity', 'staging-setup']),
 })
 const phaseSchema = z.strictObject({ ...replyIdentity, phase: z.enum(['started', 'exited']) })
 
@@ -89,6 +89,12 @@ export function decodeScriptBrokerReply(wire: string, run: string, engine: Scrip
     const refusal = refusalSchema.safeParse(value)
     if (!refusal.success) return { state: 'reaped', execution: decodeTerminal(terminalSchema.parse(value), run, engine, access) }
     if (!matchesReply(refusal.data, run, engine, access)) throw unknownTerminal()
+    if (refusal.data.reason === 'staging-setup') {
+      if (access !== 'staged') throw unknownTerminal()
+      const error = new Error('Windows could not prepare the isolated workspace for this script. The script did not start.')
+      error.name = 'NativeScriptStagingSetup'
+      return { state: 'not-started', error }
+    }
     const error = new Error(refusal.data.reason === 'elevated-host'
       ? 'Native scripts cannot start in an elevated session. Reopen the client without administrator privileges.'
       : 'Native scripts require a standard Windows desktop session. Reopen the client from that session.')

@@ -55,7 +55,7 @@ export function conversationAttachmentTool(reader: ConversationAttachmentReader,
         const request = pdfPageQuery.safeParse(raw)
         if (!reader.pdfPage || !request.success) throw new Error('Specify a PDF attachmentId and a positive page number for PDF page viewing.')
         const { attachmentId, page } = request.data
-        const { bytes, ...pageInfo } = await reader.pdfPage(attachmentId, page, signal)
+        const { bytes, privacyFields: _localFields, ...pageInfo } = await reader.pdfPage(attachmentId, page, signal)
         signal?.throwIfAborted()
         return { content: [{ type: 'text', text: JSON.stringify({ attachmentId, ...pageInfo }) },
           { type: 'image', mimeType: 'image/jpeg', data: Buffer.from(bytes).toString('base64') }], details: {} }

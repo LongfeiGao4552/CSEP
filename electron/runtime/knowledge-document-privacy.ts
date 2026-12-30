@@ -5,16 +5,18 @@ import { clientPrivacyNerInput, redactKnowledgeText } from '../pi/sdk/gateway-eg
 import { privacyNerContextSegments, privacyNerIpcBatchWindowBudget, privacyNerMaxBatchTexts, privacyNerWindowCost, scanClientPrivacy, type ModelSpan } from '../pi/sdk/client-privacy-model'
 import { randomBytes } from 'node:crypto'
 import { clientPrivacySettings } from '../pi/sdk/client-privacy'
+import { DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD } from '../../src/shared/ipc'
+import { redactAttachmentSource } from './attachment-source-privacy'
 
 export async function prepareKnowledgeMarkdown(
   file: Extract<KnowledgeRequest, { action: 'prepareDocument' }>['file'],
   extraction: Pick<AttachmentExtractionRuntime, 'extract'>,
   signal: AbortSignal,
   scan = scanClientPrivacy,
-  loadSettings: () => Promise<Pick<Awaited<ReturnType<typeof clientPrivacySettings>>, 'enabled' | 'types' | 'nerEnabled'>> = clientPrivacySettings,
+  loadSettings: () => Promise<Pick<Awaited<ReturnType<typeof clientPrivacySettings>>, 'enabled' | 'types' | 'nerEnabled'> & Partial<Pick<Awaited<ReturnType<typeof clientPrivacySettings>>, 'columnThreshold'>>> = clientPrivacySettings,
 ) {
   signal.throwIfAborted()
-  const { enabled, types, nerEnabled } = await loadSettings()
+  const { enabled, types, nerEnabled, columnThreshold = DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD } = await loadSettings()
   if (!enabled) throw new KnowledgeApiError(409, 'DOCUMENT_PRIVACY_DISABLED')
   const pdf = /\.pdf$/i.test(file.filename)
   const docx = /\.docx$/i.test(file.filename)
@@ -29,8 +31,13 @@ export async function prepareKnowledgeMarkdown(
   if (!text.trim()) throw new KnowledgeApiError(422, 'DOCUMENT_NO_TEXT')
   if (/data:[^\s,<>]*;base64,/i.test(text)) throw new KnowledgeApiError(422, 'DOCUMENT_EMBEDDED_DATA')
 
-  const spans = await scanDocumentPrivacyText(text, signal, scan, nerEnabled && types.length > 0)
-  const result = redactKnowledgeText(text, spans, types)
+  const useNer = nerEnabled && types.length > 0
+  const tableDraft = /\.(?:md|markdown)$/i.test(file.filename) && types.length
+    ? await redactAttachmentSource(text, 'markdown', { types, nerEnabled: useNer, threshold: columnThreshold }, signal,
+      (input, active, _scan, enabled) => scanDocumentPrivacyText(input, active, scan, enabled), undefined,
+      () => { throw new KnowledgeApiError(422, 'DOCUMENT_REDACTION_INCOMPLETE') }, undefined, signal, 'md', true)
+    : undefined
+  const result = tableDraft || redactKnowledgeText(text, await scanDocumentPrivacyText(text, signal, scan, useNer), types)
   const warnings = ['仅处理设置中选中的类型；请核对副本，不要上传未处理的敏感内容。']
   if (!types.length) warnings.push('未选择任何脱敏类型，正文未做敏感信息替换。')
   else if (!nerEnabled) warnings.push('本机智能识别已关闭，本次仅使用规则。')

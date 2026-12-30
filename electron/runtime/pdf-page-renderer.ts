@@ -64,7 +64,9 @@ export async function renderPdfPage(bytes: Uint8Array, pageNumber: number): Prom
     let image = await canvas.encode('jpeg', 89)
     if (image.length > PDF_PAGE_IMAGE_MAX_BYTES) image = await canvas.encode('jpeg', 74)
     if (image.length > PDF_PAGE_IMAGE_MAX_BYTES) throw new Error('PDF_PAGE_RENDER_FAILED')
-    const { text, truncated } = await readPdfPageText(page, 4000).catch(() => ({ text: '', truncated: true }))
-    return { page: pageNumber, pageCount: document.numPages, width, height, text, textTruncated: truncated, bytes: new Uint8Array(image) }
+    const result = await readPdfPageText(page, 4000).catch(() => ({ text: '', truncated: true, privacyFields: undefined }))
+    const { text, truncated, privacyFields } = result
+    return { page: pageNumber, pageCount: document.numPages, width, height, text, textTruncated: truncated,
+      bytes: new Uint8Array(image), ...(privacyFields?.length ? { privacyFields } : {}) }
   } finally { await loading.destroy() }
 }

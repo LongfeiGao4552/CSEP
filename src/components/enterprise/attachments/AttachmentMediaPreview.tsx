@@ -1,10 +1,10 @@
-import { AudioLines, Copy, LoaderCircle, Maximize, Play, RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { AudioLines, LoaderCircle, Maximize, Play, RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AttachmentPreviewRequest } from '../../../shared/attachment-contracts'
 import { attachmentPreviewKind } from '../../../shared/attachment-media-formats'
 import type { ResultMediaPreviewRequest } from '../../../shared/result-files'
 import { useResultFilePreview } from '../../../features/enterprise/use-result-file-preview'
-import { imageCopyHandlers, useImagePreviewCopy, type ContentMenuCommand, type CopyMenuHandler } from '../../ContentCopyMenu'
+import { imageCopyHandlers, ImagePreviewCopyButton, useImagePreviewCopy, type ContentMenuCommand, type CopyMenuHandler } from '../../ContentCopyMenu'
 import { useFileMenuCommands } from '../../workspace/file-menu-actions'
 
 interface AttachmentMediaDisplay {
@@ -139,7 +139,7 @@ export function AttachmentImageDialog({ url, attachment, request, onClose, onErr
   url: string; attachment: AttachmentMediaDisplay; request?: AttachmentPreviewRequest; onClose: () => void; onError: () => void
 }) {
   const commands = useFileMenuCommands(request && 'taskId' in request ? request : null, attachment.displayName, onClose)
-  const { imageProps, copyButtonProps, menu, triggerProps } = useImagePreviewCopy(url, undefined, commands)
+  const { imageProps, copyButtonProps, copyState, menu, triggerProps } = useImagePreviewCopy(url, undefined, commands)
   const [zoom, setZoom] = useState(0)
   const [width, setWidth] = useState(attachment.width ?? 800)
   return <AttachmentDialog label={`图片预览：${attachment.displayName}`} onClose={onClose} menuHandlers={triggerProps}>
@@ -148,7 +148,7 @@ export function AttachmentImageDialog({ url, attachment, request, onClose, onErr
       <span>{zoom ? `${Math.round(zoom * 100)}%` : '适应'}</span>
       <button type="button" title="放大图片" aria-label="放大图片" disabled={zoom >= 4} onClick={() => setZoom(value => value === 0 ? 1 : Math.min(4, value + 0.25))}><ZoomIn size={18} /></button>
       <button type="button" title="适应窗口" aria-label="适应窗口" onClick={() => setZoom(0)}><Maximize size={18} /></button>
-      <button type="button" {...copyButtonProps}><Copy size={18} aria-hidden /></button>
+      <ImagePreviewCopyButton copyButtonProps={copyButtonProps} copyState={copyState} />
     </AttachmentHeading>
     <div className={`ent-attachment-image-viewport${zoom ? ' is-zoomed' : ''}`}>
       <img {...imageProps} src={url} alt={attachment.displayName} style={zoom ? { width: width * zoom } : undefined}

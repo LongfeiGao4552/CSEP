@@ -5,7 +5,7 @@ import { planningCorrectionIssues, planningErrorFields, planningFieldFailure, ty
 import { planSubmissionEnabled } from '../common/runtime-config'
 import { AppError } from '../errors/app-error'
 import { scheduledAssessmentPlanningRule } from '../domain/scheduled-assessment'
-import { scheduledDeliveryPlanningRules, scheduledCompletionPlanningRule, scheduledRemoteQueryPlanningRule } from '../domain/scheduled-task'
+import { scheduledDeliveryPlanningRules, scheduledCompletionPlanningRule, scheduledRemoteQueryPlanningRule, scheduledReportRecipientPlanningRule } from '../domain/scheduled-task'
 import { scheduledArrangementBlockRules, scheduledTriggerPlanningRules } from '../domain/scheduled-planning'
 import type { TaskExecutionEvent } from '../../src/shared/types'
 import {
@@ -440,7 +440,7 @@ export class PiArrangementPlanner implements ArrangementPlannerPort {
         if (systemRules) return systemRules
         const rules = onPlanSubmission ? arrangementPlannerRules(true) : transformArrangementPlannerSystemPrompt(prompt)
         return scheduledDelivery
-          ? `${rules}\n\n【定时编排补充协议】\n在五个必填顶层字段之外，按下方执行条件规则填写或省略 completionRequirements。\n与通用编排规则有冲突时，以下定时规则优先。\n${scheduledTriggerPlanningRules}\n${scheduledArrangementBlockRules}\n${scheduledDeliveryPlanningRules(scheduledDelivery.fullFileAccess)}\n${scheduledCompletionPlanningRule}\n${scheduledRemoteQueryPlanningRule}\n${scheduledAssessmentPlanningRule}`
+          ? `${rules}\n\n【定时编排补充协议】\n在五个必填顶层字段之外，按下方执行条件规则填写或省略 completionRequirements。\n与通用编排规则有冲突时，以下定时规则优先。\n${scheduledTriggerPlanningRules}\n${scheduledArrangementBlockRules}\n${scheduledDeliveryPlanningRules(scheduledDelivery.fullFileAccess)}\n${scheduledCompletionPlanningRule}\n${scheduledRemoteQueryPlanningRule}\n${scheduledReportRecipientPlanningRule}\n${scheduledAssessmentPlanningRule}`
           : rules
       },
       toolPolicy: {

@@ -15,6 +15,8 @@ import { connectorIdSchema, type ConnectorId } from '../../../src/shared/connect
 import { evaluateToolCall } from '../../../pi-extension/guard'
 import type { CloudDocumentResult } from '../../../src/shared/cloud-document-result'
 import type { ScheduledConnectorCatalog, ScheduledConnectorTool } from '../../../src/shared/scheduled-tasks'
+import { isScheduledDingTalkReadOnly, scheduledDingTalkQueryAction, scheduledDingTalkQueryComplete } from '../../runtime/dingtalk-command'
+import type { ScheduledToolExecution } from '../../domain/connectors'
 
 test('scheduled browser and connector saves share the original backup for a planned file', async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'csep-browser-output-'))
@@ -100,6 +102,40 @@ test('CAD connector delivers the script and declared artifacts through the manag
   await provider.disconnect(scope)
   assert.equal((await tool.execute('revoked', input, undefined)).details.isError, true)
   assert.equal(runs, 1)
+})
+
+test('both scheduled connector binding paths record a scoped report query outside the write gate', async () => {
+  const base: McpRuntime = { tools: [], permissions: new Map(), dispose: async () => {} }
+  const args = ['report', '+inbox-list', '--start', '2026-12-22T00:00:00+08:00', '--end', '2026-12-22T23:59:59.999+08:00']
+  for (const lateBinding of [false, true]) {
+    let complete = true
+    const records: unknown[] = []
+    let writes = 0
+    const binding: ConnectorBinding = { revision: '1', servers: [], fetch, commands: [{
+      id: 'dingtalk', name: '钉钉', instructions: { reference: '', schema: '', execute: '' }, reference: async () => '',
+      schema: async () => ({ text: '{}', isError: false }), isScheduledReadOnly: isScheduledDingTalkReadOnly,
+      scheduledQueryAction: scheduledDingTalkQueryAction, scheduledQueryComplete: scheduledDingTalkQueryComplete,
+      execute: async () => ({ text: JSON.stringify({ ok: true, data: { complete, reports: [] }, meta: { pagination: { endpoint_exhausted: complete } } }), isError: false }),
+    }] }
+    const scheduled: ScheduledToolExecution = { issue: async () => undefined, submit: async () => {
+      writes++; return { text: 'blocked write', isError: true }
+    }, recordQuery: async (tool, action, result, _signal, actualArgs) => {
+      records.push([tool, action, result.isError, actualArgs])
+    } }
+    const catalog: ScheduledConnectorCatalog = { version: 1, connectors: [{ id: 'dingtalk', revision: '1',
+      authorization: { account: 'a'.repeat(64), remote: false }, tools: [{ connectorId: 'dingtalk', name: 'dingtalk_execute', label: 'execute',
+        description: 'execute', promptSnippet: 'execute', kind: 'command', commandKind: 'execute',
+        parameters: { type: 'object', properties: { args: { type: 'array', items: { type: 'string' } } }, required: ['args'] } }] }] }
+    const runtime = lateBinding ? attachConnectorTools(base, undefined, '.', scheduled, undefined, catalog, async () => binding)
+      : attachConnectorTools(base, binding, '.', scheduled)
+    const execute = runtime.tools.find(tool => tool.name === 'dingtalk_execute')!
+    await execute.execute('complete', { args }, undefined)
+    complete = false
+    await execute.execute('partial', { args }, undefined)
+    assert.equal(writes, 0)
+    assert.deepEqual(records, [['dingtalk_execute', 'report +inbox-list', false, args], ['dingtalk_execute', 'report +inbox-list', true, args]])
+    await runtime.dispose()
+  }
 })
 
 test('full DingTalk tools use registered approvals and preserve MCP tools and disposal', async () => {

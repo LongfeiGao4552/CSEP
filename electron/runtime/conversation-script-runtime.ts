@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { boundedScriptTimeout } from './script-run-limits'
 import { redactText } from '../common/redact'
 import type { TaskToolPolicy } from './run-types'
-import { PYTHON_FILE_LIMIT, pythonGuestFilename, readPythonFile, type runPython } from './python-runtime'
+import { pythonGuestFilename, readScriptBinaryOutput, type runPython } from './python-runtime'
 import { prepareStagedScript, runStagedScript, type StagedScriptLaunch } from './staged-script-runtime'
 import { readDevelopmentWindowsScriptPins, supportsWindowsScriptLifecycle, windowsScriptBroker, type ScriptEngine, type ScriptFileAccess, type StagedScriptBroker } from './windows-script-broker'
 import type { ScriptJobExecutionContext } from './script-job-manager'
@@ -121,7 +121,7 @@ function bindStagedScriptBackend(manager: ScriptStagingAuthority, broker: Staged
         },
         async collect({ outputs: directory }) {
           await visitOutputs?.(directory)
-          return binaryOutput === undefined ? undefined : readPythonFile(join(directory, binaryOutput), PYTHON_FILE_LIMIT)
+          return binaryOutput === undefined ? undefined : readScriptBinaryOutput(join(directory, binaryOutput))
         },
       })
       return { ...execution, stdout: redactText(execution.stdout, 16 * 1024), stderr: redactText(execution.stderr, 16 * 1024),

@@ -1,9 +1,9 @@
 import { createHmac, randomBytes } from 'node:crypto'
-import { groupPrivacyColumns, privacyTextRecordViews, samplePrivacyColumn, spansInPrivacyRange, type PrivacyFieldLookup, type PrivacyScanLookup } from '../../domain/privacy-fields'
+import { databaseTsvCells, groupPrivacyColumns, hasDatabaseTsvHeading, privacyRecordView, privacyTextRecordViews, privacyValueFragments, samplePrivacyColumn, spansInPrivacyRange, type PrivacyFieldLookup, type PrivacyScanLookup } from '../../domain/privacy-fields'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { CLIENT_PRIVACY_COLUMN_THRESHOLDS, CLIENT_PRIVACY_TYPES, DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD, DEFAULT_CLIENT_PRIVACY_TYPES, type ClientPrivacyColumnThreshold, isClientPrivacyCredentialAlias, type ClientPrivacyCategory, type ClientPrivacyNotice, type ClientPrivacyPreferences, type ClientPrivacyResult } from '../../../src/shared/ipc'
-import { clientPrivacyNerInput, columnKey, privacyColumnCandidate, hasCurrentTurnPrivacyReplacement, inferPrivacyColumnKind, isPrivacyBusinessField, prepareGatewayPrivacyBody, privacyCandidates, smartTextEligible, structuredPrivacyRecordViews, tokenPattern, visitClientPrivacyText, type ConversationPrivacyFeedbackScope, type PrivacyCandidate, type PrivacyRecognizer } from './gateway-egress-privacy'
+import { clientPrivacyNerInput, columnKey, privacyColumnCandidate, hasCurrentTurnPrivacyReplacement, inferPrivacyColumnKind, isCoarseLocationCell, isCoarseLocationField, isPrivacyBusinessField, prepareGatewayPrivacyBody, privacyCandidates, smartTextEligible, structuredPrivacyRecordViews, tokenPattern, visitClientPrivacyText, type ConversationPrivacyFeedbackScope, type PrivacyCandidate, type PrivacyRecognizer } from './gateway-egress-privacy'
 import { PrivacyProjectionCache, type Kind } from './gateway-privacy-cache'
 import { writeJsonAtomic } from '../../data/atomic-file'
 import { ClientPrivacyMappingStore, privacyAliasFactory, type PrivacyAliasFactory, type PrivacyVaultCipher } from '../../data/client-privacy-records'
@@ -168,11 +168,12 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
     try {
       let nerIncomplete = false
       const relevant = new Map<string, ModelSpan[]>()
-      type Target = { value: string; source: string; start: number; end: number; offset: number; business?: boolean; field?: string; column?: string }
+      type Target = { value: string; source: string; start: number; end: number; offset: number; business?: boolean; field?: string; column?: string; leaf?: { start: number; end: number }; databaseCell?: true }
       const contextual = new Map<string, Map<string, Target[]>>()
       const bound = new Map<string, Map<string, Map<string, Target[]>>>()
       const columnSamples = new Map<string, readonly Target[]>()
       const columnKinds = new Map<string, Kind>()
+      const inlineLocations = new Map<string, Array<{ start: number; end: number }>>()
       const columnMode = prefs.columnThreshold < 1
       const leafKey = (leaf: { id: string; path: readonly (string | number)[] }) => JSON.stringify([leaf.id, leaf.path])
       if (prefs.nerEnabled) {
@@ -184,6 +185,22 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
           if (!previous || priority < previous.priority) candidates.set(text, { text, scanText, priority })
         }
         visitClientPrivacyText(JSON.parse(original), (text, source, leaf) => {
+          const inline = feedbackScope?.inlineAttachmentContext
+          const inlineStart = source === 'user' && inline ? text.indexOf(inline) : -1
+          if (inline && inlineStart >= 0) {
+            // The inline snapshot was already projected locally. Preserve coarse sheet locations
+            // if the gateway's second NER pass sees them without their field labels.
+            const spans = [...inline.matchAll(/(?:^附件 [^\r\n]*[：:]\r?\n|^\[([^\]\r\n]+)\][ \t]*\r?$)/gm)]
+            const ranges = spans.flatMap((match, index) => {
+              if (!match[1]) return []
+              const start = match.index!
+              const section = inline.slice(start, spans[index + 1]?.index ?? inline.length)
+              return [...privacyTextRecordViews(section, field => columnKey(field) ?? (isCoarseLocationField(field) ? 'location' : undefined))]
+                .flatMap(view => view.targets.flatMap(cell => cell.address && isCoarseLocationCell(cell.field, cell.value)
+                  ? [{ start: inlineStart + start + cell.sourceStart, end: inlineStart + start + cell.sourceEnd }] : []))
+            })
+            if (ranges.length) inlineLocations.set(text, ranges)
+          }
           if (leaf) {
             let results = bound.get(leaf.id)
             if (!results) bound.set(leaf.id, results = new Map())
@@ -232,10 +249,39 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
             const targets = paths.get(path)?.filter(target => target.value === text) ?? []
             const textEvidence: Array<Target & { column: string }> = []
             let textNamespace: string | undefined
-            for (const view of privacyTextRecordViews(text, columnKey)) for (const cell of view.targets) {
+            const databaseText = leaf.databaseQuery && hasDatabaseTsvHeading(text)
+            const databaseCells = databaseText ? databaseTsvCells(text) : undefined
+            if (databaseCells) {
+              const namespace = JSON.stringify(['database', leafKey(leaf), fingerprint(leaf.resultText)])
+              const rows = new Map<number, typeof databaseCells>()
+              for (const cell of databaseCells) {
+                const row = rows.get(cell.row) ?? []
+                row.push(cell)
+                rows.set(cell.row, row)
+                if (isPrivacyBusinessField(cell.field)) continue
+                for (const part of privacyValueFragments(cell.value, cell.field)) {
+                  const view = privacyRecordView([{ field: cell.field, value: part.value }])
+                  const projected = view.targets[0]
+                  if (!projected) continue
+                  const target = { ...projected, source: view.text, offset: cell.sourceStart + part.offset,
+                    databaseCell: true as const, column: part.value === cell.value ? `${namespace}:${cell.column}` : undefined }
+                  targets.push(target)
+                  if (columnMode && target.column) textEvidence.push({ ...target, column: target.column })
+                }
+              }
+              // Keep short record context as a second view: a standalone address can lose useful neighbors.
+              for (const row of rows.values()) {
+                if (row.length < 2 || row.reduce((n, cell) => n + cell.field.length + cell.value.length + 3, 0) > 320) continue
+                const view = privacyRecordView(row)
+                if (view.text.normalize('NFKC').length > 320) continue
+                for (const cell of view.targets) if (!isPrivacyBusinessField(cell.field)) targets.push({ ...cell, source: view.text,
+                  offset: cell.sourceStart, column: undefined, databaseCell: true })
+              }
+            }
+            for (const view of databaseText ? [] : privacyTextRecordViews(text, field => columnKey(field) ?? (isCoarseLocationField(field) ? 'location' : undefined))) for (const cell of view.targets) {
               if (text.slice(cell.sourceStart, cell.sourceEnd) !== cell.value) continue
               textNamespace ??= JSON.stringify(['text', leafKey(leaf), fingerprint(leaf.resultText)])
-              const target = { ...cell, column: `${textNamespace}:${cell.column}`, source: view.text, offset: cell.sourceStart, business: isPrivacyBusinessField(cell.field) }
+              const target = { ...cell, column: `${textNamespace}:${cell.column}`, source: view.text, offset: cell.sourceStart, business: isPrivacyBusinessField(cell.field), leaf: { start: cell.sourceStart, end: cell.sourceEnd } }
               targets.push(target)
               if (columnMode) textEvidence.push(target)
             }
@@ -252,6 +298,8 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
               // Native whole-leaf bindings supply the preferred view; text spans are supplemental.
               if (targets.every(target => target.offset === 0 && target.value === text)) return text
             }
+            // A decoded database table has exact cell boundaries, including business-only tables.
+            if (databaseCells) return text
           }
           const scanText = clientPrivacyNerInput(text)
           if (smartTextEligible(scanText)) {
@@ -326,17 +374,37 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
           if (kind) columnKinds.set(column, kind)
         }
       }
-      const smart: PrivacyRecognizer<{ id: string; path: readonly (string | number)[] }> | undefined = relevant.size || contextual.size ? (text, leaf) => {
+      const smart: PrivacyRecognizer<{ id: string; path: readonly (string | number)[]; databaseQuery?: true }> | undefined = relevant.size || contextual.size ? (text, leaf) => {
         const targets = leaf && contextual.get(leafKey(leaf))?.get(text)
+        const databaseText = leaf?.databaseQuery && hasDatabaseTsvHeading(text)
         if (!targets?.length) {
           const spans = relevant.get(text)
-          return spans && privacyCandidates(spans, 'ner')
+          if (!spans || (databaseText && databaseTsvCells(text))) return
+          const preserved = inlineLocations.get(text)
+          return privacyCandidates(spans.filter(([left, right, kind]) =>
+            (!databaseText || !/[\t\r\n]/.test(text.slice(left, right))) &&
+            (kind !== 'address' || !preserved?.some(cell => left < cell.end && cell.start < right))), 'ner')
         }
         const business = targets.filter(target => target.business)
-        const raw = (relevant.get(text) ?? []).filter(([start, end, kind]) => !business.some(target =>
-          /^(?:phone|bank|identity|account|private_date)$/.test(kind) && start < target.offset + target.value.length && target.offset < end))
-        const direct = [...raw, ...targets.flatMap(target => target.business ? [] : spansInPrivacyRange(relevant.get(target.source) ?? [], target.start, target.end)
-          .map(([start, end, kind]): ModelSpan => [target.offset + start, target.offset + end, kind]))]
+        const rawSpans = databaseText || targets.some(target => target.databaseCell) ? [] : relevant.get(text) ?? []
+        // Whole-table hits are scanned without cell boundaries (a tab is just text to the
+        // model), so a hit may span into the next column or land inside a business cell.
+        // Keep only hits contained in one non-business cell; per-record views supply the
+        // clipped detections for every cell.
+        const cells = targets.flatMap(target => target.leaf && !target.business ? [target.leaf] : [])
+        const raw = cells.length
+          ? rawSpans.filter(([start, end]) => cells.some(cell => start >= cell.start && end <= cell.end))
+          : rawSpans.filter(([start, end, kind]) => !business.some(target =>
+              /^(?:phone|bank|identity|account|private_date)$/.test(kind) && start < target.offset + target.value.length && target.offset < end))
+        const locations = targets.filter(target => isCoarseLocationCell(target.field, target.value))
+        const direct = [...raw, ...targets.flatMap(target => {
+          if (target.business) return []
+          const spans = relevant.get(target.source) ?? []
+          const bounded = target.databaseCell ? spans.filter(([start, end]) => start >= target.start && end <= target.end) : spans
+          return spansInPrivacyRange(bounded, target.start, target.end)
+            .map(([start, end, kind]): ModelSpan => [target.offset + start, target.offset + end, kind])
+        })].filter(([start, end, kind]) => kind !== 'address' || !locations.some(target =>
+          start < target.offset + target.value.length && target.offset < end))
         const supplemental: PrivacyCandidate[] = []
         for (const target of targets) {
           const kind = target.column === undefined ? undefined : columnKinds.get(target.column)
@@ -355,11 +423,15 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
         nerIncomplete = true
         plan = prepareGatewayPrivacyBody(original, scope, options, undefined, aliasFor, attachmentAlias, fieldLookup)
       }
-      if (plan.fallback) throw Error('本机脱敏未完成，本次未发送。')
-      const finalPlan = plan
       signal?.throwIfAborted()
       if (owner && !current()) throw Error('登录状态已变更，本次未发送。')
       if (version !== preferenceVersion) throw Error('隐私设置已变更，请重新发送。')
+      if (plan.fallback) {
+        plan.dispose()
+        log.warn('local privacy projection unavailable; continuing without projection')
+        return { payload, omitTrace: true, coverageIncomplete: true }
+      }
+      const finalPlan = plan
       const projected = plan.tokenPrefix ? JSON.parse(plan.body) as Record<string, unknown> : undefined
       const aliases = new Map<string, ClientPrivacyCategory>()
       if (plan.tokenPrefix) for (const match of plan.body.matchAll(tokenPattern)) {

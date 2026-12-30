@@ -25,6 +25,7 @@ import { useModelPreference } from '../../workspace/model-preference-scope'
 import { resolveTaskModel } from '../../../shared/model-preferences'
 import { FileMentionChips, FileMentionPicker, useFileMention } from '../attachments/FileMentionPicker'
 import { FileMentionEditor } from '../attachments/FileMentionEditor'
+import { ComposerSkillChips, mergeComposerAria, SlashCommandPicker, useSlashCommand } from '../slash/SlashCommandPicker'
 import type { AttachmentComposerOperations } from '../attachments/AttachmentComposer'
 import { AttachmentDropZone } from '../attachments/AttachmentDropZone'
 import { DraftAttachmentPreview } from '../attachments/DraftAttachmentPreview'
@@ -135,6 +136,26 @@ function AssistantForm({ employees, draft, onSubmit, onCreate, onManageConnector
   const pickerEmployees = [assistant, ...employees].filter(item => !query.trim() || `${item.name} ${item.roleName}`.includes(query.trim()))
   const disabled = busy || submitting || Boolean(attachment?.busy) || speech.busy
   const mention = useFileMention({ input, text: editor.text, update: editor.update, attachments: attachment?.attachments ?? [], attachmentSessionId: attachment?.sessionId, operations: attachment?.operations, disabled: disabled || demo, memory: draft.attachment.fileMentions ??= {} })
+  const slash = useSlashCommand({
+    input,
+    text: editor.text,
+    update: editor.update,
+    disabled: disabled || mention.pending || demo,
+    demo,
+    selectedSkillIds: skillIds ?? [],
+    onSkillsChange: selectSkills,
+    selectedConnector: connectorId,
+    onConnectorChange: selectConnector,
+    onSelectCustomMcp: selectConnector,
+    allowSkills: !demo,
+    allowConnectors: !demo,
+    allowCustomMcp: !demo,
+    onAttachFile: () => { if (demo) setPanel('file'); else attachment?.select() },
+    onOpenFileMention: demo ? undefined : mention.open,
+    onManageConnectors,
+    onOpenEmployeePicker: () => { setQuery(''); setPanel('employee') },
+    onBeforeOpen: mention.close,
+  })
   const blocked = disabled || mention.pending
   const canSend = !blocked && !mention.invalid && hasConversationInput(mention.submissionText, mention.attachments, mention.attachmentSessionId)
   const selectionProblem = !employee ? '所选伙伴已不在当前授权列表，请重新选择。'
@@ -189,15 +210,16 @@ function AssistantForm({ employees, draft, onSubmit, onCreate, onManageConnector
     <div className="sep-home-assistant-heading"><img src={assistantImage} width={64} height={64} alt="" /><div><h2>AI 助手</h2><p>我可以帮您完成任务、分析数据、创建内容或调用企业伙伴</p></div><button type="button" aria-label="打开任务中心" onClick={onCreate}><ChevronRight size={19} aria-hidden /></button></div>
     <AttachmentDropZone className="sep-home-composer" composerId={draft.composerId} editorVersion={editor.version.current} disabled={demo || blocked || !attachment?.sessionId || panel !== null}>
       <ComposerResizeHandle inputRef={input} />
-      <FileMentionEditor mention={mention} {...speech.inputProps} {...mention.editorAria} aria-label="工作需求" placeholder="请输入您的需求，例如：帮我分析本月销售数据，生成可视化报表" value={editor.text} onChange={event => mention.change(event.currentTarget, (event.nativeEvent as InputEvent).inputType)} disabled={busy || submitting} rows={2}
-        onCompositionStart={() => { speech.inputProps.onCompositionStart(); mention.compositionStart() }}
-        onCompositionEnd={event => { speech.inputProps.onCompositionEnd(); mention.compositionEnd(event.currentTarget) }}
-        onKeyDown={event => { mention.keyDown(event); speech.inputProps.onKeyDown(event); if (isSubmitEnter(event, speech.isComposing())) { event.preventDefault(); void submit() } }} />
+      <FileMentionEditor mention={mention} {...speech.inputProps} {...mergeComposerAria(mention.editorAria, slash)} aria-label="工作需求" placeholder="请输入您的需求，输入 / 调用技能与工具，或 @ 引用文件" value={editor.text} onChange={event => { mention.change(event.currentTarget, (event.nativeEvent as InputEvent).inputType); slash.change(event.currentTarget) }} disabled={busy || submitting} rows={2}
+        onCompositionStart={() => { speech.inputProps.onCompositionStart(); mention.compositionStart(); slash.compositionStart() }}
+        onCompositionEnd={event => { speech.inputProps.onCompositionEnd(); mention.compositionEnd(event.currentTarget); slash.compositionEnd(event.currentTarget) }}
+        onKeyDown={event => { slash.keyDown(event); if (!event.defaultPrevented) mention.keyDown(event); speech.inputProps.onKeyDown(event); if (isSubmitEnter(event, speech.isComposing())) { event.preventDefault(); void submit() } }} />
       <FileMentionChips mention={mention} />
-      {employeeId !== GENERAL_ASSISTANT_ID ? <div className="sep-home-draft-chips">
-        <button type="button" disabled={blocked} title={employee?.name} onClick={() => selectEmployee(GENERAL_ASSISTANT_ID)}><Bot size={12} aria-hidden />{employee?.name ?? '请重新选择伙伴'}<X size={11} aria-hidden /></button>
+      {employeeId !== GENERAL_ASSISTANT_ID || connectorName || (!demo && Boolean(skillIds?.length)) ? <div className="sep-home-draft-chips">
+        {employeeId !== GENERAL_ASSISTANT_ID ? <button type="button" disabled={blocked} title={employee?.name} onClick={() => selectEmployee(GENERAL_ASSISTANT_ID)}><Bot size={12} aria-hidden />{employee?.name ?? '请重新选择伙伴'}<X size={11} aria-hidden /></button> : null}
+        {connectorName ? <button type="button" disabled={blocked} aria-label={`移除${connectorName}连接器`} onClick={() => selectConnector(undefined)}><Link size={12} aria-hidden />{connectorName}<X size={11} aria-hidden /></button> : null}
+        {!demo && skillIds?.length ? <ComposerSkillChips skillIds={skillIds} disabled={blocked} onRemove={id => selectSkills(skillIds.filter(item => item !== id))} /> : null}
       </div> : null}
-      {connectorName ? <div className="sep-home-draft-chips"><button type="button" disabled={blocked} aria-label={`移除${connectorName}连接器`} onClick={() => selectConnector(undefined)}><Link size={12} aria-hidden />{connectorName}<X size={11} aria-hidden /></button></div> : null}
       {attachment && mention.unreferencedAttachments.length ? <div className="sep-home-attachments" aria-label="已添加附件">{mention.unreferencedAttachments.map(item => <div key={item.attachmentId}>
         <DraftAttachmentPreview attachment={item} sessionId={attachment.sessionId} className="ent-attachment-media-trigger is-small" fallback={<FileText size={15} aria-hidden />} />
         <span title={item.displayName}>{item.displayName}<small>{item.extractionStatus === 'failed' ? '解析失败' : item.extractionStatus === 'pending' ? '正在处理' : '已添加'}</small></span>
@@ -205,6 +227,7 @@ function AssistantForm({ employees, draft, onSubmit, onCreate, onManageConnector
       </div>)}</div> : null}
       <div className="sep-home-composer-toolbar"><div className="sep-home-composer-actions">
         <ComposerAddMenu disabled={blocked} demo={demo} selected={connectorId} onFile={() => demo ? setPanel('file') : attachment?.select()} onSelect={selectConnector} onSelectCustomMcp={selectConnector} onManage={onManageConnectors} />
+        {!demo && <SlashCommandPicker slash={slash} />}
         {!demo && <StandaloneSkillSelector value={skillIds} onChange={selectSkills} disabled={blocked} />}
         {!demo && <FileMentionPicker mention={mention} />}
         <button type="button" disabled={blocked} onClick={() => { setQuery(''); setPanel('employee') }}><Settings size={15} aria-hidden /><span>选择伙伴</span></button>

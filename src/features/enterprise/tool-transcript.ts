@@ -1,4 +1,5 @@
-import { arrangementToolDetailSchema, arrangementToolFailureMessage, connectorLookupAction, DINGTALK_SEND_STATUS_ACTION, type ArrangementToolDetail } from '../../shared/arrangement-tool-progress'
+import { arrangementToolDetailSchema, arrangementToolFailureMessage, connectorLookupAction, DINGTALK_SEND_STATUS_ACTION, scriptExportIssueSchema, scriptExportMessages, selectToolDisplayOutcome, toolFailureMessageSchema, type ArrangementToolDetail } from '../../shared/arrangement-tool-progress'
+import { RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../shared/python-tool'
 import { previewToolArguments } from '../../shared/tool-arguments-preview'
 import { workToolLabel } from './work-process'
 
@@ -6,7 +7,7 @@ export interface ProcessEntry {
   id: string
   text: string
   toolName?: string
-  state?: 'running' | 'completed' | 'failed' | 'waiting-user' | 'unconfirmed' | 'not-executed' | 'submitted'
+  state?: 'running' | 'completed' | 'partial' | 'failed' | 'waiting-user' | 'unconfirmed' | 'not-executed' | 'submitted'
   toolDetail?: ArrangementToolDetail
   issue?: string
   argumentsPreview?: string
@@ -54,14 +55,22 @@ export function trackToolTranscript() {
     if (type !== 'tool_execution_end') return entry
     entry.endedAt = at
     if (entry.state !== 'not-executed') {
+      const script = entry.toolName === RUN_PYTHON_TOOL || entry.toolName === RUN_POWERSHELL_TOOL
+      const exportIssue = script && data.success === false ? scriptExportIssueSchema.safeParse(data.scriptExportIssue).data : undefined
+      const outcome = selectToolDisplayOutcome(data)
       entry.state = data.failureReason === 'execution-uncertain' ? 'unconfirmed'
         : data.failureReason === 'not-executed' || data.failureReason === 'policy-denied' ? 'not-executed'
+        : outcome ? outcome.state
+        : exportIssue ? 'completed'
         : data.success === false ? 'failed'
         : data.success !== true ? 'unconfirmed'
         : data.deliveryConfirmation === 'submitted' ? 'submitted'
         : entry.toolDetail?.sendTo && data.deliveryConfirmation !== 'confirmed' ? 'unconfirmed' : 'completed'
-      entry.issue = arrangementToolFailureMessage(data.connectorReason) ?? arrangementToolFailureMessage(data.failureReason) ??
-        (entry.state === 'failed' ? '工具报告执行失败，未记录更具体的原因。' : undefined)
+      const message = script && data.success === false ? toolFailureMessageSchema.safeParse(data.failureMessage).data : undefined
+      entry.issue = outcome?.message ?? (entry.state === 'completed' && exportIssue ? scriptExportMessages[exportIssue] : arrangementToolFailureMessage(data.connectorReason) ??
+        (data.failureReason === 'policy-denied' ? arrangementToolFailureMessage(data.failureReason) : undefined) ??
+        message ?? arrangementToolFailureMessage(data.failureReason) ??
+        (entry.state === 'failed' ? '工具报告执行失败，未记录更具体的原因。' : undefined))
     }
     if (typeof data.confirmedToolId === 'string') {
       const sent = get(runId, data.confirmedToolId)

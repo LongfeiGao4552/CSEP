@@ -18,7 +18,7 @@ import { addLogSink, type LogRecord } from '../common/logger'
 import { ScheduledOperations } from '../service/scheduled-operations'
 import { DingTalkWorkspaceRuntime } from './dingtalk-workspace'
 import { ManagedConnector } from './managed-connector'
-import { describeScheduledDingTalkOperation, dingTalkFailureReason, evaluateDingTalkCommand, isScheduledDingTalkReadOnly, validateDingTalkArgs, runDingTalk, type DingTalkRunner } from './dingtalk-command'
+import { describeScheduledDingTalkOperation, dingTalkFailureReason, evaluateDingTalkCommand, isScheduledDingTalkReadOnly, scheduledDingTalkQueryComplete, scheduledDingTalkQueryAction, validateDingTalkArgs, runDingTalk, type DingTalkRunner } from './dingtalk-command'
 import { prepareDingTalkBinary } from './dingtalk-assets'
 
 const owner = { enterpriseId: 'e', memberId: 'a' }
@@ -56,6 +56,28 @@ test('scheduled AI table reads require a known command and exact flags without c
     ['field', 'delete', ...scope], ['psql', '-d', 'base', '--database', 'other', '-l'],
     ['psql', '-d', 'base', '-c', 'DELETE FROM sales'], ['psql', '-d', 'base', '-l', '-t', 'table'],
   ]) assert.equal(isScheduledDingTalkReadOnly(['aitable', ...args]), false, args.join(' '))
+})
+
+test('scheduled business reads bypass conditional writes but incomplete pages cannot prove query completion', () => {
+  const args = ['report', '+inbox-list', '--start', '2026-12-22T00:00:00+08:00', '--end', '2026-12-22T23:59:59.999+08:00', '--cursor', '0', '--size', '20', '--format', 'json']
+  assert.equal(scheduledDingTalkQueryAction(args), 'report +inbox-list')
+  const data = { ok: true, data: { complete: true, count: 0, reports: [] }, meta: { pagination: { endpoint_exhausted: true } } }
+  assert.equal(scheduledDingTalkQueryComplete(args, { text: JSON.stringify(data), isError: false }), true)
+  assert.equal(scheduledDingTalkQueryComplete(args, { text: JSON.stringify({ ...data, meta: { pagination: { endpoint_exhausted: false } } }), isError: false }), false)
+  assert.equal(scheduledDingTalkQueryComplete(args.map((arg, index) => index === 7 ? '1' : arg), { text: JSON.stringify(data), isError: false }), false)
+  for (const command of [
+    ['report', 'entry', 'get', '--report-id', 'r1'], ['chat', '+chat-members-list', '--group', 'g'],
+    ['chat', 'message', 'query-send-status', '--open-task-id', 't'], ['contact', 'dept', 'list-members', '--depts', 'd'],
+    ['calendar', 'event', 'list'], ['todo', 'task', 'list'],
+  ]) assert.equal(isScheduledDingTalkReadOnly(command), true)
+  for (const command of [
+    [...args, '--profile', 'other'], [...args, '--unknown'], ['report', 'entry', 'create'],
+    ['chat', 'message', 'send', '--open-dingtalk-id', 'person', '--content', 'hello'], ['todo', 'task', 'create'],
+  ]) assert.equal(isScheduledDingTalkReadOnly(command), false)
+  const operation = describeScheduledDingTalkOperation(['chat', 'message', 'send', '--open-dingtalk-id', 'person', '--content', 'hello'], 'rev')
+  assert.equal(operation.target, 'person')
+  assert.equal(operation.dingTalkAction, 'chat message send')
+  assert.equal(operation.occurrenceScoped, true)
 })
 
 async function fixture(removeDirectory?: ConstructorParameters<typeof DingTalkWorkspaceStore>[2]) {

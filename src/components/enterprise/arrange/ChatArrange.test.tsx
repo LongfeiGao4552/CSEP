@@ -52,6 +52,12 @@ function chatHarness() {
     '../../../features/enterprise/composer-connectors': { withComposerConnector: (text: string, connector?: string) => connector ? connector + text : text },
     '../../../features/enterprise/conversation-input': { hasConversationInput: () => true },
     '../attachments/FileMentionPicker': { useFileMention: ({ text, attachments }: { text: string; attachments: unknown[] }) => ({ submissionText: text, attachments }) },
+    '../slash/SlashCommandPicker': {
+      useSlashCommand: (options: unknown) => ({ options, expanded: false, editorAria: {}, onSelectCaret() {}, change() {}, keyDown() {}, compositionStart() {}, compositionEnd() {} }),
+      SlashCommandPicker: 'slash-picker',
+      ComposerSkillChips: 'skill-chips',
+      mergeComposerAria: () => ({}),
+    },
     '../scheduled/ScheduledFollowupPrompts': { ScheduledFollowupPrompts: 'prompts', scheduledRerunMessage },
     '../attachments/AttachmentComposer': { AttachmentComposer: 'attachments' },
     '../attachments/AttachmentDropZone': { AttachmentDropZone: 'dropzone' },

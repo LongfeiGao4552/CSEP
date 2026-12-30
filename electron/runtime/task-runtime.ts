@@ -40,7 +40,8 @@ import { logger } from '../common/logger'
 import { AppError } from '../errors/app-error'
 import { runtimeFeedback, runtimeFailureEvent, sanitizeRuntimeErrorEvent } from '../errors/runtime-feedback'
 import { formatRuntimeRetryMessage, runtimeFailureNoticeSchema, selectRuntimeRetryData } from '../../src/shared/runtime-feedback'
-import { ORIGINAL_DOCUMENT_REPLACE_TOOL } from '../../src/shared/python-tool'
+import { scriptExportIssueSchema, scriptExportMessages, selectToolDisplayOutcome } from '../../src/shared/arrangement-tool-progress'
+import { ORIGINAL_DOCUMENT_REPLACE_TOOL, RUN_POWERSHELL_TOOL, RUN_PYTHON_TOOL } from '../../src/shared/python-tool'
 import type { WorkPlanStorePort } from '../data/work-plan-store'
 import type { ArrangementCheckpointStorePort } from '../data/arrangement-checkpoint-store'
 import { ArrangementExecutor, type ArrangementExecutionOptions } from './arrangement-executor'
@@ -69,6 +70,9 @@ const log = logger.child('task-runtime')
 type FileToolName = 'write' | 'edit'
 
 interface ToolExecutionData {
+  failureReason?: unknown
+  toolOutcome?: unknown
+  scriptExportIssue?: unknown
   toolId?: unknown
   toolName?: unknown
   input?: unknown
@@ -111,6 +115,8 @@ export interface TaskRuntimeOptions {
   takeConversationMcp?: ConversationExecutorOptions['takeConversationMcp']
   scheduledConnectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope, entry: ScheduledConnectorEntry, signal: AbortSignal) => Promise<ConnectorBinding>
   scheduledConnectorTools?: (owner: import('../data/scope-path').TaskOwnerScope, catalog: ScheduledConnectorCatalog) => Promise<ScheduledConnectorCatalog>
+  scheduledCustomMcp?: (owner: import('../data/scope-path').TaskOwnerScope, workspaceDir: string, signal?: AbortSignal) =>
+    Promise<import('../domain/connectors').ScheduledCustomMcpSource[]>
   onConversationSettled?: (taskId: string, runId: string, owner: { memberId: string; enterpriseId: string }, wechat?: true) => Promise<void>
   createModelTrace?: ModelTraceFactory
   taskManager: TaskManager
@@ -178,6 +184,7 @@ export class TaskRuntime {
   private readonly wechatOutbound: TaskRuntimeOptions['wechatOutbound']
   private readonly scheduledConnectorBinding: TaskRuntimeOptions['scheduledConnectorBinding']
   private readonly scheduledConnectorTools: TaskRuntimeOptions['scheduledConnectorTools']
+  private readonly scheduledCustomMcp: TaskRuntimeOptions['scheduledCustomMcp']
   private readonly authorizeModel: TaskRuntimeOptions['authorizeModel']
   private readonly taskRunStore: TaskRunStorePort | null
   private readonly getTaskWorkspaceRoot: () => string
@@ -236,6 +243,7 @@ export class TaskRuntime {
     this.wechatOutbound = options.wechatOutbound
     this.scheduledConnectorBinding = options.scheduledConnectorBinding
     this.scheduledConnectorTools = options.scheduledConnectorTools
+    this.scheduledCustomMcp = options.scheduledCustomMcp
     this.resolveEmployee = options.resolveEmployee
     this.authorizeModel = options.authorizeModel
     this.authorizeScheduledModel = options.authorizeScheduledModel ?? (async () => { throw new AppError('MODEL_NOT_ALLOWED') })
@@ -1304,6 +1312,9 @@ export class TaskRuntime {
         ? this.scheduledOperations?.bind(scope, origin, taskId, plan.planHash) : undefined
       const savedCatalog = scheduledTools && !origin?.localOnly ? origin?.connectorCatalog : undefined
       const catalog = scope && savedCatalog ? (await this.scheduledConnectorTools?.(scope, savedCatalog) ?? savedCatalog) : undefined
+      const customMcp = scope && task.workDir && scheduledTools && !origin?.localOnly
+        ? await this.scheduledCustomMcp?.(scope, task.workDir, queued.signal) : undefined
+      const runtimeCatalog = customMcp?.length ? { ...(catalog ?? { version: 1 as const, connectors: [] }), customMcp } : catalog
       const connectorEntries = new Map(catalog?.connectors.filter(entry => entry.authorization).map(entry => [entry.id, entry]))
       const runBindings = new Map<ScheduledConnectorEntry['id'], Promise<ConnectorBinding>>()
       const wechatOutbound = scope && this.wechatOutbound && scheduledTools
@@ -1331,7 +1342,7 @@ export class TaskRuntime {
           runBindings.set(id, pending)
           return pending
         } : undefined,
-        scheduledConnectorCatalog: catalog,
+        scheduledConnectorCatalog: runtimeCatalog,
         createModelTrace: this.createModelTrace,
         scope,
         taskManager: this.taskManager,
@@ -1577,7 +1588,16 @@ export class TaskRuntime {
       if (data.success === true && filePath) await this.taskManager.addTaskFile(event.taskId, filePath)
       if (typeof data.toolId === 'string') pending?.files.delete(data.toolId)
       if (pending?.files.size === 0) this.pendingFileTools.delete(event.runId)
-      await this.taskManager.addTaskLog(event.taskId, `${data.success === false ? 'Tool failed' : 'Tool completed'}: ${typeof data.toolName === 'string' ? data.toolName : 'unknown'}`, data.success === false ? 'warning' : 'info')
+      const outcome = selectToolDisplayOutcome({ toolOutcome: data.toolOutcome, failureReason: data.failureReason })
+      const scriptIssue = data.toolName === RUN_PYTHON_TOOL || data.toolName === RUN_POWERSHELL_TOOL
+        ? scriptExportIssueSchema.safeParse(data.scriptExportIssue).data : undefined
+      const label = outcome ? {
+        partial: 'Tool partially completed', failed: 'Tool failed', 'not-executed': 'Tool operation not executed', submitted: 'Tool request submitted',
+      }[outcome.state] : scriptIssue ? 'Script completed' : data.success === false ? 'Tool failed' : 'Tool completed'
+      const toolName = typeof data.toolName === 'string' ? data.toolName : 'unknown'
+      const message = outcome?.message ?? (scriptIssue ? scriptExportMessages[scriptIssue] : undefined)
+      const warning = outcome ? outcome.state === 'failed' || outcome.state === 'partial' : data.success === false
+      await this.taskManager.addTaskLog(event.taskId, `${label}: ${toolName}${message ? ' · ' + message : ''}`, warning ? 'warning' : 'info')
     } else if (event.type === 'auto_retry_start') {
       await this.taskManager.addTaskLog(event.taskId, formatRuntimeRetryMessage({ ...selectRuntimeRetryData(event.data), historical: true }), 'warning')
     } else if (event.type === 'retry_budget_exhausted') {

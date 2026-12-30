@@ -16,10 +16,11 @@
 .sep-composer-add-menu p { margin: 6px 10px; color: var(--ent-danger); font-size: 12px; overflow-wrap: anywhere; }
 .sep-composer-add-menu p[role="status"] { color: var(--ent-ink-3); }
 .sep-composer-add-trigger:focus-visible { outline: 2px solid var(--ent-brand-ink); outline-offset: 2px; }
-.sep-composer-connector-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 8px; border: 1px solid var(--ent-line); border-radius: 6px; color: var(--ent-ink-2); background: var(--ent-panel-subtle); font-size: 12px; }
+.sep-composer-connector-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 6px 4px 8px; border: 1px solid var(--ent-line); border-radius: 6px; color: var(--ent-ink-2); background: var(--ent-panel-subtle); font-size: 12px; line-height: 1.3; }
 .sep-composer-connector-chip > span { min-width: 0; overflow-wrap: anywhere; }
-.sep-composer-connector-chip > svg { flex: 0 0 auto; }
-.sep-composer-connector-chip > button { display: grid; place-items: center; width: 20px; height: 20px; flex: 0 0 20px; padding: 0; border: 0; border-radius: 3px; color: inherit; background: transparent; cursor: pointer; }
+.sep-composer-connector-chip > svg { flex: 0 0 auto; color: var(--ent-ink-3); }
+.sep-composer-connector-chip > button { display: grid; place-items: center; width: 18px; height: 18px; flex: 0 0 18px; padding: 0; border: 0; border-radius: 4px; color: inherit; background: transparent; cursor: pointer; opacity: 0.78; }
+.sep-composer-connector-chip > button:hover:not(:disabled) { opacity: 1; background: var(--ent-line-soft); }
 .sep-composer-connector-chip > button:focus-visible { outline: 2px solid var(--ent-brand-ink); }
 .sep-composer-connectors-overlay { position: fixed; inset: 0; z-index: 1200; background: var(--ent-overlay); }
 .sep-composer-connectors-dialog { position: fixed; z-index: 1201; top: 50%; left: 50%; width: min(800px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; transform: translate(-50%, -50%); border: 1px solid var(--ent-line); border-radius: 8px; color: var(--ent-ink); background: var(--ent-panel); }
