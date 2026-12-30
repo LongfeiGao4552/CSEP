@@ -63,6 +63,12 @@ export function scheduledCompletionIssue(run: ScheduledOccurrence, execution?: E
       if (!condition) return scheduledOutcomeMissing('查询结果不足以判断触发条件，不能认定无需执行。')
       if (!condition.met) continue
     }
+    const mcpMatch = successes.find(operation => !used.has(operation.key) && operation.tool === item.tool && operation.mcpRequirementId === item.id)
+    if (mcpMatch) {
+      used.add(mcpMatch.key)
+      submitted ||= mcpMatch.delivery?.confirmation !== 'confirmed'
+      continue
+    }
     const attachment = item.attachment
     // A DingTalk ID can be resolved to a name only by the confirmed send timeline.
     const timeline = attachment && item.tool === 'dingtalk_execute' && item.action === 'chat +messages-send'

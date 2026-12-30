@@ -1,21 +1,28 @@
 import { afterEach, describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
-import { createServer } from 'node:http'
+import { createServer, type IncomingHttpHeaders } from 'node:http'
 import { getEventListeners } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { createMcpRuntime } from './pi-mcp-client'
 import { mcpToolName } from '../../common/mcp-tool-name'
 import { loadMcpServers, parseMcpServers } from './pi-mcp-config'
 import type { McpServerConfig } from './pi-agent-runtime'
+import { scheduledCustomMcpSources } from './pi-custom-mcp'
+import { attachConnectorTools } from './pi-connector-tools'
+import { ScheduledOperations } from '../../service/scheduled-operations'
+import { scheduledCompletionIssue } from '../../../src/shared/scheduled-assessment'
+import type { ScheduledOccurrence } from '../../../src/shared/scheduled-tasks'
 
 const cleanups: Array<() => Promise<unknown>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
 interface RpcRequest { id: number; method: string; params?: Record<string, unknown> }
-async function serve(handler: (request: RpcRequest) => unknown) {
+async function serve(handler: (request: RpcRequest) => unknown, reject?: (rpc: RpcRequest, headers: IncomingHttpHeaders) => number | undefined) {
   const methods: string[] = []
+  const calls: Array<{ rpc: RpcRequest; headers: IncomingHttpHeaders }> = []
   let deletes = 0
   const server = createServer(async (request, response) => {
     if (request.method === 'DELETE') { deletes++; response.writeHead(200).end(); return }
@@ -24,6 +31,9 @@ async function serve(handler: (request: RpcRequest) => unknown) {
     for await (const part of request) body += String(part)
     const rpc = JSON.parse(body) as RpcRequest
     methods.push(rpc.method)
+    if (rpc.method === 'tools/call') calls.push({ rpc, headers: request.headers })
+    const status = reject?.(rpc, request.headers)
+    if (status) { response.writeHead(status).end(); return }
     if (rpc.id === undefined) { response.writeHead(202).end(); return }
     const result = rpc.method === 'initialize'
       ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } }
@@ -35,7 +45,7 @@ async function serve(handler: (request: RpcRequest) => unknown) {
   cleanups.push(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) })
   const address = server.address()
   assert.ok(address && typeof address !== 'string')
-  return { url: `http://127.0.0.1:${address.port}/mcp`, methods, deletes: () => deletes }
+  return { url: `http://127.0.0.1:${address.port}/mcp`, methods, calls, deletes: () => deletes }
 }
 const tool = { name: 'search', description: 'Search documents', inputSchema: { type: 'object' as const, properties: { query: { type: 'string' } }, required: ['query'] } }
 function config(url: string, extra: Partial<McpServerConfig> = {}): McpServerConfig {
@@ -46,6 +56,108 @@ async function runtime(servers: McpServerConfig[]) {
   cleanups.push(() => result.dispose())
   return result
 }
+
+it('runs custom MCP queries and conditional writes through the shared scheduled executor and operation ledger', async () => {
+  let count = 30
+  let writes = 0
+  let token = 'token-first'
+  let denyCall: number | undefined
+  let businessRejected = false
+  let slowQuery = false
+  const inputSchema = { $schema: 'https://json-schema.org/draft/2020-12/schema',
+    type: 'object', properties: { project: { type: 'string' } }, required: ['project'] }
+  const remote = await serve(async rpc => {
+    if (rpc.method === 'tools/list') return { tools: ['query', 'create-reminder', 'unplanned'].map(name => ({ name, inputSchema })) }
+    if (rpc.method === 'tools/call' && rpc.params?.name === 'query') {
+      if (slowQuery) await delay(8_100)
+      return { content: [{ type: 'text', text: 'query complete' }], structuredContent: { count, project: 'project-1' } }
+    }
+    if (rpc.method === 'tools/call' && rpc.params?.name === 'create-reminder') {
+      writes++
+      if (businessRejected) return { content: [{ type: 'text', text: '{"success":false}' }] }
+      return { content: [{ type: 'text', text: 'created' }], structuredContent: { created: true } }
+    }
+    throw new Error('Unexpected MCP request')
+  }, rpc => rpc.method === 'tools/call' ? denyCall : undefined)
+  const server = { id: '11111111-1111-4111-8111-111111111111', name: '工单', revision: 'rev-1',
+    config: { type: 'streamable-http' as const, url: remote.url } }
+  let enabled = true
+  const source = scheduledCustomMcpSources({ servers: [server], savedNames: [server.name], isCurrent: async () => enabled,
+    oauthAccessToken: async () => token }, process.cwd())[0]!
+  const tools = await source.directory(AbortSignal.timeout(5000))
+  const query = tools.find(item => item.originalToolName === 'query')!
+  const write = tools.find(item => item.originalToolName === 'create-reminder')!
+  const unplanned = tools.find(item => item.originalToolName === 'unplanned')!
+  const binding = await source.binding(AbortSignal.timeout(5000))
+  assert.equal(binding.servers[0]?.timeoutMs, 60_000)
+  const run = { id: 'run', taskId: 'task', revision: 1, definitionId: 'def', status: 'running', attempts: [],
+    plan: { status: 'ready', deliverables: [], completionRequirements: [
+      { kind: 'query', id: 'source', tool: query.name, mcpArguments: { project: 'team' } },
+      { kind: 'query', id: 'other', tool: query.name, mcpArguments: { project: 'other' } },
+      { kind: 'action', id: 'create', tool: write.name, action: '创建提醒', target: '查询返回的项目',
+        when: { queryId: 'source', path: ['count'], operator: 'gt', value: 20 },
+        mcpTarget: { inputPath: ['project'], from: { queryId: 'source', path: ['project'] } },
+        mcpConfirmation: { path: ['created'], equals: true } },
+    ] },
+  } as unknown as ScheduledOccurrence
+  const data = { definitions: [{ id: 'def', revision: 1 }], occurrences: [run] } as never
+  const owner = { enterpriseId: 'e', memberId: 'm' }
+  const scheduled = new ScheduledOperations({ async read() { return data }, async update(_owner, mutate) { return mutate(data) } }, () => owner)
+    .bind(owner, { definitionId: 'def', occurrenceId: 'run' }, 'task', 'run:1')
+  const session = attachConnectorTools({ tools: [], permissions: new Map(), dispose: async () => {} }, undefined,
+    process.cwd(), scheduled, undefined, { version: 1, connectors: [], customMcp: [{ ...source, tools }] })
+  cleanups.push(() => session.dispose())
+  const call = (toolName: string, project: string, description?: string) => session.tools.find(tool => tool.name === toolName)!
+    .execute('call', { project, ...(description ? { description } : {}) }, undefined)
+  const invalid = await session.tools.find(tool => tool.name === query.name)!.execute('invalid', { project: 123 }, undefined)
+  assert.equal(invalid.details.notExecuted, true)
+  assert.equal((await call(unplanned.name, 'team')).details.scheduledReason, 'target-unverified')
+  assert.equal(remote.methods.filter(method => method === 'tools/call').length, 0)
+  assert.equal((await call(write.name, 'project-1')).details.notExecuted, true)
+  count = 10
+  await call(query.name, 'other')
+  assert.deepEqual(run.queryEvidence?.map(item => item.id), ['other'])
+  await call(query.name, 'team')
+  assert.equal((await call(write.name, 'project-1')).details.scheduledReason, 'condition-not-met')
+  assert.equal(writes, 0)
+  count = 30
+  // Different parameters must not satisfy the required team query.
+  assert.equal((await call(query.name, 'unrelated')).details.notExecuted, true)
+  assert.equal((await call(write.name, 'project-1')).details.scheduledReason, 'condition-not-met')
+  // Recheck the condition in a new execution ledger without replaying a side effect.
+  run.operations = []
+  token = 'token-renewed'
+  denyCall = 401
+  const rejected = await call(query.name, 'team')
+  assert.equal(rejected.details.connectorFailure, 'authentication-required')
+  assert.equal(rejected.details.notExecuted, true)
+  assert.equal(rejected.details.executionUncertain, undefined)
+  denyCall = 503
+  assert.equal((await call(query.name, 'other')).details.executionUncertain, true)
+  denyCall = undefined
+  slowQuery = true
+  assert.equal((await call(query.name, 'team')).details.isError, false)
+  slowQuery = false
+  assert.equal(remote.calls.at(-1)?.headers.authorization, 'Bearer token-renewed')
+  run.operations = []
+  await call(query.name, 'team')
+  assert.equal((await call(write.name, 'wrong-project')).details.scheduledReason, 'target-unverified')
+  assert.equal((await call(write.name, 'project-1', 'different description')).details.isError, false)
+  assert.equal((await call(write.name, 'project-1')).details.isError, false)
+  assert.equal(writes, 1)
+  assert.match(String(remote.calls.at(-1)?.headers['idempotency-key']), /^[a-f0-9]{64}$/u)
+  assert.equal(remote.calls.filter(call => call.rpc.params?.name === 'query').some(call => call.headers['idempotency-key']), false)
+  assert.equal(run.operations?.find(item => item.mcpRequirementId === 'create')?.delivery?.confirmation, 'confirmed')
+  assert.equal(scheduledCompletionIssue(run), undefined)
+  run.operations = []
+  businessRejected = true
+  assert.equal((await call(write.name, 'project-1')).details.isError, true)
+  assert.equal(run.operations.find(item => item.mcpRequirementId === 'create')?.status, 'failed')
+  assert.equal(scheduledCompletionIssue(run)?.code, 'SCHEDULED_OUTCOME_MISSING')
+  enabled = false
+  assert.equal((await call(query.name, 'other')).details.connectorFailure, 'authorization-changed')
+  assert.equal(writes, 2)
+})
 
 describe('MCP configuration', () => {
   it('is disabled without configuration; rejects unsafe or ambiguous configuration', async () => {

@@ -5,6 +5,48 @@ import { scheduledCompletionIssue } from '../../src/shared/scheduled-assessment'
 import type { ScheduledRepository } from '../data/scheduled-task-store'
 import type { ScheduledDefinition, ScheduledOccurrence } from '../../src/shared/scheduled-tasks'
 
+test('custom MCP write retries share prior successful evidence and block unresolved submissions', async () => {
+  const owner = { enterpriseId: 'e', memberId: 'm' }
+  const tool = 'mcp__u123456789012345678__create'
+  const definition = { id: 'def', revision: 1 } as ScheduledDefinition
+  const plan = { completionRequirements: [{ kind: 'action', id: 'create', tool, action: '创建', target: 'project',
+    mcpArguments: { project: 'project' } }] } as const
+  const data = { definitions: [definition], occurrences: [] as ScheduledOccurrence[] }
+  const repository = { async read() { return data }, async update(_scope: typeof owner, mutate: (value: typeof data) => unknown) { return mutate(data) } } as unknown as ScheduledRepository
+  const operations = new ScheduledOperations(repository, () => owner)
+  let calls = 0
+  const keys: Array<string | undefined> = []
+  const run = (id: string, name: string, result: 'ok' | 'unknown' | 'not-executed', sourceRunId?: string) => {
+    const occurrence = { id, taskId: id, definitionId: definition.id, revision: 1, status: 'running', plan,
+      ...(sourceRunId ? { manualRetry: { sourceRunId, definitionRevision: 1 } } : {}) } as unknown as ScheduledOccurrence
+    data.occurrences.push(occurrence)
+    return operations.bind(owner, { definitionId: 'def', occurrenceId: id }, id, `${id}:1`).submit(tool, {
+      identity: [name], replayIdentity: [name], mcp: { label: '工单: create', arguments: { name, project: 'project' } },
+    }, undefined, async key => {
+      calls++
+      keys.push(key)
+      if (result === 'not-executed') return { text: 'not sent', isError: true, notExecuted: true, scheduledReason: 'connection-unavailable' }
+      return result === 'ok' ? { text: 'created', isError: false } : { text: 'unknown', isError: true, executionUncertain: true }
+    })
+  }
+  assert.equal((await run('original', 'one', 'ok')).isError, false)
+  assert.equal((await run('retry', 'different description', 'ok', 'original')).isError, false)
+  assert.equal(data.occurrences[1]?.operations?.[0]?.mcpRequirementId, 'create')
+  assert.equal(calls, 1)
+  assert.equal((await run('interrupted', 'two', 'unknown')).executionUncertain, true)
+  assert.equal((await run('retry-interrupted', 'different timestamp', 'ok', 'interrupted')).scheduledReason, 'previous-submission-uncertain')
+  assert.equal(calls, 2)
+  assert.equal((await run('new-occurrence', 'one', 'ok')).isError, false)
+  assert.equal((await run('new-after-interruption', 'two', 'ok')).isError, false)
+  assert.equal((await run('retry-interrupted-again', 'two', 'ok', 'retry-interrupted')).scheduledReason, 'previous-submission-uncertain')
+  assert.equal(calls, 4)
+  assert.notEqual(keys[0], keys[2])
+  assert.equal((await run('pre-dispatch', 'three', 'not-executed')).notExecuted, true)
+  assert.equal((await run('retry-pre-dispatch', 'three edited', 'ok', 'pre-dispatch')).isError, false)
+  assert.match(keys[4] ?? '', /^[a-f0-9]{64}$/u)
+  assert.equal(keys[4], keys[5])
+})
+
 test('pre-dispatch connection failures can be checked again, while uncertain writes never dispatch twice', async () => {
   const owner = { enterpriseId: 'enterprise', memberId: 'member' }
   const definition = { id: 'definition', revision: 1, deleted: false, pausedAt: null } as ScheduledDefinition

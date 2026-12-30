@@ -111,6 +111,8 @@ export interface TaskRuntimeOptions {
   takeConversationMcp?: ConversationExecutorOptions['takeConversationMcp']
   scheduledConnectorBinding?: (owner: import('../data/scope-path').TaskOwnerScope, entry: ScheduledConnectorEntry, signal: AbortSignal) => Promise<ConnectorBinding>
   scheduledConnectorTools?: (owner: import('../data/scope-path').TaskOwnerScope, catalog: ScheduledConnectorCatalog) => Promise<ScheduledConnectorCatalog>
+  scheduledCustomMcp?: (owner: import('../data/scope-path').TaskOwnerScope, workspaceDir: string, signal?: AbortSignal) =>
+    Promise<import('../domain/connectors').ScheduledCustomMcpSource[]>
   onConversationSettled?: (taskId: string, runId: string, owner: { memberId: string; enterpriseId: string }, wechat?: true) => Promise<void>
   createModelTrace?: ModelTraceFactory
   taskManager: TaskManager
@@ -178,6 +180,7 @@ export class TaskRuntime {
   private readonly wechatOutbound: TaskRuntimeOptions['wechatOutbound']
   private readonly scheduledConnectorBinding: TaskRuntimeOptions['scheduledConnectorBinding']
   private readonly scheduledConnectorTools: TaskRuntimeOptions['scheduledConnectorTools']
+  private readonly scheduledCustomMcp: TaskRuntimeOptions['scheduledCustomMcp']
   private readonly authorizeModel: TaskRuntimeOptions['authorizeModel']
   private readonly taskRunStore: TaskRunStorePort | null
   private readonly getTaskWorkspaceRoot: () => string
@@ -236,6 +239,7 @@ export class TaskRuntime {
     this.wechatOutbound = options.wechatOutbound
     this.scheduledConnectorBinding = options.scheduledConnectorBinding
     this.scheduledConnectorTools = options.scheduledConnectorTools
+    this.scheduledCustomMcp = options.scheduledCustomMcp
     this.resolveEmployee = options.resolveEmployee
     this.authorizeModel = options.authorizeModel
     this.authorizeScheduledModel = options.authorizeScheduledModel ?? (async () => { throw new AppError('MODEL_NOT_ALLOWED') })
@@ -1304,6 +1308,9 @@ export class TaskRuntime {
         ? this.scheduledOperations?.bind(scope, origin, taskId, plan.planHash) : undefined
       const savedCatalog = scheduledTools && !origin?.localOnly ? origin?.connectorCatalog : undefined
       const catalog = scope && savedCatalog ? (await this.scheduledConnectorTools?.(scope, savedCatalog) ?? savedCatalog) : undefined
+      const customMcp = scope && task.workDir && scheduledTools && !origin?.localOnly
+        ? await this.scheduledCustomMcp?.(scope, task.workDir, queued.signal) : undefined
+      const runtimeCatalog = customMcp?.length ? { ...(catalog ?? { version: 1 as const, connectors: [] }), customMcp } : catalog
       const connectorEntries = new Map(catalog?.connectors.filter(entry => entry.authorization).map(entry => [entry.id, entry]))
       const runBindings = new Map<ScheduledConnectorEntry['id'], Promise<ConnectorBinding>>()
       const wechatOutbound = scope && this.wechatOutbound && scheduledTools
@@ -1331,7 +1338,7 @@ export class TaskRuntime {
           runBindings.set(id, pending)
           return pending
         } : undefined,
-        scheduledConnectorCatalog: catalog,
+        scheduledConnectorCatalog: runtimeCatalog,
         createModelTrace: this.createModelTrace,
         scope,
         taskManager: this.taskManager,

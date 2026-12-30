@@ -980,6 +980,12 @@ class BackendRuntime {
       },
       nativeScriptsForNewDefinitions: packagedNativeScripts()?.scheduled === true,
       connectorSnapshot: (scope, workspaceDir) => this.connectors.scheduledCatalog(scope, workspaceDir),
+      customMcpCatalog: async (scope, workspaceDir, signal) => {
+        const sources = await this.prepareScheduledCustomMcp(scope, workspaceDir, signal)
+        return sources.map(source => ({ service: source.label, tools: (source.tools ?? []).map(tool => ({
+          name: tool.name, originalName: tool.originalToolName, parameters: tool.parameters, outputSchema: tool.outputSchema,
+        })) }))
+      },
       isolatedDevelopmentProfile: !app.isPackaged && basename(userDataDir) === 'CSEP-Native-Development',
       repository: scheduledStorage, scope: this, employee: validateScheduledEmployee, planner: employeePlanner, source: scheduledWorkSource,
       arrangementPlanner: arrangeScheduledWork, authorizeModel: authorizeScheduledModel,
@@ -1182,6 +1188,20 @@ class BackendRuntime {
       jobsOptIn: process.env.SEP_INTERNAL_SCRIPT_JOBS })
   }
 
+  private async prepareScheduledCustomMcp(owner: TaskOwnerScope, workspaceDir: string, signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    const binding = await this.customMcp.binding(owner)
+    if (!binding?.servers.length) return []
+    const { scheduledCustomMcpSources } = await import('../runtime/custom-mcp')
+    const deadline = AbortSignal.timeout(8000)
+    const preparation = signal ? AbortSignal.any([deadline, signal]) : deadline
+    const sources = await Promise.all(scheduledCustomMcpSources(binding, workspaceDir, signal).map(async source => ({
+      ...source, tools: await source.directory(preparation).catch(() => undefined),
+    })))
+    signal?.throwIfAborted()
+    return sources
+  }
+
   private async loadTaskRuntime(): Promise<TaskRuntime> {
     if (!this.isEncryptionAvailable()) {
       log.warn('safeStorage encryption is not available on this platform')
@@ -1250,6 +1270,7 @@ class BackendRuntime {
       connectorBindingFor: (id, owner) => this.connectors.bindingFor(id, owner),
       scheduledConnectorBinding: (owner, entry, signal) => this.connectors.scheduledBinding(owner, entry, signal),
       scheduledConnectorTools: (owner, catalog) => this.connectors.withCachedTools(owner, catalog),
+      scheduledCustomMcp: (owner, workspaceDir, signal) => this.prepareScheduledCustomMcp(owner, workspaceDir, signal),
       scheduledOperations: this.scheduledOperations,
       onConversationSettled: async (taskId, runId, owner, wechat) => {
         if (wechat) await this.wechat.settled(taskId, runId, owner)

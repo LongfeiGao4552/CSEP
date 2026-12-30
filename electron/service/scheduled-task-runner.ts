@@ -6,6 +6,7 @@ import { hasScheduledFullFileAccess, retiredScheduledExecutionMessage, scheduled
 import { scheduledQueryArgs } from '../domain/scheduled-query-args'
 import { scheduledCompletionIssue, scheduledOutcomeMissing } from '../../src/shared/scheduled-assessment'
 import { isScheduledLocalCompletionTool, scheduledCompletionContractIssue } from '../domain/scheduled-task'
+import { isScheduledCustomMcpTool } from '../common/mcp-tool-name'
 import { missingScheduledConnectors } from '../domain/scheduled-connector-intent'
 import { ScheduledConnectorError } from '../domain/connectors'
 import { ScheduledFailureEvidence, scheduledExternalWorkTool } from '../domain/scheduled-failure-evidence'
@@ -102,7 +103,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
     if (run.input.permissions.preset === 'full-local' && !fullFileAccess) throw new ScheduledPathDeniedError()
     if (run.input.mode === 'empty-text') throw new AppError('INVALID_STATE', { message: retiredScheduledExecutionMessage })
     if (run.input.actions?.length) throw new AppError('INVALID_STATE', { message: '旧版附加发送已停用，请把收件人和正文写入工作目标后重新启用。' })
-    const completionIssue = scheduledCompletionContractIssue(run.plan, run.connectorCatalog)
+    const completionIssue = scheduledCompletionContractIssue(run.plan, run.connectorCatalog, run.input)
     if (completionIssue) throw new AppError('INVALID_STATE', { message: completionIssue })
     if (missingScheduledImageContract(run.input.goal, run.plan)) throw new ScheduledImageContractError()
     const general = run.input.mode === 'general'
@@ -169,7 +170,11 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
       ? '\n【日志回复】查阅群成员和本轮日志列表，使用真实通讯录 ID 映射全部日志作者，逐条读取组内日志内容，再按已核实的 openDingTalkId 单独回复有内容的成员。发送返回 openTaskId 后调用 chat message query-send-status --open-task-id 核实 SUCCESS，未确认时只查状态，不重复发送。'
       : ''
     const context = `\n【本次执行上下文】\n原计划时间（UTC）：${new Date(run.scheduledAt).toISOString()}\n时区：${run.input.timezone}\n原计划当地时间：${localTime.format(run.scheduledAt)}\n本次启动基准（UTC）：${new Date(startedAt).toISOString()}\n${dateRule}用户明确指定的固定数据日期或实际启动时间口径不变。${dataContext}${externalContext}缺少必要输入时明确报告，不编造，不重复已完成操作。${publicationContext}`
-    const executionContext = context + queryContext + replyContext
+    const mcpRequirements = run.plan.completionRequirements?.filter(item => isScheduledCustomMcpTool(item.tool)) ?? []
+    const mcpContext = mcpRequirements.length ? '\n【本次自定义 MCP 工作】使用实际目录中的工具，按以下参数和目标执行。' +
+      '目录尚未注册工具时先使用对应连接器的 discover，再用其 call。动态目标取本轮查询的指定字段。\n' +
+      JSON.stringify(mcpRequirements) : ''
+    const executionContext = context + queryContext + replyContext + mcpContext
     const workNodes = resolveScheduledDeliveryNodes(arrangement
       ? (template?.nodes ?? arrangement.nodes).map(node => ({ ...structuredClone(node), skillIds: [], instruction: node.instruction + executionContext,
         mediaRequirements: arrangementNodeWorkContractSchema.shape.mediaRequirements.parse(node.mediaRequirements) }))
@@ -317,7 +322,7 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
           timelineEvidence.push(...scheduledAttachmentEvidence(projected, task.id))
         }
       }
-      const contractIssue = scheduledCompletionContractIssue(fresh.plan, fresh.connectorCatalog)
+      const contractIssue = scheduledCompletionContractIssue(fresh.plan, fresh.connectorCatalog, fresh.input)
       const completion = contractIssue ? scheduledOutcomeMissing(contractIssue)
         : requirements?.length ? scheduledCompletionIssue({ ...fresh, plan: { ...fresh.plan, completionRequirements: requirements } },
         execution, timelineEvidence) : undefined

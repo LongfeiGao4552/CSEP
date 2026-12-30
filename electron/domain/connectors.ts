@@ -18,12 +18,13 @@ export const YUTONG_READ_ONLY_TOOLS = [
   'callBusinessApi', 'queryDepartments', 'queryOpenData',
 ] as const
 
-export type ScheduledConnectorFailure = 'unavailable' | 'authorization-changed' | 'cancelled'
+export type ScheduledConnectorFailure = 'unavailable' | 'authorization-changed' | 'cancelled' | 'authentication-required'
 export const SCHEDULED_CONNECTOR_PREPARE_MS = 5_000
 export class ScheduledConnectorError extends ConnectorInputError {
   constructor(readonly reason: ScheduledConnectorFailure) {
     super({ unavailable: '连接器暂时不可用，本次未执行，可稍后重试。',
       'authorization-changed': '连接器账号、授权或配置版本已变化，版本不匹配或缺少可信快照；本次未执行，请重新确认定时任务。',
+      'authentication-required': '连接器凭据已失效或账号无权访问，请在连接器设置中重新授权。',
       cancelled: '本次定时任务已停止，未调用连接器。' }[reason])
   }
 }
@@ -46,10 +47,11 @@ export interface ConnectorStdioServer {
 
 export interface ConnectorBinding {
   revision: string
-  servers: readonly { name: string; transport: { type: 'streamable-http'; url: string }; enabledTools: string[] }[]
+  servers: readonly { name: string; transport: { type: 'streamable-http'; url: string }; enabledTools: string[]; timeoutMs?: number; redactUrlPath?: true }[]
   remoteReadOnlyTools?: Readonly<Record<string, readonly string[]>>
+  customMcp?: { assertCurrent(): Promise<void> }
   /** Recheck authorization-time contracts before using dynamically granted read-only behavior. */
-  verifyRemoteTool?: Readonly<Record<string, (tool: { name: string; inputSchema: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }) => boolean>>
+  verifyRemoteTool?: Readonly<Record<string, (tool: { name: string; inputSchema: unknown; outputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }) => boolean>>
   isAuthorizationCurrent?(): boolean
   /** Host-defined translations of service-specific business errors in MCP results. */
   remoteToolErrors?: Readonly<Record<string, (result: unknown) => string | undefined>>
@@ -62,6 +64,27 @@ export interface ConnectorBinding {
     assertCurrent(): Promise<void>
     directory(signal: AbortSignal): Promise<import('../../src/shared/scheduled-tasks').ScheduledConnectorTool[]>
   }
+}
+
+export type ScheduledCustomMcpTool = Omit<import('../../src/shared/scheduled-tasks').ScheduledConnectorTool, 'connectorId' | 'kind' | 'commandKind'> & {
+  connectorId: `custom-${string}`
+  kind: 'mcp'
+  serverName: string
+  originalToolName: string
+  outputSchema?: Record<string, unknown>
+}
+
+export interface ScheduledCustomMcpSource {
+  id: ScheduledCustomMcpTool['connectorId']
+  label: string
+  revision: string
+  tools?: ScheduledCustomMcpTool[]
+  directory(signal: AbortSignal): Promise<ScheduledCustomMcpTool[]>
+  binding(signal: AbortSignal): Promise<ConnectorBinding>
+}
+
+export type ScheduledRuntimeConnectorCatalog = import('../../src/shared/scheduled-tasks').ScheduledConnectorCatalog & {
+  customMcp?: readonly ScheduledCustomMcpSource[]
 }
 export interface ConnectorCatalogSnapshot {
   revision: string | null
@@ -96,6 +119,7 @@ export interface ScheduledExternalOperation {
   /** A successful remote response can prove a matching planned query while retaining submission tracking. */
   recordSuccessfulQuery?: true
   action?: string
+  mcp?: { label: string; arguments: Record<string, unknown> }
   wechatItem?: import('./scheduled-wechat-delivery').ScheduledWechatItem
   // Set only by an adapter that has verified both the destination and the actual payload.
   replayIdentity?: readonly string[]
@@ -115,13 +139,14 @@ export interface ScheduledToolExecution {
   recordBlocked?(tool: string, reason: NonNullable<import('../../src/shared/scheduled-tasks').ScheduledOperation['reason']>, browserHttpStatus?: number): Promise<void>
   issue(workCompleted?: boolean): Promise<import('../../src/shared/scheduled-tasks').ScheduledIssue | undefined>
   submit(tool: string, operation: ScheduledExternalOperation, signal: AbortSignal | undefined,
-    invoke: () => Promise<ConnectorCommandResult>): Promise<ConnectorCommandResult>
+    invoke: (idempotencyKey?: string) => Promise<ConnectorCommandResult>): Promise<ConnectorCommandResult>
 }
 export type BindScheduledTools = (scope: TaskOwnerScope, origin: import('../../src/shared/scheduled-tasks').ScheduledOrigin,
   taskId: string, planHash: string) => ScheduledToolExecution
 export type ConnectorCommandDecision = { kind: 'read' } | { kind: 'approval'; summary: ToolApprovalSummary }
 export interface ConnectorCommandResult {
   text: string; isError: boolean; executionUncertain?: true; notExecuted?: true
+  structuredContent?: unknown
   failureMessage?: string
   connectorFailure?: ScheduledConnectorFailure
   cloudDocument?: import('../../src/shared/cloud-document-result').CloudDocumentResult

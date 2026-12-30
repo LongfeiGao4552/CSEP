@@ -157,6 +157,10 @@ export const scheduledOperationSchema = z.object({
   replayKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   wechatItem: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   dingTalkAction: scheduledDingTalkActionSchema.optional(),
+  mcpLabel: z.string().min(1).max(256).optional(),
+  mcpRequirementId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u).optional(),
+  mcpTargetHash: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  mcpQueryId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u).optional(),
   status: z.enum(['submitting', 'succeeded', 'failed', 'unknown', 'not-executed']),
   target: z.string().max(256).regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u).optional(),
   receipt: z.string().max(256).optional(),
@@ -310,14 +314,21 @@ export const scheduledAssessmentItemsSchema = z.array(z.discriminatedUnion('kind
 ])).min(1).max(16).optional().catch(undefined)
 export type ScheduledAssessmentItem = NonNullable<z.infer<typeof scheduledAssessmentItemsSchema>>[number]
 const outcomeId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u)
-const outcomeTool = z.string().regex(/^[a-zA-Z0-9_]{1,120}$/u)
+const outcomeTool = z.string().regex(/^(?:[a-zA-Z0-9_]{1,120}|mcp__u[a-f0-9]{18}__[a-zA-Z0-9_-]{1,39})$/u)
+const mcpArguments = z.record(z.string(), z.json()).refine(value => JSON.stringify(value).length <= 16_384)
+const mcpPath = z.array(z.string().min(1).max(128)).min(1).max(16)
+const mcpScalar = z.union([z.string().max(256), z.number().finite(), z.boolean(), z.null()])
 export const scheduledCompletionRequirementsSchema = z.array(z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('query'), id: outcomeId, tool: outcomeTool, action: assessmentText.optional(),
     args: z.array(z.string().max(64000)).min(1).max(128).optional(),
     relativeDay: z.number().int().min(-366).max(0).optional(),
+    mcpArguments: mcpArguments.optional(),
     metrics: scheduledMetricFieldsSchema.optional(),
   }).strict(),
   z.object({ kind: z.literal('action'), id: outcomeId, tool: outcomeTool, action: assessmentText, target: assessmentText,
+    mcpArguments: mcpArguments.optional(),
+    mcpTarget: z.object({ inputPath: mcpPath, from: z.object({ queryId: outcomeId, path: mcpPath }).strict().optional() }).strict().optional(),
+    mcpConfirmation: z.object({ path: mcpPath, equals: mcpScalar }).strict().optional(),
     attachment: z.object({ nodeId: outcomeId.optional(), deliverableId: outcomeId }).strict().optional(),
     when: z.object({ queryId: outcomeId, path: z.array(z.string().min(1).max(128)).max(16),
       operator: z.enum(['eq', 'ne', 'lt', 'lte', 'gt', 'gte']), value: z.union([z.string().max(256), z.number().finite(), z.boolean(), z.null()]),
@@ -329,11 +340,16 @@ export const scheduledCompletionRequirementsSchema = z.array(z.discriminatedUnio
   for (const item of items) if (item.kind === 'action' && item.when && !items.some(query => query.kind === 'query' && query.id === item.when!.queryId)) {
     context.addIssue({ code: 'custom', message: '条件操作必须引用本计划的查询。' })
   }
+  for (const item of items) if (item.kind === 'action' && item.mcpTarget?.from && !items.some(query =>
+    query.kind === 'query' && query.id === item.mcpTarget!.from!.queryId)) {
+    context.addIssue({ code: 'custom', message: '动态 MCP 目标必须引用本计划的查询。' })
+  }
 })
 export type ScheduledCompletionRequirement = z.infer<typeof scheduledCompletionRequirementsSchema>[number]
 export const scheduledQueryEvidenceSchema = z.array(z.object({
   id: outcomeId, key: z.string().regex(/^[a-f0-9]{64}$/u),
   conditions: z.array(z.object({ actionId: outcomeId, met: z.boolean() }).strict()).max(32),
+  mcpTargets: z.array(z.object({ actionId: outcomeId, valueHash: sourceHash }).strict()).max(32).optional(),
   groupMembers: z.array(z.string().min(1).max(256)).max(10000).optional(),
   reportAuthors: z.array(z.object({ reportId: z.string().min(1).max(256), staffId: z.string().min(1).max(256), createTime: z.number().int() }).strict()).max(10000).optional(),
   identities: z.array(z.object({ staffId: z.string().min(1).max(256), openId: z.string().min(1).max(256) }).strict()).max(10000).optional(),
