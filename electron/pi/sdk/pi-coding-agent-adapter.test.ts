@@ -770,7 +770,7 @@ it('calls enabled custom MCP tools without per-call approval and blocks revoked 
     const authorization = { Authorization: `Bearer ${token}` }
 
     await assert.rejects(service.manage({ action: 'save', json: document('http://example.com/mcp') }), /远程服务使用 HTTPS/)
-    await assert.rejects(service.manage({ action: 'save', json: document(`${origin}/mcp`) }), /无法获取 MCP 工具/)
+    await assert.rejects(service.manage({ action: 'save', json: document(`${origin}/mcp`) }), /要求认证/)
     assert.deepEqual(await service.manage({ action: 'list' }), [])
     const saved = await service.manage({ action: 'save', json: document(`${origin}/mcp`, authorization) })
     const [record] = saved
@@ -1393,6 +1393,65 @@ describe('conversation attachments through the real Pi SDK', () => {
     assert.equal(result.readOnlyPath, `@attachment/${file.attachmentId}`)
     assert.match(result.text, /\[\[SEP_PHONE_[a-f0-9_]+\]\].*ORDER-001/su)
     assert.equal(file.extractedText, body)
+  })
+
+  it('masks document and source attachments on the actual wire without removing the PDF page image', async () => {
+    const { createAttachmentAliasRegistry, createConversationAttachmentPrivacy, prepareConversationAttachments } = await import('../../runtime/conversation-attachments')
+    const { documentMediaType } = await import('../../../src/shared/document-formats')
+    const dir = await mkdtemp(join(tmpdir(), 'sep-document-privacy-'))
+    const uninstall = installClientPrivacy(dir, () => {})
+    try {
+      await setClientPrivacySettings({ enabled: true, nerEnabled: false, types: ['phone'] })
+      const fixtures = {
+        pdf: '手机号：13900001234\n订单号：ORDER-001',
+        doc: '手机号：13900001234\n订单号：ORDER-001',
+        docx: '手机号：13900001234\n订单号：ORDER-001',
+        pptx: 'ppt/slides/slide1.xml\n手机号：13900001234\n订单号：ORDER-001',
+        html: '<p>手机号：13900001234</p><p>ORDER-001</p>',
+        ts: 'const phone = "13900001234"; const orderId = "ORDER-001";',
+        yaml: 'phone: "13900001234"\norderId: ORDER-001',
+        xml: '<row><phone>13900001234</phone><orderId>ORDER-001</orderId></row>',
+        json: '{ "phone": "13900001234", "orderId": "ORDER-001" }',
+        md: '| 手机号 | 订单号 |\n| --- | --- |\n| 13900001234 | ORDER-001 |',
+        sql: "INSERT INTO fixture (phone, order_id) VALUES ('13900001234', 'ORDER-001');",
+      }
+      for (const [ext, body] of Object.entries(fixtures)) {
+        const file = { attachmentId: `file-${ext}`, sha256: 'a'.repeat(64), displayName: `notes.${ext}`,
+          mediaType: documentMediaType(ext)!, byteLength: Buffer.byteLength(body), extractionStatus: 'ready', extractedText: body,
+          readPath: `/local/notes.${ext}` }
+        const aliases = createAttachmentAliasRegistry()
+        const privacy = createConversationAttachmentPrivacy(new AbortController().signal, undefined, undefined, aliases)
+        const { reader } = await prepareConversationAttachments({ current: [file], messages: [], taskId: 'fixture',
+          scope: { memberId: 'member', enterpriseId: 'enterprise' }, canRead: () => true, assertActive: s => s?.throwIfAborted(), allowsImages: true, privacy,
+          store: { describeTaskInputs: async () => [], resolvePlannerMaterials: async () => [],
+            resolveTaskInputs: async () => ({ attachments: [file], images: [], digest: '' }),
+            renderTaskPdfPage: async () => ({ page: 1, pageCount: 1, width: 1, height: 1, text: body,
+              textTruncated: false, bytes: Buffer.from('aW1hZ2UtZGF0YQ==', 'base64') }) } })
+        const context = await privacy.inlineContext([file])
+        const read = { name: 'conversation_attachment', input: { operation: 'read', attachmentId: file.attachmentId } }
+        const calls = ext === 'pdf' ? [read, { name: read.name, input: { operation: 'pdf_view_page', attachmentId: file.attachmentId, page: 1 } }] : [read]
+        const { bodies } = await mediaSession({ conversationAttachments: reader, conversationAttachmentAliasLookup: aliases.lookup,
+          mediaTools: undefined, vision: true }, calls, undefined, undefined, undefined, false, '请查看附件。', context)
+        assert.equal(bodies.length, calls.length + 1)
+        const alias = /\[\[SEP_PHONE_[a-f0-9_]+\]\]/u.exec(context)?.[0]
+        assert.ok(alias)
+        assert.equal(aliases.lookup(alias), '13900001234')
+        for (const request of bodies) {
+          const wire = JSON.stringify(request)
+          assert.doesNotMatch(wire, /13900001234/u)
+          assert.ok(wire.includes(alias))
+          assert.match(wire, /ORDER-001/u)
+        }
+        for (const request of bodies.slice(1)) {
+          const response = request.messages.filter(message => message.role === 'tool').at(-1)!
+          const result = Array.isArray(response.content)
+            ? (response.content as Array<{ type?: string; text?: string }>).find(part => part.type === 'input_text' || part.type === 'text')?.text : response.content
+          assert.equal(JSON.parse(messageText(result)).text, body.replace('13900001234', alias))
+        }
+        if (ext === 'pdf') assert.match(JSON.stringify(bodies.at(-1)), /aW1hZ2UtZGF0YQ==/u)
+        assert.equal(file.extractedText, body)
+      }
+    } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
   })
 
   it('advertises only the scoped reader and returns the selected document to the model', async () => {

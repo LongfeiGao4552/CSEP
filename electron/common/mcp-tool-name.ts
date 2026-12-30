@@ -6,6 +6,14 @@ export function scheduledMcpServerName(connectorId: ConnectorId, serverName: str
   return `c${digest}`
 }
 
+export function scheduledCustomMcpNamespace(serviceId: string): string {
+  return 'u' + createHash('sha256').update(serviceId).digest('hex').slice(0, 18)
+}
+
+export function isScheduledCustomMcpTool(name: string): boolean {
+  return /^mcp__u[a-f0-9]{18}__[a-zA-Z0-9_-]+$/u.test(name)
+}
+
 export function mcpToolName(serverName: string, originalName: string): string {
   const prefix = `mcp__${serverName}__`
   const available = 64 - prefix.length

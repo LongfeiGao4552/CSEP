@@ -50,6 +50,27 @@ const scheduledTableReads: readonly ReadCommand[] = [
   ['aitable record stats', [...tableScope, '--stats'], [...recordStatsFlags, '--keyword', '--search-field-ids']],
   ['aitable record group-stats', [...tableScope, '--stats'], [...recordStatsFlags, '--group']],
 ]
+// DWS 1.0.68 exposes both report shortcuts and the native leaf commands.
+// Validate the exact flags before treating them as reads in an unattended run.
+const scheduledBusinessReads: readonly ReadCommand[] = [
+  ['chat search', ['--query'], ['--cursor', '--limit'], ['--exclude-muted']],
+  ['chat +chat-members-list', [], ['--group', '--chat-query', '--conversation-id', '--cursor', '--member-types', '--page-delay', '--page-limit'], ['--single-page']],
+  ['chat +chat-members-get', ['--id', '--users']],
+  ['chat +messages-query-send-status', ['--open-task-id']],
+  ['chat message query-send-status', ['--open-task-id']],
+  ['report +inbox-list', ['--start', '--end'], ['--cursor', '--size', '--sender-user-ids']],
+  ['report inbox list', ['--start', '--end'], ['--cursor', '--size', '--sender-user-ids']],
+  ['report +outbox-list', [], ['--start', '--end', '--cursor', '--size', '--template-name', '--modified-start', '--modified-end']],
+  ['report outbox list', [], ['--start', '--end', '--cursor', '--size', '--template-name', '--modified-start', '--modified-end']],
+  ['report entry get', ['--report-id']], ['report entry stats', ['--report-id']],
+  ['report +report-latest', [], ['--keyword', '--start', '--end']], ['report +template-search', ['--query']],
+  ['report template list', []], ['report template get', ['--name']],
+  ['contact dept list-children', ['--dept']], ['contact dept list-members', ['--depts']],
+  ['calendar event list', [], ['--start', '--end', '--calendar-id', '--cursor', '--limit']],
+  ['calendar book list', []], ['calendar book get', ['--id']],
+  ['todo task list', [], ['--page', '--size', '--status', '--plan-finish-date-end', '--plan-finish-date-start', '--priority', '--role-types'], ['--query-all']],
+  ['todo comment list', ['--task-id'], ['--page', '--size']],
+]
 const psqlAliases: Readonly<Record<string, string>> = { '-d': '--database', '-c': '--command', '-t': '--table', '-l': '--list', '-x': '--expanded' }
 
 function readFlags(args: string[], required: readonly string[], optional: readonly string[] = [], switches: readonly string[] = [], aliases?: Readonly<Record<string, string>>): Map<string, string> | undefined {
@@ -70,20 +91,51 @@ function readFlags(args: string[], required: readonly string[], optional: readon
   if (required.every(key => fields.has(key))) return fields
 }
 
-export function isScheduledDingTalkReadOnly(input: string[]): boolean {
+export function scheduledDingTalkQueryAction(input: string[]): string | undefined {
   let args: string[]
-  try { args = validateDingTalkArgs(input).slice(0, -3) } catch { return false }
-  if (args[0] !== 'aitable') return false
-  if (args[1] === 'psql') {
+  try { args = validateDingTalkArgs(input).slice(0, -3) } catch { return undefined }
+  if (args[0] === 'aitable' && args[1] === 'psql') {
     const fields = readFlags(args.slice(2), ['--database'], ['--command', '--table', '--limit', '--timeout'], ['--list', '--expanded', '--all-properties'], psqlAliases)
-    if (!fields || ['--command', '--table', '--list'].filter(flag => fields.has(flag)).length !== 1) return false
+    if (!fields || ['--command', '--table', '--list'].filter(flag => fields.has(flag)).length !== 1) return undefined
     // DWS psql accepts only read queries; keep this allowlist to documented SELECT usage.
-    return !fields.has('--command') || /^\s*SELECT\b/i.test(fields.get('--command')!)
+    return !fields.has('--command') || /^\s*SELECT\b/i.test(fields.get('--command')!) ? 'aitable psql' : undefined
   }
-  return scheduledTableReads.some(([path, required, optional, switches]) => {
+  const matched = [...readCommands, ...scheduledTableReads, ...scheduledBusinessReads].find(([path, required, optional, switches]) => {
     const parts = path.split(' ')
     return parts.every((part, index) => args[index] === part) && !!readFlags(args.slice(parts.length), required, optional, switches)
   })
+  return matched?.[0]
+}
+
+export function isScheduledDingTalkReadOnly(input: string[]): boolean {
+  return scheduledDingTalkQueryAction(input) !== undefined
+}
+
+/** A partial page or a successful transport carrying an unsuccessful business result is not evidence. */
+export function scheduledDingTalkQueryComplete(input: string[], result: ConnectorCommandResult): boolean {
+  let payload: unknown
+  try { payload = JSON.parse(result.text) } catch { return false }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false
+  const value = payload as Record<string, unknown>
+  const data = value.data as Record<string, unknown> | undefined
+  const nested = value.result as Record<string, unknown> | undefined
+  if (value.ok === false || value.success === false || value.complete === false || value.partial === true || value.hasMore === true ||
+      data?.complete === false || data?.hasMore === true || data?.partial === true ||
+      nested?.hasMore === true || nested?.partial === true || nested?.success === false) return false
+  const action = scheduledDingTalkQueryAction(input)
+  const args = validateDingTalkArgs(input)
+  const cursor = args.findIndex(arg => arg === '--cursor' || arg.startsWith('--cursor='))
+  const firstPage = cursor < 0 || (args[cursor] === '--cursor' ? args[cursor + 1] === '0' : args[cursor] === '--cursor=0')
+  if (action === 'report +inbox-list' || action === 'report +outbox-list') {
+    const meta = value.meta as { pagination?: { endpoint_exhausted?: boolean } } | undefined
+    return firstPage && value.ok === true && data?.complete === true && meta?.pagination?.endpoint_exhausted === true && Array.isArray(data.reports)
+  }
+  if (action === 'chat +chat-members-list') return firstPage && value.complete === true && value.partial === false &&
+    value.hasMore === false && Array.isArray(value.users)
+  if (action === 'report inbox list' || action === 'report outbox list') {
+    return firstPage && value.success === true && value.hasMore === false && Array.isArray(value.result)
+  }
+  return true
 }
 
 export function evaluateDingTalkCommand(input: string[]): ConnectorCommandDecision | undefined {
@@ -131,6 +183,10 @@ export function matchDingTalkMessageSend(args: string[]): { group?: string; pers
 function scheduledDingTalkReplayIdentity(input: string[], bindingRevision: string): string[] | undefined {
   let args: string[]
   try { args = validateDingTalkArgs(input).slice(0, -3) } catch { return undefined }
+  if (args[0] === 'chat' && args[1] === 'message' && args[2] === 'send') {
+    const fields = readFlags(args.slice(3), ['--open-dingtalk-id', '--content'], ['--idempotency-key'])
+    if (fields) return [bindingRevision, 'chat +messages-send', 'person', fields.get('--open-dingtalk-id')!, fields.get('--content')!]
+  }
   if (args[0] !== 'chat' || args[1] !== '+messages-send') return
   const fields = readFlags(args.slice(2), ['--text'], ['--identity', '--msg-type', '--group', '--open-dingtalk-id'], ['--wait-delivery'],
     { '--as': '--identity', '--chat-id': '--group' })
@@ -161,7 +217,7 @@ export function describeScheduledDingTalkOperation(args: string[], bindingRevisi
     return { identity: ['message', targetType, target, body], target, occurrenceScoped: true, ...description }
   }
   const replayIdentity = bindingRevision ? scheduledDingTalkReplayIdentity(args, bindingRevision) : undefined
-  let target = replayIdentity?.[3]
+  let target = replayIdentity?.[3] ?? matchDingTalkMessageSend(args)?.person ?? matchDingTalkMessageSend(args)?.group
   if (dingTalkAction === 'aitable record update' || dingTalkAction === 'aitable record create' || dingTalkAction === 'aitable record delete') {
     const flags = args.slice(3)
     const id = (name: string) => {
@@ -172,7 +228,7 @@ export function describeScheduledDingTalkOperation(args: string[], bindingRevisi
     if (base && table) target = `${base}/${table}`
   }
   return { identity: ['command', args], ...description, ...(target ? { target } : {}),
-    ...(dingTalkAction === 'chat +messages-send' ? { occurrenceScoped: true as const } : {}), ...(replayIdentity ? { replayIdentity } : {}) }
+    ...(dingTalkAction === 'chat +messages-send' || dingTalkAction === 'chat message send' ? { occurrenceScoped: true as const } : {}), ...(replayIdentity ? { replayIdentity } : {}) }
 }
 
 export function dingTalkFailureReason(text: string): ConnectorCommandResult['scheduledReason'] {

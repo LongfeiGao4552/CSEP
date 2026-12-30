@@ -262,12 +262,11 @@ export class ScriptJobManager {
     if (!this.accepting || this.draining) return
     this.draining = true
     try {
-      const active = Array.from(this.entries.values()).filter(entry => entry.snapshot.state === 'unknown' ||
-        entry.request && entry.snapshot.state !== 'queued')
+      let activeCount = Array.from(this.entries.values()).filter(entry => entry.request && entry.snapshot.state !== 'queued').length
       for (const entry of this.entries.values()) {
-        if (active.length >= 5) break
-        if (!entry.ready || entry.snapshot.state !== 'queued' || active.filter(other => this.owns(other, entry.snapshot)).length >= 2) continue
-        active.push(entry)
+        if (activeCount >= 5) break
+        if (!entry.ready || entry.snapshot.state !== 'queued') continue
+        activeCount++
         const starting = this.update(entry, { state: 'starting' })
         if (starting) void starting.then(() => this.execute(entry), () => this.finish(entry,
           entry.controller.signal.aborted ? 'cancelled' : 'failed'))

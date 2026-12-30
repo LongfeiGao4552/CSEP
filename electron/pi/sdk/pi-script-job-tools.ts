@@ -3,13 +3,17 @@ import { Type } from 'typebox'
 import { z } from 'zod'
 import type { ScriptJobSnapshot } from '../../runtime/script-job-manager'
 import type { ScriptJobWork } from '../../runtime/scoped-script-jobs'
+import { scriptCallOutcome } from './pi-python-tool'
 
 export const scriptJobToolNames: ReadonlySet<string> = new Set(['job_list', 'job_output', 'job_kill'])
 
 function jobView(job: ScriptJobSnapshot, output = false) {
   const { jobId, engine, purpose, state, background, timeoutMs, createdAt, startedAt, endedAt, execution, delivery, continuation, recordingFailed } = job
+  const outcome = output && endedAt !== undefined && state !== 'unknown' && (execution || delivery)
+    ? scriptCallOutcome(execution, delivery?.result) : undefined
   return { jobId, engine, purpose, status: state, mode: background ? 'background' : 'foreground', timeoutMs,
     createdAt, startedAt, endedAt, continuation, recordingFailed, ...(output && execution && { execution }),
+    ...(outcome && { outcome }),
     ...(output && delivery && { export: delivery.result, ...(delivery.receipt && { exportReceipt: delivery.receipt }) }) }
 }
 
@@ -21,7 +25,7 @@ export function scriptJobTools(defineTool: PiDefineTool, jobs: ScriptJobWork) {
   return [defineTool({ name: 'job_list', label: '查询脚本任务', description: 'List existing script jobs in this conversation without waiting or starting a new job.',
     parameters: Type.Object({}, { additionalProperties: false }),
     async execute(_id, _params, signal) { signal?.throwIfAborted(); return response(jobs.list().map(job => jobView(job))) },
-  }), defineTool({ name: 'job_output', label: '读取脚本结果', description: 'Read an existing script job and its bounded output. Do not poll or rerun a job whose outcome is unverified.',
+  }), defineTool({ name: 'job_output', label: '读取脚本结果', description: 'Read an existing script job and its bounded output. Use outcome when present to report execution and delivery. Do not poll or rerun a job whose outcome is unverified.',
     parameters: jobParameters,
     async execute(_id, params, signal) {
       signal?.throwIfAborted()

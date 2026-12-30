@@ -11,6 +11,7 @@ import { KdocsApi, KdocsApiError, kdocsIdentitySchema, kdocsPublicResult } from 
 import { kdocsCreatedDocument, kdocsRequest, kdocsSchema } from './kdocs-command'
 import { redactModelTraceText } from '../common/redact'
 import { ConnectorSuccessPage } from './connector-success-page'
+import { connectorQueryResultComplete } from './connector-command'
 
 const recordSchema = z.object({ revision: z.uuid(), connectedAt: z.number(), identity: kdocsIdentitySchema })
 const log = logger.child('kdocs-workspace')
@@ -160,6 +161,13 @@ export class KdocsWorkspaceRuntime implements ConnectorRuntimePort {
     const valid = (): boolean => !signal.aborted && epoch === this.epoch && this.current(scope) && this.versions.get(key(scope)) === record.revision && !this.attempts.has(key(scope))
     const command: ConnectorCommandBinding = {
       ...commandDefinition,
+      isScheduledReadOnly: args => {
+        try { return !kdocsRequest(args).mutating } catch { return false }
+      },
+      scheduledQueryAction: args => {
+        try { const request = kdocsRequest(args); return request.mutating ? undefined : request.method } catch { return undefined }
+      },
+      scheduledQueryComplete: (_args, result) => connectorQueryResultComplete(result),
       reference: async path => { if (path !== 'kdocs/SKILL.md') throw new ConnectorInputError('请读取 kdocs/SKILL.md。'); return reference },
       schema: async path => ({ text: kdocsSchema(path), isError: false }),
       execute: async (args, _workspace, source): Promise<ConnectorCommandResult> => {

@@ -6,11 +6,12 @@ import { connectorStorageMessage } from '../errors/connector-storage-error'
 import type { TaskOwnerScope } from '../data/scope-path'
 import type { ConnectorBinding, ConnectorCommandResult, ConnectorRuntimePort, ConnectorFileReader, ConnectorWorkspaceOutput } from '../domain/connectors'
 import { ConnectorInputError } from '../domain/connectors'
-import { runWecom, validateWecomArgs, wecomAuthorizationUrl, wecomSchemaArgs, wecomExecutionMethod, WECOM_GROUP_SEND, wecomGroupSendInput, wecomGroupSendSchema, type WecomRunner } from './wecom-command'
+import { runWecom, validateWecomArgs, wecomAuthorizationUrl, wecomSchemaArgs, wecomExecutionMethod, scheduledWecomQueryAction, WECOM_GROUP_SEND, wecomGroupSendInput, wecomGroupSendSchema, type WecomRunner } from './wecom-command'
 import { prepareWecomFiles, publishWecomFiles } from './wecom-methods'
 import type { WecomRecord } from '../data/wecom-workspace-store'
 import type { WecomChannelPort } from '../domain/wecom-channel'
 import { WecomSuccessPage } from './wecom-success-page'
+import { connectorQueryResultComplete } from './connector-command'
 
 const key = (scope: TaskOwnerScope): string => JSON.stringify([scope.enterpriseId, scope.memberId])
 const frozenMethods = new Set(['message.send', 'message.aibot.send', 'mail.send'])
@@ -306,6 +307,9 @@ export class WecomWorkspaceRuntime implements ConnectorRuntimePort {
       }
       return invoke(wecomSchemaArgs(path), source)
     },
+    isScheduledReadOnly: args => scheduledWecomQueryAction(args) !== undefined,
+    scheduledQueryAction: scheduledWecomQueryAction,
+    scheduledQueryComplete: (_args, result) => connectorQueryResultComplete(result),
     scheduledOperation: input => {
       try { return { identity: ['command', 'wecom', validateWecomArgs(input)] } }
       catch { return undefined }

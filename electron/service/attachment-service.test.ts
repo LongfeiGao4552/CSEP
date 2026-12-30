@@ -466,6 +466,192 @@ test('conversation text attachments share a protected copy and never fall back t
   assert.equal(await readFile(source, 'utf8'), raw)
 })
 
+test('Word and PDF keep rule hits when NER is unavailable and silently fall back if the copy cannot be prepared', async () => {
+  const { PDFDocument } = await import('pdf-lib')
+  const { documentMediaType } = await import('../../src/shared/document-formats')
+  const raw = 'Mobile: 13900001234'
+  const pdf = await PDFDocument.create()
+  pdf.addPage().drawText(raw)
+  pdf.addPage().drawRectangle({ x: 20, y: 20, width: 30, height: 30 })
+  const docx = zipSync({ 'word/document.xml': strToU8(`<w:document xmlns:w="urn:word"><w:body><w:p><w:r><w:t>${raw}</w:t></w:r></w:p></w:body></w:document>`) })
+  const signal = new AbortController().signal
+  const settings = async () => ({ enabled: true, nerEnabled: true, types: ['phone'] as 'phone'[] })
+  for (const [ext, bytes] of [['pdf', await pdf.save()], ['docx', docx], ['doc', undefined]] as const) {
+    const mediaType = documentMediaType(ext)!
+    const extraction = bytes ? await extractAttachment(mediaType, bytes) : { status: 'ready', text: raw, warnings: [] }
+    assert.match(extraction.text, /13900001234/u)
+    if (ext === 'pdf') assert.equal(extraction.status, 'partial')
+    const item = { attachmentId: ext, sha256: 'a'.repeat(64), displayName: `notes.${ext}`, mediaType,
+      byteLength: bytes?.length ?? 30, extractionStatus: extraction.status, extractedText: extraction.text, extractionWarnings: extraction.warnings }
+    const reports: unknown[] = []
+    const rules = createConversationAttachmentPrivacy(signal, settings,
+      async () => { throw new Error('NER unavailable') }, undefined, status => reports.push(status))
+    const inline = await rules.inlineContext([item])
+    assert.match(inline, /\[\[SEP_PHONE_/u)
+    assert.doesNotMatch(inline, /13900001234|未完整|未发送/u)
+    let loads = 0
+    const unavailable = createConversationAttachmentPrivacy(signal, async () => {
+      if (++loads > 1) throw new Error('privacy settings unavailable')
+      return settings()
+    }, async () => [], undefined, status => reports.push(status))
+    assert.deepEqual(await unavailable.draft(item), { protected: false, text: extraction.text })
+    const fallbackInline = await unavailable.inlineContext([item])
+    assert.ok(fallbackInline.endsWith(extraction.text))
+    assert.doesNotMatch(fallbackInline, /未完整|未发送|\[\[SEP_/u)
+    assert.deepEqual(reports, [])
+    const cancelled = AbortSignal.abort()
+    await assert.rejects(unavailable.draft(item, cancelled), { name: 'AbortError' })
+  }
+})
+
+test('masks source and slide attachments in both conversation paths and supplements safely detected columns', async () => {
+  const { documentMediaType } = await import('../../src/shared/document-formats')
+  const { createAttachmentAliasRegistry } = await import('../runtime/conversation-attachments')
+  const phone = '13900001234', person = '林小禾', unhit = '甲乙'
+  const slide = (body: string) => strToU8(`<p:sld xmlns:p="urn:slide" xmlns:a="urn:text">${body}</p:sld>`)
+  const p = (value: string) => `<a:p><a:r><a:t>${value}</a:t></a:r></a:p>`
+  const row = (...values: string[]) => `<a:tr>${values.map(value => `<a:tc><a:txBody>${p(value)}</a:txBody></a:tc>`).join('')}</a:tr>`
+  const fixtures: Array<[string, string | Uint8Array, boolean]> = [
+    ['html', `<p>手机号：${phone}；联系人：${person}</p><img src="data:image/png;base64,${phone}A=="><script>if (x < y) { const phone = "${phone}"; }</script>`, false],
+    ['html', `<p>手机号：${phone}</p><table><tr><th>经办</th><th>金额</th></tr><tr><td>${person}</td><td>12.50</td></tr><tr><td>${unhit}</td><td>22.00</td></tr></table>`, true],
+    ['css', `/* 联系人：${person} */\n.card:after { content: "手机号：${phone}"; }`, false],
+    ['js', `const phone = '${phone}'; // 联系人：${person}`, false],
+    ['ts', `const contact = { phone: '${phone}', who: '${person}', amount: 12.50 };`, false],
+    ['py', `phone = '${phone}'\n# 联系人：${person}`, false],
+    ['sql', `UPDATE fixture SET phone = '${phone}'; -- 联系人：${person}`, false],
+    ['yaml', `records:\n  - 经办: ${person}\n    phone: '${phone}'\n  - 经办: ${unhit}\n`, true],
+    ['yml', `records:\n  - 经办: ${person}\n    phone: '${phone}'\n  - 经办: ${unhit}\n`, true],
+    ['xml', `<root><row><经办>${person}</经办><phone>${phone}</phone></row><row><经办>${unhit}</经办></row></root>`, true],
+    ['json', `{ "columns": ["经办", "手机号", "金额"], "rows": [["${person}","${phone}",12.50],["${unhit}",null,22.00]] }`, true],
+    ['pptx', zipSync({ 'ppt/slides/slide1.xml': slide(p(`手机号：${phone}`) + `<a:tbl>${row('经办', '金额')}${row(person, '12.50')}${row(unhit, '22.00')}</a:tbl>`) }), true],
+    ['pptx', zipSync({ 'ppt/slides/slide1.xml': slide(p(`手机号：${phone}；联系人：${person}`)) }), false],
+  ]
+  for (const [ext, fixture, table] of fixtures) {
+    const mediaType = documentMediaType(ext)!
+    const bytes = typeof fixture === 'string' ? strToU8(fixture) : fixture
+    const extraction = await extractAttachment(mediaType, bytes)
+    assert.equal(extraction.status, 'ready', ext)
+    const file = { attachmentId: `fixture-${ext}`, sha256: 'a'.repeat(64), displayName: `note.${ext}`,
+      mediaType, byteLength: bytes.length, extractionStatus: extraction.status, extractedText: extraction.text, privacyFields: extraction.privacyFields }
+    const aliases = createAttachmentAliasRegistry()
+    const signal = new AbortController().signal
+    const privacy = createConversationAttachmentPrivacy(signal, async () => ({ enabled: true, nerEnabled: true,
+      types: ['phone', 'person'], columnThreshold: 0.35 }), async text => {
+      const index = text.indexOf(person)
+      return index < 0 ? [] : [[index, index + person.length, 'person']]
+    }, aliases)
+    const inline = await privacy.inlineContext([file])
+    const { reader } = await prepareConversationAttachments({ current: [file], messages: [], taskId: 'fixture', scope: ownerA,
+      canRead: () => true, assertActive: s => s?.throwIfAborted(), allowsImages: true, privacy,
+      store: { describeTaskInputs: async () => [], resolvePlannerMaterials: async () => [],
+        resolveTaskInputs: async () => ({ attachments: [file], images: [], digest: '' }) } })
+    const output = JSON.parse((await reader!.read(file.attachmentId, 0)).text).text as string
+    assert.ok(inline.endsWith(output), ext)
+    const embedded = `data:image/png;base64,${phone}A==`
+    if (extraction.text.includes(embedded)) assert.ok(output.includes(embedded), ext)
+    assert.doesNotMatch(output.replace(embedded, ''), /13900001234|林小禾/u, ext)
+    if (table) assert.ok(!output.includes(unhit), ext)
+    assert.match(output, /\[\[SEP_PHONE_/u, ext)
+    assert.match(output, /\[\[SEP_PERSON_/u, ext)
+    const restored = output.replace(/\[\[SEP_[A-Z_]+_[a-f0-9_]+\]\]/gu, alias => aliases.lookup(alias) ?? alias)
+    if (ext === 'yaml' || ext === 'yml') {
+      // A bare alias starts with brackets, so YAML needs to quote the replaced scalar.
+      assert.equal(restored.replace(/(经办: )"([^"\n]+)"/gu, '$1$2'), extraction.text, ext)
+    } else assert.equal(restored, extraction.text, ext)
+    if (ext === 'json') assert.equal(JSON.parse(output).rows[0][2], 12.5)
+  }
+})
+
+test('masks Markdown and SQL values with field rules even when NER finds nothing', async () => {
+  const { documentMediaType } = await import('../../src/shared/document-formats')
+  const { createAttachmentAliasRegistry } = await import('../runtime/conversation-attachments')
+  const mobile = '13800000001', identity = '330106199001011234'
+  const markdown = `# Fixture\r\n\r\n| **手机号** | 订单号 | 备注 |\r\n| :--- | ---: | --- |\r\n| \`${mobile}\` | ${mobile} | 左\\|右 |\r\n\r\n~~~md\r\n| 手机号 | 订单号 |\r\n| --- | --- |\r\n| 13800000009 | J9 |\r\n~~~\r\n\r\n手机号 | 订单号\r\n--- | ---\r\n13800000003 | J3`
+  const sql = `-- synthetic fixture
+INSERT INTO [customer] (name, phone, id_card, order_id, amount) VALUES
+  ('O''Neil', '${mobile}', '${identity}', '${mobile}', 12.50),
+  ('Example', '13800000002', '330106199001011235', 'ORDER-002', round(22.35, 1));
+UPDATE customer SET phone = '13800000003', order_id = '${mobile}' WHERE customer.id_card = '${identity}';
+SELECT * FROM customer WHERE phone = 13800000004 AND order_id = '${mobile}';
+INSERT INTO audit VALUES ('13800000005', 'unknown columns');`
+  for (const [ext, source] of [['md', markdown], ['sql', sql]] as const) {
+    const mediaType = documentMediaType(ext)!, bytes = strToU8(source)
+    const extraction = await extractAttachment(mediaType, bytes)
+    const item = { attachmentId: ext, sha256: 'c'.repeat(64), displayName: `fixture.${ext}`, mediaType,
+      byteLength: bytes.length, extractionStatus: extraction.status, extractedText: extraction.text }
+    const aliases = createAttachmentAliasRegistry()
+    const privacy = createConversationAttachmentPrivacy(new AbortController().signal, async () => ({ enabled: true,
+      nerEnabled: true, types: ['phone', 'identity'] }), async () => [], aliases)
+    const draft = await privacy.draft(item)
+    assert.ok(draft.protected && draft.text)
+    assert.ok((await privacy.inlineContext([item])).endsWith(draft.text))
+    assert.doesNotMatch(draft.text, /13800000003|33010619900101123[45]/u)
+    if (ext === 'md') {
+      assert.match(draft.text, /`\[\[SEP_PHONE_[a-f0-9_]+\]\]` \| 13800000001 \| 左\\\|右/u)
+      assert.match(draft.text, /13800000009 \| J9/u)
+    } else {
+      assert.match(draft.text, /'O''Neil', '\[\[SEP_PHONE_.*', '\[\[SEP_IDENTITY_.*', '13800000001', 12\.50/u)
+      assert.match(draft.text, /WHERE phone = '\[\[SEP_PHONE_[a-f0-9_]+\]\]' AND order_id = '13800000001'/u)
+      assert.match(draft.text, /round\(22\.35, 1\)|13800000005/u)
+    }
+    const normalized = ext === 'sql' ? draft.text.replace(/WHERE phone = '(\[\[SEP_PHONE_[a-f0-9_]+\]\])'/u, 'WHERE phone = $1') : draft.text
+    assert.equal(normalized.replace(/\[\[SEP_[A-Z_]+_[a-f0-9_]+\]\]/gu, alias => aliases.lookup(alias) ?? alias), source)
+  }
+})
+
+test('masks aligned PDF table cells reversibly in all text paths while keeping the original page image', async () => {
+  const { PDFDocument, StandardFonts } = await import('pdf-lib')
+  const { renderPdfPage } = await import('../runtime/pdf-page-renderer')
+  const { pdfPageResultSchema } = await import('../domain/pdf-page')
+  const { createAttachmentAliasRegistry } = await import('../runtime/conversation-attachments')
+  const pdf = await PDFDocument.create()
+  const font = await pdf.embedFont(StandardFonts.Helvetica)
+  pdf.addPage().drawText('Cover page', { x: 40, y: 710, font, size: 11 })
+  const page = pdf.addPage()
+  const rows = [['Contact', 'Phone', 'Amount'], ['Alice Example', '13900001234', '0012.50'], ['Bob Example', '13900001235', '22.00']]
+  rows.forEach((row, i) => row.forEach((value, col) => page.drawText(value, { font, size: 11, x: 40 + col * 150, y: 710 - i * 19 })))
+  const bytes = await pdf.save()
+  const mediaType = 'application/pdf'
+  const extraction = await extractAttachment(mediaType, bytes)
+  const pageResult = pdfPageResultSchema.parse(await renderPdfPage(bytes, 2))
+  const file = { attachmentId: 'table-pdf', sha256: 'a'.repeat(64), displayName: 'table.pdf', mediaType, byteLength: bytes.length,
+    extractionStatus: extraction.status, extractedText: extraction.text, privacyFields: extraction.privacyFields }
+  const aliases = createAttachmentAliasRegistry()
+  const undo = (text: string) => text.replace(/\[\[SEP_[A-Z_]+_[a-f0-9_]+\]\]/gu, token => aliases.lookup(token) ?? token)
+  const signal = new AbortController().signal
+  const inputs: string[] = []
+  const privacy = createConversationAttachmentPrivacy(signal, async () => ({ enabled: true, nerEnabled: true,
+    types: ['phone', 'person'], columnThreshold: 0.35 }), async text => {
+    inputs.push(text)
+    const start = text.indexOf('Contact: Alice Example')
+    return start < 0 ? [] : [[start + 'Contact: '.length, start + 'Contact: Alice Example'.length, 'person']]
+  }, aliases)
+  const result = await prepareConversationAttachments({ current: [file], messages: [], taskId: 'fixture', scope: ownerA,
+    canRead: () => true, assertActive: s => s?.throwIfAborted(), allowsImages: true, privacy,
+    store: { describeTaskInputs: async () => [], resolvePlannerMaterials: async () => [],
+      resolveTaskInputs: async () => ({ attachments: [file], images: [], digest: '' }), renderTaskPdfPage: async () => pageResult } })
+  const inline = await privacy.inlineContext([file])
+  const read = JSON.parse((await result.reader!.read(file.attachmentId, 0)).text).text as string
+  const rendered = await result.reader!.pdfPage!(file.attachmentId, 2)
+  assert.ok(inline.endsWith(read))
+  assert.deepEqual(rendered.bytes, pageResult.bytes)
+  assert.equal(rendered.privacyFields, undefined)
+  for (const output of [read, rendered.text]) {
+    assert.doesNotMatch(output, /Alice Example|Bob Example|1390000123[45]|Contact:|Phone:/u)
+    assert.equal((output.match(/\[\[SEP_PERSON_/gu) ?? []).length, 2)
+    assert.match(output, /0012\.50[\s\S]*22\.00/u)
+  }
+  assert.equal(undo(read), extraction.text)
+  assert.equal(undo(rendered.text), pageResult.text)
+  assert.ok(inputs.some(input => input.includes('Contact: Bob Example')))
+  const fallback = createConversationAttachmentPrivacy(signal, async () => ({ enabled: true, nerEnabled: true,
+    types: ['phone', 'person'], columnThreshold: 0.35 }), async () => { throw Error('NER unavailable') })
+  const draft = await fallback.draft(file)
+  assert.match(draft.text ?? '', /\[\[SEP_PHONE_/u)
+  assert.match(draft.text ?? '', /0012\.50/u)
+  assert.doesNotMatch(draft.text ?? '', /1390000123[45]/u)
+})
+
 test('spreadsheet analysis uses only authorized frozen bytes and never returns results after cancellation or identity change', async t => {
   const root = await mkdtemp(join(tmpdir(), 'sep-attachment-xlsx-'))
   t.after(() => rm(root, { recursive: true, force: true }))

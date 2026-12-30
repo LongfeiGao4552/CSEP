@@ -52,6 +52,24 @@ export function documentMediaType(extension: string): string | undefined {
   return Object.hasOwn(attachmentFormats, extension) ? attachmentFormats[extension] : undefined
 }
 
+export function isConversationDocumentMediaType(mediaType: unknown): boolean {
+  return mediaType === documents.pdf || mediaType === documents.doc || mediaType === documents.docx
+}
+
+export function attachmentSourceFormat(item: { displayName: string; mediaType: string }) {
+  const type = item.mediaType.split(';', 1)[0].trim().toLowerCase()
+  const ext = fileExtension(item.displayName)
+  if (type === documents.pptx || (type === 'application/octet-stream' && ext === 'pptx')) return 'presentation'
+  if (type === 'application/json' || (type === 'application/octet-stream' && ext === 'json')) return 'json'
+  if (type === 'application/xml' || type === 'text/xml' || (type === 'application/octet-stream' && ext === 'xml')) return 'xml'
+  if (type === 'text/html' || (type === 'application/octet-stream' && ext === 'html')) return 'html'
+  if (type === 'text/markdown' || /^(?:md|markdown)$/.test(ext) && /^(?:text\/plain|application\/octet-stream)$/.test(type)) return 'markdown'
+  if (type === 'text/yaml' || type === 'application/yaml' || /^(?:yaml|yml)$/.test(ext) && /^(?:text\/plain|application\/octet-stream)$/.test(type)) return 'yaml'
+  if (/^(?:html|css|js|ts|py|sql)$/.test(ext) && (type.startsWith('text/') || type === 'application/octet-stream' || type === 'application/javascript' || type === 'application/sql')) return 'source'
+  if (type.startsWith('text/') && !spreadsheetFormatForMediaType(type) && !/^(?:txt|md|markdown|log)$/.test(ext)) return 'prose'
+  return undefined
+}
+
 export function supportsDocumentFormat(extension: string): boolean {
   return Object.hasOwn(previewFormats, extension)
 }

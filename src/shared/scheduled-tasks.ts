@@ -103,6 +103,23 @@ export const scheduledActionResultSchema = z.object({
 }).strict()
 export type ScheduledActionResult = z.infer<typeof scheduledActionResultSchema>
 export const scheduledDingTalkActionLabels = {
+  'report +inbox-list': '查询收件日志',
+  'report inbox list': '查询收件日志',
+  'report +outbox-list': '查询发件日志',
+  'report outbox list': '查询发件日志',
+  'report entry get': '读取日志详情',
+  'report entry stats': '读取日志已读统计',
+  'report +report-latest': '读取最近日志',
+  'report +template-search': '搜索日志模板',
+  'report template list': '列出日志模板',
+  'report template get': '读取日志模板',
+  'contact dept list-children': '列出钉钉子部门',
+  'contact dept list-members': '列出钉钉部门成员',
+  'calendar event list': '查询钉钉日程',
+  'calendar book list': '列出钉钉日历',
+  'calendar book get': '读取钉钉日历',
+  'todo task list': '查询钉钉待办',
+  'todo comment list': '查询钉钉待办评论',
   'aitable base search': '搜索 AI 表格',
   'aitable base list': '列出 AI 表格',
   'aitable base get': '读取 AI 表格',
@@ -122,6 +139,7 @@ export const scheduledDingTalkActionLabels = {
   'aitable record delete': '删除记录',
   'chat +dm': '发送单聊消息',
   'chat +messages-send': '发送钉钉消息',
+  'chat message send': '发送钉钉消息',
   'chat +send-to-group': '发送群消息',
 } as const
 type ScheduledDingTalkAction = keyof typeof scheduledDingTalkActionLabels
@@ -139,13 +157,18 @@ export const scheduledOperationSchema = z.object({
   replayKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   wechatItem: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   dingTalkAction: scheduledDingTalkActionSchema.optional(),
+  mcpLabel: z.string().min(1).max(256).optional(),
+  mcpRequirementId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u).optional(),
+  mcpTargetHash: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  mcpQueryId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u).optional(),
   status: z.enum(['submitting', 'succeeded', 'failed', 'unknown', 'not-executed']),
   target: z.string().max(256).regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u).optional(),
   receipt: z.string().max(256).optional(),
+  platformTaskId: z.string().min(1).max(256).optional(),
   delivery: scheduledDeliveryReceiptSchema.optional().catch(undefined),
   impact: z.literal('auxiliary').optional().catch(undefined),
   browserHttpStatus: z.number().int().min(400).max(599).optional(),
-  reason: z.enum(['not-attempted', 'scope-unverified', 'cancelled', 'connection-unavailable', 'target-unverified', 'platform-rejected', 'receipt-unverified', 'submission-uncertain', 'previous-submission-uncertain', 'file-not-published', 'interaction-required', 'authentication-required', 'website-authentication-required', 'resource-not-found', 'read-diagnostic-rejected', 'diagnostic-rejected', 'browser-redirect-unverified', 'wechat-unbound', 'wechat-rebind', 'wechat-no-context']).optional(),
+  reason: z.enum(['not-attempted', 'condition-not-met', 'scope-unverified', 'cancelled', 'connection-unavailable', 'target-unverified', 'platform-rejected', 'receipt-unverified', 'submission-uncertain', 'previous-submission-uncertain', 'file-not-published', 'interaction-required', 'authentication-required', 'website-authentication-required', 'resource-not-found', 'read-diagnostic-rejected', 'diagnostic-rejected', 'browser-redirect-unverified', 'wechat-unbound', 'wechat-rebind', 'wechat-no-context']).optional(),
 }).strict()
 export type ScheduledOperation = z.infer<typeof scheduledOperationSchema>
 export const scheduledClientImagesSchema = z.object({
@@ -291,28 +314,46 @@ export const scheduledAssessmentItemsSchema = z.array(z.discriminatedUnion('kind
 ])).min(1).max(16).optional().catch(undefined)
 export type ScheduledAssessmentItem = NonNullable<z.infer<typeof scheduledAssessmentItemsSchema>>[number]
 const outcomeId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u)
-const outcomeTool = z.string().regex(/^[a-zA-Z0-9_]{1,120}$/u)
+const outcomeTool = z.string().regex(/^(?:[a-zA-Z0-9_]{1,120}|mcp__u[a-f0-9]{18}__[a-zA-Z0-9_-]{1,39})$/u)
+const mcpArguments = z.record(z.string(), z.json()).refine(value => JSON.stringify(value).length <= 16_384)
+const mcpPath = z.array(z.string().min(1).max(128)).min(1).max(16)
+const mcpScalar = z.union([z.string().max(256), z.number().finite(), z.boolean(), z.null()])
 export const scheduledCompletionRequirementsSchema = z.array(z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('query'), id: outcomeId, tool: outcomeTool, action: assessmentText.optional(),
     args: z.array(z.string().max(64000)).min(1).max(128).optional(),
+    relativeDay: z.number().int().min(-366).max(0).optional(),
+    mcpArguments: mcpArguments.optional(),
     metrics: scheduledMetricFieldsSchema.optional(),
   }).strict(),
   z.object({ kind: z.literal('action'), id: outcomeId, tool: outcomeTool, action: assessmentText, target: assessmentText,
+    mcpArguments: mcpArguments.optional(),
+    mcpTarget: z.object({ inputPath: mcpPath, from: z.object({ queryId: outcomeId, path: mcpPath }).strict().optional() }).strict().optional(),
+    mcpConfirmation: z.object({ path: mcpPath, equals: mcpScalar }).strict().optional(),
     attachment: z.object({ nodeId: outcomeId.optional(), deliverableId: outcomeId }).strict().optional(),
     when: z.object({ queryId: outcomeId, path: z.array(z.string().min(1).max(128)).max(16),
       operator: z.enum(['eq', 'ne', 'lt', 'lte', 'gt', 'gte']), value: z.union([z.string().max(256), z.number().finite(), z.boolean(), z.null()]),
     }).strict().optional(),
+    reportRecipients: z.object({ groupQueryId: outcomeId, reportQueryId: outcomeId }).strict().optional(),
   }).strict(),
 ])).min(1).max(32).superRefine((items, context) => {
   if (new Set(items.map(item => item.id)).size !== items.length) context.addIssue({ code: 'custom', message: '成果 ID 不能重复。' })
   for (const item of items) if (item.kind === 'action' && item.when && !items.some(query => query.kind === 'query' && query.id === item.when!.queryId)) {
     context.addIssue({ code: 'custom', message: '条件操作必须引用本计划的查询。' })
   }
+  for (const item of items) if (item.kind === 'action' && item.mcpTarget?.from && !items.some(query =>
+    query.kind === 'query' && query.id === item.mcpTarget!.from!.queryId)) {
+    context.addIssue({ code: 'custom', message: '动态 MCP 目标必须引用本计划的查询。' })
+  }
 })
 export type ScheduledCompletionRequirement = z.infer<typeof scheduledCompletionRequirementsSchema>[number]
 export const scheduledQueryEvidenceSchema = z.array(z.object({
   id: outcomeId, key: z.string().regex(/^[a-f0-9]{64}$/u),
   conditions: z.array(z.object({ actionId: outcomeId, met: z.boolean() }).strict()).max(32),
+  mcpTargets: z.array(z.object({ actionId: outcomeId, valueHash: sourceHash }).strict()).max(32).optional(),
+  groupMembers: z.array(z.string().min(1).max(256)).max(10000).optional(),
+  reportAuthors: z.array(z.object({ reportId: z.string().min(1).max(256), staffId: z.string().min(1).max(256), createTime: z.number().int() }).strict()).max(10000).optional(),
+  identities: z.array(z.object({ staffId: z.string().min(1).max(256), openId: z.string().min(1).max(256) }).strict()).max(10000).optional(),
+  readReports: z.array(z.object({ reportId: z.string().min(1).max(256), hasContent: z.boolean() }).strict()).max(10000).optional(),
 }).strict()).max(32)
 export type ScheduledQueryEvidence = z.infer<typeof scheduledQueryEvidenceSchema>[number]
 export const scheduledContentEvidenceSchema = z.array(z.object({

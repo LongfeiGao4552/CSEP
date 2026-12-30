@@ -10,7 +10,7 @@ export const scheduledExternalWorkTool = 'scheduled_external_work'
 /** Live settlement and checkpoint inspection must interpret the same run evidence. */
 export class ScheduledFailureEvidence {
   private readonly blockedRuns = new Set<string>()
-  private readonly connectors = new Map<string, 'authorization-changed' | 'unavailable'>()
+  private readonly connectors = new Map<string, 'authorization-changed' | 'authentication-required' | 'unavailable'>()
 
   observe(event: TaskExecutionEvent): void {
     if (!event.data || typeof event.data !== 'object') return
@@ -18,12 +18,14 @@ export class ScheduledFailureEvidence {
     if (event.type === 'scheduled_operation_failed' && toolName === scheduledExternalWorkTool) this.blockedRuns.add(event.runId)
     if (event.type !== 'scheduled_connector_outcome' || typeof operation !== 'string' || !operation) return
     if (outcome === 'succeeded') this.connectors.delete(operation)
-    else if (outcome === 'unavailable' || outcome === 'authorization-changed') this.connectors.set(operation, outcome)
+    else if (outcome === 'unavailable' || outcome === 'authorization-changed' || outcome === 'authentication-required') this.connectors.set(operation, outcome)
   }
 
   get connectorError(): ScheduledConnectorError | undefined {
     if (!this.connectors.size) return
-    return new ScheduledConnectorError([...this.connectors.values()].includes('authorization-changed') ? 'authorization-changed' : 'unavailable')
+    const failures = [...this.connectors.values()]
+    return new ScheduledConnectorError(failures.includes('authentication-required') ? 'authentication-required'
+      : failures.includes('authorization-changed') ? 'authorization-changed' : 'unavailable')
   }
 
   explain(issue: ScheduledIssue, state?: ArrangementExecutionState): ScheduledIssue {

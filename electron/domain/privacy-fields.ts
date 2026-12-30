@@ -7,7 +7,7 @@ export const privacyFieldLocationsSchema = z.array(z.object({
 }).strict()).max(400)
 export type PrivacyFieldLocations = z.infer<typeof privacyFieldLocationsSchema>
 
-export type PrivacyFieldSpan = { start: number; end: number; field: string }
+export type PrivacyFieldSpan = { start: number; end: number; field: string; column?: string }
 export type PrivacyFieldLookup = (resultText: string, callId: string) => PrivacyFieldLocations | undefined
 
 const privacyPath = privacyFieldLocationsSchema.element.shape.path
@@ -47,6 +47,25 @@ export function privacyRecordView<T extends ScanCell>(cells: readonly T[]) {
   return { text, targets }
 }
 
+export function* privacyValueFragments(value: string, field = '') {
+  // The shipped Unigram tokenizer has no byte fallback; leave space for normalization and special tokens.
+  const budget = Math.max(64, 320 - field.normalize('NFKC').length - 2)
+  const units: Array<{ offset: number; cost: number }> = []
+  let offset = 0
+  for (const character of value) {
+    units.push({ offset, cost: Math.max(1, character.normalize('NFKC').length) })
+    offset += character.length
+  }
+  let end = 0, cost = 0
+  for (let start = 0; start < units.length;) {
+    while (end < units.length && cost + units[end].cost <= budget) cost += units[end++].cost
+    const from = units[start].offset
+    yield { value: value.slice(from, units[end]?.offset ?? value.length), offset: from }
+    if (end === units.length) break
+    do { cost -= units[start++].cost } while (cost > Math.min(96, Math.floor(budget / 3)))
+  }
+}
+
 type TextCell = ScanCell & { sourceStart: number; sourceEnd: number; column: string; address?: string }
 
 const absentColumnValue = /^(?:n\/?a|n\/d|null|undefined|none|无|暂无|不适用|[-—–]+|\[\[SEP_[^\r\n]*\]\]|\[FORMULA_RESULT_NOT_CACHED\])$/iu
@@ -80,8 +99,118 @@ export function samplePrivacyColumn<T extends { value: string }>(cells: readonly
 }
 const labelCell = /^[\p{L}_][\p{L}\p{N} _./（）()-]{0,63}$/u
 
+export const hasDatabaseTsvHeading = (text: string) => /^[ \t]*Results:[ \t]*(?:\r\n|\n|\r)/i.test(text)
+
+/** The MCP renders values without escaping. Validate shape before assigning any column. */
+export function databaseTsvCells(text: string): Array<TextCell & { row: number }> | undefined {
+  if (!hasDatabaseTsvHeading(text)) return
+  const lines = [...text.matchAll(/[^\r\n]*(?:\r\n|\n|\r|$)/g)].map(match => ({
+    value: match[0].replace(/[\r\n]+$/, ''), start: match.index!,
+  }))
+  let last = lines.length - 1
+  while (last > 0 && /^[ ]*$/.test(lines[last].value)) last--
+  const footer = /^Total rows:[ \t]*(\d+)[ \t]*$/i.exec(lines[last].value)
+  if (!footer) return
+  const count = Number(footer[1])
+  let head = 1
+  while (head < last && /^[ ]*$/.test(lines[head].value)) head++
+  if (head + 1 >= last || !/^-{3,}[ \t]*$/.test(lines[head + 1].value)) return
+  const fields = lines[head].value.split('\t').map(value => value.trim())
+  if (fields.length > 256 || fields.some(value => !value || value.length > 80 || /[\x00-\x1f]/.test(value))) return
+  const first = head + 2
+  const end = first + count
+  if (!Number.isSafeInteger(count) || end > last || count * fields.length > 50_000 ||
+    lines.slice(end, last).some(line => !/^[ ]*$/.test(line.value))) return
+  const cells: Array<TextCell & { row: number }> = []
+  for (let i = first; i < end; i++) {
+    const values = lines[i].value.split('\t')
+    if (values.length !== fields.length) return
+    let offset = lines[i].start
+    for (const [j, value] of values.entries()) {
+      if (value.trim()) cells.push({ row: i - first, field: fields[j], column: String(j), value, sourceStart: offset, sourceEnd: offset + value.length })
+      offset += value.length + 1
+    }
+  }
+  return cells
+}
+
+/** GFM-style pipe tables, with exact source offsets and no inference inside code fences. */
+export function markdownTableFields(text: string): PrivacyFieldSpan[] {
+  type Cell = { value: string; start: number; end: number }
+  const lines = [...text.matchAll(/[^\r\n]*(?:\r\n|\r|\n|$)/g)].map(m => ({ value: m[0].replace(/[\r\n]+$/u, ''), start: m.index! }))
+  const split = (line: typeof lines[number]): Cell[] | undefined => {
+    const raw = line.value
+    if (/^(?: {4}|\t)/u.test(raw)) return
+    const pipes: number[] = []
+    let slashes = 0
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === '|' && slashes % 2 === 0) pipes.push(i)
+      slashes = raw[i] === '\\' ? slashes + 1 : 0
+    }
+    if (!pipes.length) return
+    const first = pipes[0], last = pipes.at(-1)!
+    const leading = !raw.slice(0, first).trim(), trailing = !raw.slice(last + 1).trim()
+    if (leading) pipes.shift()
+    if (trailing && pipes.at(-1) === last) pipes.pop()
+    const start = leading ? first + 1 : 0, end = trailing ? last : raw.length
+    const cells: Cell[] = []
+    let left = start
+    for (const right of [...pipes, end]) {
+      if (right < left) return
+      const part = raw.slice(left, right), value = part.trim()
+      const first = line.start + left + part.length - part.trimStart().length
+      cells.push({ value, start: first, end: first + value.length })
+      left = right + 1
+    }
+    return cells
+  }
+  const fields: PrivacyFieldSpan[] = []
+  let fence: string | undefined
+  for (let i = 0; i + 1 < lines.length;) {
+    const line = lines[i++]
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line.value)
+    if (marker) {
+      if (!fence) fence = marker[1]
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = undefined
+      continue
+    }
+    if (fence || /^ {0,3}(?:>|[-+*] |\d+[.)] )/u.test(line.value)) continue
+    const head = split(line), divider = split(lines[i])
+    if (!head?.length || head.length > 256 || divider?.length !== head.length ||
+      !divider.every(cell => /^:?-{3,}:?$/u.test(cell.value))) continue
+    const labels = head.map(cell => cell.value.replace(/^(\*\*|__|`)(.+)\1$/u, '$2').trim())
+    if (labels.some(label => !label || label.length > 80 || /[<>\x00-\x1f]/u.test(label))) continue
+    i++
+    const table: PrivacyFieldSpan[] = []
+    let valid = true
+    for (; i < lines.length; i++) {
+      const body = lines[i]
+      if (/^ {0,3}(?:`{3,}|~{3,}|>|[-+*] |\d+[.)] )/u.test(body.value)) break
+      const row = split(body)
+      if (!row) break
+      if (row.length !== labels.length) { valid = false; continue }
+      if (!valid) continue
+      for (const [col, cell] of row.entries()) {
+        if (!cell.value) continue
+        const code = /^(`+)([^`]+)\1$/u.exec(cell.value)
+        const wrapper = code?.[1].length ?? 0
+        table.push({ start: cell.start + wrapper, end: cell.end - wrapper, field: labels[col], column: `md:${line.start}:${col}` })
+        if (fields.length + table.length >= 50_000) return fields
+      }
+    }
+    if (valid) fields.push(...table)
+  }
+  return fields
+}
+
 /** Recognize a bounded table section; never infer columns from arbitrary one-column prose. */
 export function* privacyTextRecordViews(text: string, classify: (field: string) => string | undefined) {
+  const markdown = markdownTableFields(text)
+  if (markdown.length) {
+    for (const cell of markdown) yield privacyRecordView<TextCell>([{ field: cell.field, value: text.slice(cell.start, cell.end),
+      sourceStart: cell.start, sourceEnd: cell.end, column: cell.column! }])
+    return
+  }
   const lines = [...text.matchAll(/[^\r\n]+/g)].map(match => ({ text: match[0], start: match.index! }))
   const wrapped = /^\s*Results:\s*$/iu.test(lines[0]?.text ?? '') && /^\s*Total rows:\s*\d+\s*$/iu.test(lines.at(-1)?.text ?? '')
   const addressed = /^\s*\[[^\r\n\]]+\][ \t]*[\r\n][\s\S]*?^[A-Z]{1,3}\d+: /m.test(text)
