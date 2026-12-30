@@ -24,6 +24,22 @@ const fixturePhone = '13900001234'
 const pattern = /\[\[SEP_PHONE_[a-f0-9]{16}_[a-f0-9]{12}\]\]/
 const payload = { instructions: '固定配置，不显示在对照中', input: [{ role: 'user', content: [{ type: 'input_text', text: `手机号：${fixturePhone}；订单号：A-001` }] }] }
 
+test('keeps the original payload when local privacy projection is unavailable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sep-privacy-fallback-'))
+  const notices: unknown[] = []
+  const uninstall = installClientPrivacy(dir, notice => notices.push(notice))
+  try {
+    await setClientPrivacySettings({ enabled: true, nerEnabled: false, types: ['phone'] })
+    const unsupported = [{ type: 'input_text', text: `手机号：${fixturePhone}` }]
+    const checked = await createClientPrivacySession('unavailable-projection')(unsupported)
+    assert.equal(checked.payload, unsupported)
+    assert.equal(checked.omitTrace, true)
+    assert.equal(checked.coverageIncomplete, true)
+    assert.equal(checked.restore, undefined)
+    assert.deepEqual(notices, [])
+  } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
+})
+
 test('reports actual replacement in the current turn, including pre-masked attachment data, but not historical hits or unchecked fragments', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sep-privacy-status-'))
   installClientPrivacy(dir, () => {})
@@ -307,6 +323,42 @@ test('uses shared row context for bank-like records across workbooks, JSON and w
     request.input[0] = { type: 'function_call', name: 'xlsx_file', call_id: 'record_test', arguments: JSON.stringify(args) }
     const tool = await prepare(request, undefined, 'responses', undefined, undefined, () => privacyFields, undefined, () => privacyScanBlocks)
     try { verify((tool.payload as ReturnType<typeof req>).input[1].output!) } finally { tool.restore?.dispose() }
+  } finally { restoreSettings(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('never applies whole-table NER hits that cross a cell boundary or land in a business column', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sep-tsv-cells-'))
+  const restoreSettings = installClientPrivacy(dir, () => {})
+  const address = '浙江省杭州市西湖区文三路100号3幢501室'
+  const output = ['Results:', '', '订单号\t收货地址\t金额', '------', `DD202612200001\t${address}\t7128.5`, '', 'Total rows: 1'].join('\n')
+  // Whole-table forms (with tabs) get detections that bridge the tab into 金额 and split a number.
+  const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => {
+    if (text.includes('\t')) {
+      const detail = text.indexOf('文三路')
+      const tabEnd = text.indexOf('7128.5') + '7128.5'.length
+      const digit = text.indexOf('7128.5') + 1
+      const hits: ModelSpan[] = []
+      if (detail >= 0 && tabEnd > detail) hits.push([detail, tabEnd, 'address'])
+      if (digit > 0) hits.push([digit, digit + 3, 'address'])
+      return hits
+    }
+    const at = text.indexOf(address)
+    return at >= 0 ? [[at, at + address.length, 'address']] : []
+  })
+  const req = (text: string) => ({ input: [{ type: 'function_call', name: 'database_execute', call_id: 'db_cells', arguments: JSON.stringify({ args: ['query', 'SELECT 1'] }) },
+    { type: 'function_call_output', call_id: 'db_cells', output: text }] })
+  try {
+    await setClientPrivacySettings({ types: ['address'], nerEnabled: true })
+    const plan = await createClientPrivacySession('tsv-cells', scan)(req(output))
+    try {
+      const wire = (plan.payload as ReturnType<typeof req>).input[1].output!
+      const row = wire.split('\n').find(line => line.startsWith('DD202612200001'))!
+      assert.equal(row.split('\t').length, 3)
+      assert.ok(row.endsWith('\t7128.5'))
+      assert.ok(!wire.includes('文三路100号3幢501室'))
+      assert.deepEqual([...wire.matchAll(tokenPattern)].map(match => match[1]), ['ADDRESS'])
+      assert.equal(plan.restore?.restoreText(wire), output)
+    } finally { plan.restore?.dispose() }
   } finally { restoreSettings(); await rm(dir, { recursive: true, force: true }) }
 })
 

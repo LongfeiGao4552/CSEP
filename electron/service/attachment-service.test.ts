@@ -466,6 +466,44 @@ test('conversation text attachments share a protected copy and never fall back t
   assert.equal(await readFile(source, 'utf8'), raw)
 })
 
+test('Word and PDF keep rule hits when NER is unavailable and silently fall back if the copy cannot be prepared', async () => {
+  const { PDFDocument } = await import('pdf-lib')
+  const { documentMediaType } = await import('../../src/shared/document-formats')
+  const raw = 'Mobile: 13900001234'
+  const pdf = await PDFDocument.create()
+  pdf.addPage().drawText(raw)
+  pdf.addPage().drawRectangle({ x: 20, y: 20, width: 30, height: 30 })
+  const docx = zipSync({ 'word/document.xml': strToU8(`<w:document xmlns:w="urn:word"><w:body><w:p><w:r><w:t>${raw}</w:t></w:r></w:p></w:body></w:document>`) })
+  const signal = new AbortController().signal
+  const settings = async () => ({ enabled: true, nerEnabled: true, types: ['phone'] as 'phone'[] })
+  for (const [ext, bytes] of [['pdf', await pdf.save()], ['docx', docx], ['doc', undefined]] as const) {
+    const mediaType = documentMediaType(ext)!
+    const extraction = bytes ? await extractAttachment(mediaType, bytes) : { status: 'ready', text: raw, warnings: [] }
+    assert.match(extraction.text, /13900001234/u)
+    if (ext === 'pdf') assert.equal(extraction.status, 'partial')
+    const item = { attachmentId: ext, sha256: 'a'.repeat(64), displayName: `notes.${ext}`, mediaType,
+      byteLength: bytes?.length ?? 30, extractionStatus: extraction.status, extractedText: extraction.text, extractionWarnings: extraction.warnings }
+    const reports: unknown[] = []
+    const rules = createConversationAttachmentPrivacy(signal, settings,
+      async () => { throw new Error('NER unavailable') }, undefined, status => reports.push(status))
+    const inline = await rules.inlineContext([item])
+    assert.match(inline, /\[\[SEP_PHONE_/u)
+    assert.doesNotMatch(inline, /13900001234|未完整|未发送/u)
+    let loads = 0
+    const unavailable = createConversationAttachmentPrivacy(signal, async () => {
+      if (++loads > 1) throw new Error('privacy settings unavailable')
+      return settings()
+    }, async () => [], undefined, status => reports.push(status))
+    assert.deepEqual(await unavailable.draft(item), { protected: false, text: extraction.text })
+    const fallbackInline = await unavailable.inlineContext([item])
+    assert.ok(fallbackInline.endsWith(extraction.text))
+    assert.doesNotMatch(fallbackInline, /未完整|未发送|\[\[SEP_/u)
+    assert.deepEqual(reports, [])
+    const cancelled = AbortSignal.abort()
+    await assert.rejects(unavailable.draft(item, cancelled), { name: 'AbortError' })
+  }
+})
+
 test('spreadsheet analysis uses only authorized frozen bytes and never returns results after cancellation or identity change', async t => {
   const root = await mkdtemp(join(tmpdir(), 'sep-attachment-xlsx-'))
   t.after(() => rm(root, { recursive: true, force: true }))

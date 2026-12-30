@@ -2368,8 +2368,9 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                       const entry = scanContexts.get(id.split('|')[0])
                       return entry?.text === text ? entry.blocks : undefined
                     }, feedbackScope)
-                    if (checked.coverageIncomplete) void requestRecord({ phase: '', kind: 'status', text: '本机隐私保护：部分内容结构未能完整识别，已保留可用的脱敏结果。' })
-                    if (checked.nerIncomplete) void requestRecord({ phase: '', kind: 'status', text: '本机隐私保护：本次智能识别未完整覆盖，已保留规则脱敏和已有识别结果。' })
+                    if (checked.coverageIncomplete || checked.nerIncomplete) log.debug('local privacy coverage incomplete', {
+                      traceRequestId: requestId, coverageIncomplete: !!checked.coverageIncomplete, nerIncomplete: !!checked.nerIncomplete,
+                    })
                     clientRestore = checked.restore
                     hidePrivacyTrace = checked.omitTrace
                     onPrivacyDispatch = checked.onDispatch

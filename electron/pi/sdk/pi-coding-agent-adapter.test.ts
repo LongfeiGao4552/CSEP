@@ -1374,6 +1374,53 @@ describe('conversation attachments through the real Pi SDK', () => {
     assert.equal(file.extractedText, body)
   })
 
+  it('masks PDF and Word text reversibly without removing the PDF page image', async () => {
+    const { createAttachmentAliasRegistry, createConversationAttachmentPrivacy, prepareConversationAttachments } = await import('../../runtime/conversation-attachments')
+    const { documentMediaType } = await import('../../../src/shared/document-formats')
+    const dir = await mkdtemp(join(tmpdir(), 'sep-document-privacy-'))
+    const uninstall = installClientPrivacy(dir, () => {})
+    try {
+      await setClientPrivacySettings({ enabled: true, nerEnabled: false, types: ['phone'] })
+      for (const ext of ['pdf', 'doc', 'docx']) {
+        const body = '手机号：13900001234\n订单号：ORDER-001'
+        const file = { attachmentId: `file-${ext}`, sha256: 'a'.repeat(64), displayName: `notes.${ext}`,
+          mediaType: documentMediaType(ext)!, byteLength: Buffer.byteLength(body), extractionStatus: 'ready', extractedText: body,
+          readPath: `/local/notes.${ext}` }
+        const aliases = createAttachmentAliasRegistry()
+        const privacy = createConversationAttachmentPrivacy(new AbortController().signal, undefined, undefined, aliases)
+        const { reader } = await prepareConversationAttachments({ current: [file], messages: [], taskId: 'fixture',
+          scope: { memberId: 'member', enterpriseId: 'enterprise' }, canRead: () => true, assertActive: s => s?.throwIfAborted(), allowsImages: true, privacy,
+          store: { describeTaskInputs: async () => [], resolvePlannerMaterials: async () => [],
+            resolveTaskInputs: async () => ({ attachments: [file], images: [], digest: '' }),
+            renderTaskPdfPage: async () => ({ page: 1, pageCount: 1, width: 1, height: 1, text: body,
+              textTruncated: false, bytes: Buffer.from('aW1hZ2UtZGF0YQ==', 'base64') }) } })
+        const context = await privacy.inlineContext([file])
+        const read = { name: 'conversation_attachment', input: { operation: 'read', attachmentId: file.attachmentId } }
+        const calls = ext === 'pdf' ? [read, { name: read.name, input: { operation: 'pdf_view_page', attachmentId: file.attachmentId, page: 1 } }] : [read]
+        const { bodies } = await mediaSession({ conversationAttachments: reader, conversationAttachmentAliasLookup: aliases.lookup,
+          mediaTools: undefined, vision: true }, calls, undefined, undefined, undefined, false, '请查看附件。', context)
+        assert.equal(bodies.length, calls.length + 1)
+        const alias = /\[\[SEP_PHONE_[a-f0-9_]+\]\]/u.exec(context)?.[0]
+        assert.ok(alias)
+        assert.equal(aliases.lookup(alias), '13900001234')
+        for (const request of bodies) {
+          const wire = JSON.stringify(request)
+          assert.doesNotMatch(wire, /13900001234/u)
+          assert.ok(wire.includes(alias))
+          assert.match(wire, /ORDER-001/u)
+        }
+        for (const request of bodies.slice(1)) {
+          const response = request.messages.filter(message => message.role === 'tool').at(-1)!
+          const result = Array.isArray(response.content)
+            ? (response.content as Array<{ type?: string; text?: string }>).find(part => part.type === 'input_text' || part.type === 'text')?.text : response.content
+          assert.equal(JSON.parse(messageText(result)).text, body.replace('13900001234', alias))
+        }
+        if (ext === 'pdf') assert.match(JSON.stringify(bodies.at(-1)), /aW1hZ2UtZGF0YQ==/u)
+        assert.equal(file.extractedText, body)
+      }
+    } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
+  })
+
   it('advertises only the scoped reader and returns the selected document to the model', async () => {
     const conversationAttachments: NonNullable<PiAgentSessionConfig['conversationAttachments']> = {
       list: () => ({ files: [{ attachmentId: 'attachment-doc', name: 'notes.txt', mediaType: 'text/plain', messageNumber: 1 }], nextOffset: null }),

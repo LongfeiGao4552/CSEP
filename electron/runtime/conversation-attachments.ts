@@ -1,5 +1,6 @@
 import { attachmentRefSchema, type AttachmentRef } from '../../src/shared/attachment-contracts'
-import { attachmentSpreadsheetFormat, fileExtension } from '../../src/shared/document-formats'
+import { attachmentSpreadsheetFormat, fileExtension, isConversationDocumentMediaType } from '../../src/shared/document-formats'
+import { logger } from '../common/logger'
 import { clientPrivacySettings } from '../pi/sdk/client-privacy'
 import type { ConversationPrivacyStatus } from '../../src/shared/conversation-privacy'
 import { columnKey, privacyColumnCandidate, inferPrivacyColumnKind, isPrivacyBusinessField, privacyCandidates, redactKnowledgeText, tokenPattern, type PrivacyCandidate } from '../pi/sdk/gateway-egress-privacy'
@@ -16,6 +17,7 @@ import type { ConversationMessage } from '../domain/conversation-context'
 import { PDF_MEDIA_TYPE } from '../domain/pdf-page'
 import type { TaskOwnerScope } from '../data/scope-path'
 
+const log = logger.child('conversation-attachments')
 const inlineTextLimit = 10_000
 const textExtensions = /^(?:txt|md|markdown|log)$/
 const textMime = /^(?:text\/(?:plain|markdown)(?:;|$)|application\/octet-stream$)/i
@@ -55,38 +57,47 @@ export function createConversationAttachmentPrivacy(
   // change which original files may be read by an authorized local tool.
   const protects = (item: ResolvedAttachmentInput, enabled: boolean) => enabled && protectsText(item)
   const preparesCopy = (item: ResolvedAttachmentInput, enabled: boolean) => enabled &&
-    (protectsText(item) || !!attachmentSpreadsheetFormat(item) || item.mediaType === 'application/json')
+    (protectsText(item) || isConversationDocumentMediaType(item.mediaType) || !!attachmentSpreadsheetFormat(item) || item.mediaType === 'application/json')
   function displayName(item: ResolvedAttachmentInput, enabled: boolean) {
     if (!enabled || !protectsText(item)) return item.displayName
     const ext = fileExtension(item.displayName)
     return `文本附件-${item.attachmentId}.${textExtensions.test(ext) ? ext : 'txt'}`
   }
-  async function draft(item: ResolvedAttachmentInput, requestSignal = signal, inline = false) {
+  async function draft(item: ResolvedAttachmentInput, requestSignal = signal, inline = false, page?: number) {
     requestSignal.throwIfAborted()
-    const settings = await turnSettings()
+    const document = isConversationDocumentMediaType(item.mediaType)
+    const original = { protected: false, text: item.extractedText ?? '' } as const
+    const settings = await turnSettings().catch(error => {
+      if (!document) throw error
+      log.debug('document privacy settings unavailable', { mediaType: item.mediaType })
+      return undefined
+    })
     requestSignal.throwIfAborted()
-    if (!preparesCopy(item, true)) return { protected: false, text: item.extractedText ?? '' } as const
+    if (!settings || !preparesCopy(item, true)) return original
     if (!settings.enabled) {
+      if (document) return original
       const current = await loadSettings()
       requestSignal.throwIfAborted()
       if (current.enabled) {
         reportUnsent(item.attachmentId)
         return { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' } as const
       }
-      return { protected: false, text: item.extractedText ?? '' } as const
+      return original
     }
     const text = item.extractedText
-    if (item.extractionStatus !== 'ready' || !text?.trim() || unsafeTextData.test(text)) {
+    if ((!document && item.extractionStatus !== 'ready') || !text?.trim() || unsafeTextData.test(text)) {
+      if (document) return original
       reportUnsent(item.attachmentId)
       return { protected: true, status: 'TEXT_ATTACHMENT_UNAVAILABLE' } as const
     }
-    if (inline && text.length > inlineTextLimit) return { protected: true, status: 'TEXT_ATTACHMENT_READ_ON_DEMAND' } as const
+    if (inline && !document && text.length > inlineTextLimit) return { protected: true, status: 'TEXT_ATTACHMENT_READ_ON_DEMAND' } as const
     if (!settings.types.length) {
+      if (document) return original
       reportUnsent(item.attachmentId)
       return { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' } as const
     }
     const threshold = settings.columnThreshold ?? DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD
-    const key = JSON.stringify([item.attachmentId, item.sha256, settings.nerEnabled, settings.types, threshold])
+    const key = JSON.stringify([item.attachmentId, item.sha256, page, settings.nerEnabled, settings.types, threshold])
     const stillCurrent = (current: Awaited<ReturnType<typeof loadSettings>>) => current.enabled &&
       current.nerEnabled === settings.nerEnabled && current.types.join() === settings.types.join() &&
       (current.columnThreshold ?? DEFAULT_CLIENT_PRIVACY_COLUMN_THRESHOLD) === threshold
@@ -176,22 +187,33 @@ export function createConversationAttachmentPrivacy(
     }
     const safe = await pending
     requestSignal.throwIfAborted()
-    const current = await loadSettings()
+    const current = await loadSettings().catch(error => {
+      if (!document) throw error
+      return undefined
+    })
     requestSignal.throwIfAborted()
-    if (safe === undefined || !stillCurrent(current)) {
+    if (!safe || !current || !stillCurrent(current)) {
+      if (document) {
+        log.debug('document privacy unavailable; retaining original text', { mediaType: item.mediaType })
+        return original
+      }
       reportUnsent(item.attachmentId)
       return { protected: true, status: 'TEXT_ATTACHMENT_REDACTION_UNAVAILABLE' } as const
     }
-    return { protected: true, text: safe.text, nerIncomplete: safe.nerIncomplete } as const
+    if (document && safe.nerIncomplete) log.debug('document privacy NER incomplete', { mediaType: item.mediaType })
+    return { protected: true, text: safe.text, nerIncomplete: !document && safe.nerIncomplete } as const
   }
   async function inlineContext(items: readonly ResolvedAttachmentInput[]) {
     const entries: string[] = []
     let inlineUnits = inlineTextLimit
     for (const item of items) {
-      const { enabled } = await turnSettings()
-      if (!preparesCopy(item, enabled) && !item.extractedText) continue
+      const document = isConversationDocumentMediaType(item.mediaType)
+      // Keep the original inline delivery policy for PDF/Word; only replace its text.
+      const enabled = !document && (await turnSettings()).enabled
+      const budgetedCopy = preparesCopy(item, enabled)
+      if (!budgetedCopy && !item.extractedText) continue
       const name = displayName(item, enabled)
-      if (preparesCopy(item, enabled) && (item.extractedText?.length ?? 0) > inlineUnits) {
+      if (budgetedCopy && (item.extractedText?.length ?? 0) > inlineUnits) {
         entries.push(`附件 ${name}（ID: ${item.attachmentId}）：正文请使用 conversation_attachment 按需读取。`)
         continue
       }
@@ -202,7 +224,7 @@ export function createConversationAttachmentPrivacy(
           : '未能完整提取或脱敏，未发送原文。'
         entries.push(`附件 ${displayName(item, true)}（ID: ${item.attachmentId}）：${message}`)
       } else if (result.text) {
-        if (result.protected) inlineUnits -= item.extractedText?.length ?? 0
+        if (result.protected && budgetedCopy) inlineUnits -= item.extractedText?.length ?? 0
         const coverage = 'nerIncomplete' in result && result.nerIncomplete ? '（本机智能识别未完整覆盖）' : ''
         entries.push(`附件 ${displayName(item, result.protected)}${coverage}：\n${result.text}`)
       }
@@ -295,8 +317,10 @@ export async function prepareConversationAttachments(input: {
           if (alias?.index === 0 && aliasStart + alias[0].length > boundary) boundary = aliasStart
         }
         return { text: JSON.stringify({ attachmentId: id, name: input.privacy!.displayName(attachment, true),
-          mediaType: attachment.mediaType, extractionStatus: result.status ?? 'ready', offset,
+          mediaType: attachment.mediaType, extractionStatus: result.status ?? attachment.extractionStatus, offset,
           text: text.slice(offset, boundary), nextOffset: boundary < text.length ? boundary : null,
+          ...(attachment.mediaType === PDF_MEDIA_TYPE ? { warnings: attachment.extractionWarnings ?? [], ...(pdfVisual(attachment) ? { pdfVisual: true } : {}) } : {}),
+          ...(attachment.mediaType === LEGACY_WORD_MIME ? { editVia: 'Office import-doc into a new workspace copy' } : {}),
           ...(!offset && attachment.readPath ? { readOnlyPath: input.privacy!.protects(attachment, true) ? `@attachment/${id}` : attachment.readPath } : {}),
           ...(result.status ? { message: '本机未能完整提取或脱敏，未返回附件原文。' }
             : 'nerIncomplete' in result && result.nerIncomplete ? { message: '本机智能识别未完整覆盖，已保留规则脱敏和已有识别结果。' } : {}),
@@ -336,7 +360,12 @@ export async function prepareConversationAttachments(input: {
     const result = await store.renderTaskPdfPage!(scope, taskId, { attachmentId: id, sha256: item.sha256 }, page, combinedSignal)
     assertActive(combinedSignal)
     if (!input.canRead(item)) throw new Error('Attachment is not available for PDF page viewing in this conversation.')
-    return result
+    if (!input.privacy || !result.text) return result
+    const draft = await input.privacy.draft({ ...item, extractedText: result.text,
+      extractionStatus: result.textTruncated ? 'partial' : 'ready' }, combinedSignal, false, page)
+    assertActive(combinedSignal)
+    if (!input.canRead(item)) throw new Error('Attachment is not available for PDF page viewing in this conversation.')
+    return { ...result, text: draft.text ?? result.text }
   }
   return { history, reader }
 }

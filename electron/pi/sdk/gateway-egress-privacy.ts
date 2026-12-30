@@ -883,8 +883,8 @@ function compatiblePrivacyColumnValue(kind: Kind, value: string): boolean {
   if (kind === 'phone') return /^(?:(?:\+?86|0086))?1[3-9]\d{9}$/.test(clean.replace(/[ -]/g, ''));
   if (kind === 'identity') return /^\d{17}[\dXx]$/.test(clean.replace(/[ -]/g, ''));
   if (kind === 'bank') return /^\d(?:[. -]?\d){7,33}$/.test(clean);
-  if (kind === 'email') return validExtra('email', clean);
-  return false;
+  if (kind === 'address') return hasBuilding.test(clean.slice(addressRegionHead.exec(clean)![0].length));
+  return extraKind(kind) && validExtra(kind, clean);
 }
 
 type ColumnEvidenceCell = { value: string; field?: string; source: string; start: number; end: number };

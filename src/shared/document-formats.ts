@@ -52,6 +52,10 @@ export function documentMediaType(extension: string): string | undefined {
   return Object.hasOwn(attachmentFormats, extension) ? attachmentFormats[extension] : undefined
 }
 
+export function isConversationDocumentMediaType(mediaType: unknown): boolean {
+  return mediaType === documents.pdf || mediaType === documents.doc || mediaType === documents.docx
+}
+
 export function supportsDocumentFormat(extension: string): boolean {
   return Object.hasOwn(previewFormats, extension)
 }

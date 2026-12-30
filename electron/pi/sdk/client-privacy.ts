@@ -168,7 +168,7 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
     try {
       let nerIncomplete = false
       const relevant = new Map<string, ModelSpan[]>()
-      type Target = { value: string; source: string; start: number; end: number; offset: number; business?: boolean; field?: string; column?: string }
+      type Target = { value: string; source: string; start: number; end: number; offset: number; business?: boolean; field?: string; column?: string; leaf?: { start: number; end: number } }
       const contextual = new Map<string, Map<string, Target[]>>()
       const bound = new Map<string, Map<string, Map<string, Target[]>>>()
       const columnSamples = new Map<string, readonly Target[]>()
@@ -235,7 +235,7 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
             for (const view of privacyTextRecordViews(text, columnKey)) for (const cell of view.targets) {
               if (text.slice(cell.sourceStart, cell.sourceEnd) !== cell.value) continue
               textNamespace ??= JSON.stringify(['text', leafKey(leaf), fingerprint(leaf.resultText)])
-              const target = { ...cell, column: `${textNamespace}:${cell.column}`, source: view.text, offset: cell.sourceStart, business: isPrivacyBusinessField(cell.field) }
+              const target = { ...cell, column: `${textNamespace}:${cell.column}`, source: view.text, offset: cell.sourceStart, business: isPrivacyBusinessField(cell.field), leaf: { start: cell.sourceStart, end: cell.sourceEnd } }
               targets.push(target)
               if (columnMode) textEvidence.push(target)
             }
@@ -333,8 +333,16 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
           return spans && privacyCandidates(spans, 'ner')
         }
         const business = targets.filter(target => target.business)
-        const raw = (relevant.get(text) ?? []).filter(([start, end, kind]) => !business.some(target =>
-          /^(?:phone|bank|identity|account|private_date)$/.test(kind) && start < target.offset + target.value.length && target.offset < end))
+        const rawSpans = relevant.get(text) ?? []
+        // Whole-table hits are scanned without cell boundaries (a tab is just text to the
+        // model), so a hit may span into the next column or land inside a business cell.
+        // Keep only hits contained in one non-business cell; per-record views supply the
+        // clipped detections for every cell.
+        const cells = targets.flatMap(target => target.leaf && !target.business ? [target.leaf] : [])
+        const raw = cells.length
+          ? rawSpans.filter(([start, end]) => cells.some(cell => start >= cell.start && end <= cell.end))
+          : rawSpans.filter(([start, end, kind]) => !business.some(target =>
+              /^(?:phone|bank|identity|account|private_date)$/.test(kind) && start < target.offset + target.value.length && target.offset < end))
         const direct = [...raw, ...targets.flatMap(target => target.business ? [] : spansInPrivacyRange(relevant.get(target.source) ?? [], target.start, target.end)
           .map(([start, end, kind]): ModelSpan => [target.offset + start, target.offset + end, kind]))]
         const supplemental: PrivacyCandidate[] = []
@@ -355,11 +363,15 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
         nerIncomplete = true
         plan = prepareGatewayPrivacyBody(original, scope, options, undefined, aliasFor, attachmentAlias, fieldLookup)
       }
-      if (plan.fallback) throw Error('本机脱敏未完成，本次未发送。')
-      const finalPlan = plan
       signal?.throwIfAborted()
       if (owner && !current()) throw Error('登录状态已变更，本次未发送。')
       if (version !== preferenceVersion) throw Error('隐私设置已变更，请重新发送。')
+      if (plan.fallback) {
+        plan.dispose()
+        log.warn('local privacy projection unavailable; continuing without projection')
+        return { payload, omitTrace: true, coverageIncomplete: true }
+      }
+      const finalPlan = plan
       const projected = plan.tokenPrefix ? JSON.parse(plan.body) as Record<string, unknown> : undefined
       const aliases = new Map<string, ClientPrivacyCategory>()
       if (plan.tokenPrefix) for (const match of plan.body.matchAll(tokenPattern)) {
