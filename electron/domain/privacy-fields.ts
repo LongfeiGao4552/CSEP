@@ -7,7 +7,7 @@ export const privacyFieldLocationsSchema = z.array(z.object({
 }).strict()).max(400)
 export type PrivacyFieldLocations = z.infer<typeof privacyFieldLocationsSchema>
 
-export type PrivacyFieldSpan = { start: number; end: number; field: string }
+export type PrivacyFieldSpan = { start: number; end: number; field: string; column?: string }
 export type PrivacyFieldLookup = (resultText: string, callId: string) => PrivacyFieldLocations | undefined
 
 const privacyPath = privacyFieldLocationsSchema.element.shape.path
@@ -47,6 +47,25 @@ export function privacyRecordView<T extends ScanCell>(cells: readonly T[]) {
   return { text, targets }
 }
 
+export function* privacyValueFragments(value: string, field = '') {
+  // The shipped Unigram tokenizer has no byte fallback; leave space for normalization and special tokens.
+  const budget = Math.max(64, 320 - field.normalize('NFKC').length - 2)
+  const units: Array<{ offset: number; cost: number }> = []
+  let offset = 0
+  for (const character of value) {
+    units.push({ offset, cost: Math.max(1, character.normalize('NFKC').length) })
+    offset += character.length
+  }
+  let end = 0, cost = 0
+  for (let start = 0; start < units.length;) {
+    while (end < units.length && cost + units[end].cost <= budget) cost += units[end++].cost
+    const from = units[start].offset
+    yield { value: value.slice(from, units[end]?.offset ?? value.length), offset: from }
+    if (end === units.length) break
+    do { cost -= units[start++].cost } while (cost > Math.min(96, Math.floor(budget / 3)))
+  }
+}
+
 type TextCell = ScanCell & { sourceStart: number; sourceEnd: number; column: string; address?: string }
 
 const absentColumnValue = /^(?:n\/?a|n\/d|null|undefined|none|无|暂无|不适用|[-—–]+|\[\[SEP_[^\r\n]*\]\]|\[FORMULA_RESULT_NOT_CACHED\])$/iu
@@ -79,6 +98,41 @@ export function samplePrivacyColumn<T extends { value: string }>(cells: readonly
   return Array.from({ length: 32 }, (_, index) => distinct[Math.floor(index * (distinct.length - 1) / 31)]!)
 }
 const labelCell = /^[\p{L}_][\p{L}\p{N} _./（）()-]{0,63}$/u
+
+export const hasDatabaseTsvHeading = (text: string) => /^[ \t]*Results:[ \t]*(?:\r\n|\n|\r)/i.test(text)
+
+/** The MCP renders values without escaping. Validate shape before assigning any column. */
+export function databaseTsvCells(text: string): Array<TextCell & { row: number }> | undefined {
+  if (!hasDatabaseTsvHeading(text)) return
+  const lines = [...text.matchAll(/[^\r\n]*(?:\r\n|\n|\r|$)/g)].map(match => ({
+    value: match[0].replace(/[\r\n]+$/, ''), start: match.index!,
+  }))
+  let last = lines.length - 1
+  while (last > 0 && /^[ ]*$/.test(lines[last].value)) last--
+  const footer = /^Total rows:[ \t]*(\d+)[ \t]*$/i.exec(lines[last].value)
+  if (!footer) return
+  const count = Number(footer[1])
+  let head = 1
+  while (head < last && /^[ ]*$/.test(lines[head].value)) head++
+  if (head + 1 >= last || !/^-{3,}[ \t]*$/.test(lines[head + 1].value)) return
+  const fields = lines[head].value.split('\t').map(value => value.trim())
+  if (fields.length > 256 || fields.some(value => !value || value.length > 80 || /[\x00-\x1f]/.test(value))) return
+  const first = head + 2
+  const end = first + count
+  if (!Number.isSafeInteger(count) || end > last || count * fields.length > 50_000 ||
+    lines.slice(end, last).some(line => !/^[ ]*$/.test(line.value))) return
+  const cells: Array<TextCell & { row: number }> = []
+  for (let i = first; i < end; i++) {
+    const values = lines[i].value.split('\t')
+    if (values.length !== fields.length) return
+    let offset = lines[i].start
+    for (const [j, value] of values.entries()) {
+      if (value.trim()) cells.push({ row: i - first, field: fields[j], column: String(j), value, sourceStart: offset, sourceEnd: offset + value.length })
+      offset += value.length + 1
+    }
+  }
+  return cells
+}
 
 /** Recognize a bounded table section; never infer columns from arbitrary one-column prose. */
 export function* privacyTextRecordViews(text: string, classify: (field: string) => string | undefined) {

@@ -362,6 +362,75 @@ test('never applies whole-table NER hits that cross a cell boundary or land in a
   } finally { restoreSettings(); await rm(dir, { recursive: true, force: true }) }
 })
 
+test('projects database TSV cell hits back into the exact wire text across protocols', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sep-db-tsv-'))
+  const uninstall = installClientPrivacy(dir, () => {})
+  const args = { args: ['query', 'SELECT * FROM fixture'] }
+  const marker = '林小禾', phone = '13900001234'
+  const long = '备'.repeat(850) + '😀' + marker + '尾'
+  const row = (a: string, b: string, note: string) => `${a}\t${b}\t${phone}\t0012.50\t${note}\t${phone}`
+  const wrap = (header: string, rows: string[], count = rows.length) => ['Results:', '', header, '-------', ...rows, '', `Total rows: ${count}`].join('\r\n')
+  const source = wrap('经办\t经办\t订单号\t金额\t备注\t手机号', [row(marker, '采购部', long), row('甲乙', '仓库', '备注"含引号'), row('丙丁', '', '普通')])
+  const scanInputs: string[] = []
+  const scan = async (texts: readonly string[]): Promise<ModelSpan[][]> => texts.map(text => {
+    scanInputs.push(text)
+    if (!/^(?:经办|备注): /u.test(text)) return []
+    const at = text.indexOf(marker)
+    return at < 0 ? [] : [[at, at + marker.length, 'person']]
+  })
+  const responses = (output: string) => ({ input: [{ type: 'function_call', call_id: 'db', name: 'database_execute', arguments: JSON.stringify(args) },
+    { type: 'function_call_output', call_id: 'db', output }] })
+  const chat = (content: string) => ({ messages: [{ role: 'assistant', tool_calls: [{ id: 'db', function: { name: 'database_execute', arguments: JSON.stringify(args) } }] },
+    { role: 'tool', tool_call_id: 'db', content }] })
+  const messages = (text: string) => ({ messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'db', name: 'database_execute', input: args }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'db', content: [{ type: 'text', text }] }] }] })
+  try {
+    await setClientPrivacySettings({ enabled: true, nerEnabled: true, types: ['person', 'phone'], columnThreshold: 0.35 })
+    for (const [protocol, request, read] of [
+      ['responses', responses, value => (value as ReturnType<typeof responses>).input[1].output!],
+      ['chat/completions', chat, value => (value as ReturnType<typeof chat>).messages.find(message => message.role === 'tool')!.content!],
+      ['messages', messages, value => ((value as { messages: Array<{ content: Array<{ content?: Array<{ text: string }> }> }> }).messages[1].content[0].content!)[0].text],
+    ] as const satisfies readonly (readonly ['responses' | 'chat/completions' | 'messages', (text: string) => unknown, (value: unknown) => string])[]) {
+      const payload = request(source)
+      const plan = await createClientPrivacySession(`db-${protocol}`, scan)(payload, undefined, protocol)
+      try {
+        const wire = read(plan.payload)
+        assert.equal(read(payload), source)
+        assert.equal(typeof wire, 'string', protocol)
+        assert.equal(plan.restore?.restoreText(wire) === source, true, protocol)
+        assert.equal(plan.coverageIncomplete, false, protocol)
+        assert.doesNotMatch(wire, /林小禾|经办: |备注: /u)
+        const rows = wire.split('\r\n').slice(4, 7).map(line => line.split('\t'))
+        assert.deepEqual(rows.map(r => r.slice(1, 4)), [['采购部', phone, '0012.50'], ['仓库', phone, '0012.50'], ['', phone, '0012.50']])
+        assert.match(rows[0][0], /\[\[SEP_PERSON_/u)
+        assert.match(rows[0][4], /😀\[\[SEP_PERSON_/u)
+        assert.equal(rows[1][4], '备注"含引号')
+        assert.ok(rows.every(r => /^\[\[SEP_PHONE_/.test(r[5])))
+      } finally { plan.restore?.dispose() }
+    }
+    assert.ok(scanInputs.filter(text => text.startsWith('备注: ') && text.includes('备')).length >= 4)
+    assert.ok(scanInputs.some(text => text.startsWith('备注: ') && text.includes('😀' + marker)))
+    assert.ok(!scanInputs.some(text => text.includes('\t') || text.startsWith('Results:')))
+
+    const malformed = wrap('备注\t金额', [`手机号：${phone}\t附加制表符\t0012.50`, '额外换行'], 1)
+    const degraded = await createClientPrivacySession('db-malformed', async texts => texts.map(() => []))(responses(malformed))
+    try {
+      const wire = (degraded.payload as ReturnType<typeof responses>).input[1].output!
+      assert.equal(degraded.coverageIncomplete, true)
+      assert.doesNotMatch(wire, /13900001234/u)
+      assert.equal(degraded.restore?.restoreText(wire), malformed)
+    } finally { degraded.restore?.dispose() }
+    const stillRules = await createClientPrivacySession('db-rules-only', async () => undefined)(responses(source))
+    try {
+      const wire = (stillRules.payload as ReturnType<typeof responses>).input[1].output!
+      assert.equal(stillRules.nerIncomplete, true)
+      assert.match(wire, /\[\[SEP_PHONE_/u)
+      assert.match(wire, /\t13900001234\t0012\.50\t/u)
+      assert.equal(stillRules.restore?.restoreText(wire), source)
+    } finally { stillRules.restore?.dispose() }
+  } finally { uninstall(); await rm(dir, { recursive: true, force: true }) }
+})
+
 test('uses the original text for NER and merges rule-only, NER-only and duplicate matches across entrances', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'csep-privacy-original-'))
   installClientPrivacy(dir, () => {})

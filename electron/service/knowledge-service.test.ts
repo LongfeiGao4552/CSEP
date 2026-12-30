@@ -38,9 +38,9 @@ it('uploads only the reviewed Markdown draft for new documents and replacements'
   await assert.rejects(service.execute({ ...request, action: 'uploadDocument', file, idempotencyKey: requestId }), /原文件未上传/u)
   for (const docId of [undefined, 'doc']) {
     const draft = await service.execute({ ...request, action: 'prepareDocument', file, docId })
-    assert.match(draft.markdown, /\[手机号已隐藏\].*\n.*示例姓名/u)
+    assert.match(draft.markdown, /\[手机号已隐藏\].*\n.*\[姓名已隐藏\]/u)
     assert.match(draft.markdown, /\[地址已隐藏\].*；订单号：ORD-001/u)
-    assert.doesNotMatch(draft.markdown, /13900001234|合成街|\[\[SEP_/u)
+    assert.doesNotMatch(draft.markdown, /13900001234|示例姓名|合成街|\[\[SEP_/u)
     const confirm = { requestId: randomUUID(), kbId: 'kb', draftId: draft.draftId, idempotencyKey: randomUUID() }
     const before = calls.length
     memberId = 'other'

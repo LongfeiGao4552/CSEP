@@ -1395,15 +1395,25 @@ describe('conversation attachments through the real Pi SDK', () => {
     assert.equal(file.extractedText, body)
   })
 
-  it('masks PDF and Word text reversibly without removing the PDF page image', async () => {
+  it('masks document and source attachments on the actual wire without removing the PDF page image', async () => {
     const { createAttachmentAliasRegistry, createConversationAttachmentPrivacy, prepareConversationAttachments } = await import('../../runtime/conversation-attachments')
     const { documentMediaType } = await import('../../../src/shared/document-formats')
     const dir = await mkdtemp(join(tmpdir(), 'sep-document-privacy-'))
     const uninstall = installClientPrivacy(dir, () => {})
     try {
       await setClientPrivacySettings({ enabled: true, nerEnabled: false, types: ['phone'] })
-      for (const ext of ['pdf', 'doc', 'docx']) {
-        const body = '手机号：13900001234\n订单号：ORDER-001'
+      const fixtures = {
+        pdf: '手机号：13900001234\n订单号：ORDER-001',
+        doc: '手机号：13900001234\n订单号：ORDER-001',
+        docx: '手机号：13900001234\n订单号：ORDER-001',
+        pptx: 'ppt/slides/slide1.xml\n手机号：13900001234\n订单号：ORDER-001',
+        html: '<p>手机号：13900001234</p><p>ORDER-001</p>',
+        ts: 'const phone = "13900001234"; const orderId = "ORDER-001";',
+        yaml: 'phone: "13900001234"\norderId: ORDER-001',
+        xml: '<row><phone>13900001234</phone><orderId>ORDER-001</orderId></row>',
+        json: '{ "phone": "13900001234", "orderId": "ORDER-001" }',
+      }
+      for (const [ext, body] of Object.entries(fixtures)) {
         const file = { attachmentId: `file-${ext}`, sha256: 'a'.repeat(64), displayName: `notes.${ext}`,
           mediaType: documentMediaType(ext)!, byteLength: Buffer.byteLength(body), extractionStatus: 'ready', extractedText: body,
           readPath: `/local/notes.${ext}` }

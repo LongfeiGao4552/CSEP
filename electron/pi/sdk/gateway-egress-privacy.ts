@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { columnSampleKey, delimitedPrivacyFields, privacyHeaders, privacyRecordView, type PrivacyFieldLookup, type PrivacyFieldSpan } from '../../domain/privacy-fields';
+import { columnSampleKey, databaseTsvCells, delimitedPrivacyFields, hasDatabaseTsvHeading, privacyHeaders, privacyRecordView, type PrivacyFieldLookup, type PrivacyFieldSpan } from '../../domain/privacy-fields';
 import { fileExtension, isSpreadsheetFormat } from '../../../src/shared/document-formats';
 const coreKinds = ['bank', 'identity', 'phone', 'address'] as const;
 type ExtraKind = Exclude<Kind, (typeof coreKinds)[number]>;
@@ -666,6 +666,9 @@ function applyToolPolicies(
       const apply = (source: unknown) => (obj: ToolObject) => {
         if (!applyFields(obj, source, id)) handle(call, args, obj);
       };
+      // The TSV path is handled by the ordinary projection with cell boundaries.
+      const databaseTsv = (source: unknown) => call.name === 'database_execute' && databaseQueryArgs(args) &&
+        typeof source === 'string' && hasDatabaseTsvHeading(source);
       // Bind only after checking pairing and operation. Scripts may consume nested JSON budgets.
       const binding = ['database_execute', 'xlsx_file', 'conversation_attachment'].includes(call.name)
         ? [group, id, call.name, call.field, output.field, args] : undefined;
@@ -676,10 +679,10 @@ function applyToolPolicies(
         }
         for (const block of value) {
           const b = asObject(block);
-          if (b && (b.type === 'text' || b.type === 'input_text' || b.type === 'output_text'))
+          if (b && (b.type === 'text' || b.type === 'input_text' || b.type === 'output_text') && !databaseTsv(b.text))
             editJson(b, 'text', apply(b.text), fieldLookup?.(String(b.text), id) ? undefined : binding);
         }
-      } else editJson(output.owner, output.field, apply(value), fieldLookup?.(String(value), id) ? undefined : binding);
+      } else if (!databaseTsv(value)) editJson(output.owner, output.field, apply(value), fieldLookup?.(String(value), id) ? undefined : binding);
     }
   }
 }
@@ -740,10 +743,17 @@ function safeToolReceipt(name: string, value: unknown): boolean {
   }
 }
 
-function exemptToolResults(body: ToolObject): WeakSet<ToolObject> {
+function databaseQueryArgs(raw: unknown): boolean {
+  try {
+    const args = asObject(typeof raw === 'string' && raw.length <= 128_000 ? JSON.parse(raw) : raw)?.args;
+    return Array.isArray(args) && args.length === 2 && args[0] === 'query' && typeof args[1] === 'string';
+  } catch { return false; }
+}
+
+function exemptToolResults(body: ToolObject, databaseQueries?: WeakSet<ToolObject>): WeakSet<ToolObject> {
   const exempt = new WeakSet<ToolObject>();
   for (const group of ['input', 'messages']) {
-    const calls = new Map<string, { name: string; index: number; type: string } | null>();
+    const calls = new Map<string, { name: string; index: number; type: string; args?: unknown } | null>();
     const results = new Map<string, { owner: ToolObject; field: string; index: number; type: string } | null>();
     const register = <T>(map: Map<string, T | null>, id: unknown, value: T) => {
       if (typeof id === 'string' && id.length > 0 && id.length <= 256) map.set(id, map.has(id) ? null : value);
@@ -752,17 +762,17 @@ function exemptToolResults(body: ToolObject): WeakSet<ToolObject> {
       const item = asObject(raw);
       if (!item) continue;
       if (group === 'input') {
-        if (item.type === 'function_call') register(calls, item.call_id, { name: String(item.name ?? ''), index, type: 'responses' });
+        if (item.type === 'function_call') register(calls, item.call_id, { name: String(item.name ?? ''), index, type: 'responses', args: item.arguments });
         if (item.type === 'function_call_output') register(results, item.call_id, { owner: item, field: 'output', index, type: 'responses' });
       } else {
         if (item.role === 'tool') register(results, item.tool_call_id, { owner: item, field: 'content', index, type: 'chat' });
         if (item.role === 'assistant') for (const raw of asList(item.tool_calls)) {
           const call = asObject(raw), fn = asObject(call?.function);
-          if (call && fn) register(calls, call.id, { name: String(fn.name ?? ''), index, type: 'chat' });
+          if (call && fn) register(calls, call.id, { name: String(fn.name ?? ''), index, type: 'chat', args: fn.arguments });
         }
         for (const raw of asList(item.content)) {
           const block = asObject(raw);
-          if (item.role === 'assistant' && block?.type === 'tool_use') register(calls, block.id, { name: String(block.name ?? ''), index, type: 'messages' });
+          if (item.role === 'assistant' && block?.type === 'tool_use') register(calls, block.id, { name: String(block.name ?? ''), index, type: 'messages', args: block.input });
           if (item.role === 'user' && block?.type === 'tool_result') register(results, block.tool_use_id, { owner: block, field: 'content', index, type: 'messages' });
         }
       }
@@ -771,6 +781,8 @@ function exemptToolResults(body: ToolObject): WeakSet<ToolObject> {
       const call = calls.get(id);
       if (!result || !call || call.index >= result.index || call.type !== result.type) continue;
       const { owner, field, type } = result;
+      if (databaseQueries && call.name === 'database_execute' && databaseQueryArgs(call.args) &&
+        owner.is_error !== true && owner.isError !== true && (owner.status === undefined || owner.status === 'completed')) databaseQueries.add(owner);
       const keys = type === 'responses' ? ['type', 'id', 'call_id', 'output', 'status']
         : type === 'chat' ? ['role', 'tool_call_id', 'content', 'name'] : ['type', 'tool_use_id', 'content', 'is_error'];
       if (Object.keys(owner).every(key => keys.includes(key)) && (owner.is_error === undefined || owner.is_error === false) &&
@@ -815,7 +827,7 @@ function visitToolText(value: unknown, edit: (text: string, path: readonly (stri
 }
 
 // Only transform model-bound copies; tool content is optional for local input-only testing.
-type PrivacyResultLeaf = { id: string; resultText: string; path: readonly (string | number)[] };
+type PrivacyResultLeaf = { id: string; resultText: string; path: readonly (string | number)[]; databaseQuery?: true };
 
 /** Recover row/field context for any JSON tool result, not just a named connector. */
 export function* structuredPrivacyRecordViews(source: string) {
@@ -923,12 +935,14 @@ export function visitClientPrivacyText(body: unknown, edit: (text: string, sourc
   const input = doc?.input ?? doc?.messages;
   if (typeof doc?.input === 'string') { doc.input = edit(doc.input, 'user'); return; }
   if (!doc || !Array.isArray(input)) return;
-  const exempt = maskTools ? exemptToolResults(doc) : undefined;
+  const databaseQueries = new WeakSet<ToolObject>();
+  const exempt = maskTools ? exemptToolResults(doc, databaseQueries) : undefined;
   function visitResult(owner: ToolObject, field: string) {
     if (exempt?.has(owner)) return;
     const id = owner.call_id ?? owner.tool_call_id ?? owner.tool_use_id;
     const visit = (body: unknown) => visitToolText(body, (text, path) => edit(text, 'tool',
-      typeof body === 'string' && typeof id === 'string' ? { id, resultText: body, path } : undefined));
+      typeof body === 'string' && typeof id === 'string' ? { id, resultText: body, path,
+        ...(path.length === 0 && databaseQueries.has(owner) ? { databaseQuery: true as const } : {}) } : undefined));
     const value = owner[field];
     owner[field] = Array.isArray(value) ? value.map(part => {
       const block = asObject(part);
@@ -1259,6 +1273,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
   // Track incomplete fragments independently: one unsupported tool must not invalidate unrelated history.
   let incompleteCount = 0, visited = 0;
   let exemptResults: WeakSet<ToolObject> | undefined;
+  const databaseQueries = new WeakSet<ToolObject>();
   // A failed RNG must fall back to observation, never to a predictable request ID.
   let nonce: string;
   let context: ReturnType<typeof deriveKey>;
@@ -1640,6 +1655,36 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
     }
     return plain(source);
   }
+  function databaseText(source: string): string {
+    const cells = databaseTsvCells(source);
+    if (!cells) {
+      incompleteCount++;
+      // No reliable column mapping: retain ordinary prose rules, without crossing visible separators.
+      return source.split(/([\t\r\n]+)/).map((part, index) => index % 2 ? part : scan(part)).join('');
+    }
+    let cursor = 0, projected = '';
+    for (const cell of cells) {
+      if (isPrivacyBusinessField(cell.field)) continue;
+      const value = maskField(cell.field, cell.value);
+      const maskedCell = typeof value === 'string' ? scan(value) : cell.value;
+      if (maskedCell === cell.value) continue;
+      projected += source.slice(cursor, cell.sourceStart) + maskedCell;
+      cursor = cell.sourceEnd;
+    }
+    return cursor ? projected + source.slice(cursor) : source;
+  }
+  function projectDatabaseResult(value: unknown, key: string, depth: number, embedded: number, inAddress: boolean): unknown {
+    if (typeof value === 'string' && hasDatabaseTsvHeading(value)) return databaseText(value);
+    if (Array.isArray(value) && value.some(part => {
+      const block = asObject(part);
+      return block && textBlockTypes.has(String(block.type)) && typeof block.text === 'string' && hasDatabaseTsvHeading(block.text);
+    })) return value.map(part => {
+      const block = asObject(part);
+      return block && textBlockTypes.has(String(block.type)) && typeof block.text === 'string' && hasDatabaseTsvHeading(block.text)
+        ? { ...block, text: databaseText(block.text) } : walk(part, key, depth + 2, embedded, inAddress);
+    });
+    return walk(value, key, depth + 1, embedded, inAddress);
+  }
   function plain(source: string): string {
     const fields = sourceFields?.text === source ? sourceFields.fields : delimitedPrivacyFields(source, columnKey);
     if (fields.length) {
@@ -2007,7 +2052,9 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
             field,
             (exemptResult && (field === 'output' || field === 'content')) ||
             (!maskTools && envelope && record.role === 'assistant' && /^(?:toolcalls|functioncall)$/.test(normalizedKey(field)))
-              ? item : envelope && record.role === 'assistant' && /^(?:reasoning|reasoningcontent|reasoningdetails|thinking|signature)$/.test(normalizedKey(field))
+              ? item : databaseQueries.has(record) && (field === 'output' || field === 'content')
+              ? projectDatabaseResult(item, field, depth, embedded, inAddress)
+              : envelope && record.role === 'assistant' && /^(?:reasoning|reasoningcontent|reasoningdetails|thinking|signature)$/.test(normalizedKey(field))
               ? (item ? (incompleteCount++, item) : item)
               : staticPromptSections?.length && !embedded && depth === 1 && (group === 'input' || group === 'messages') &&
                 (record.role === 'system' || record.role === 'developer') && field === 'content'
@@ -2026,7 +2073,7 @@ function projectBody(original: string, scope?: PrivacyTaskScope, options?: Incre
     const parsed = doc.parsed;
     literals = doc.literals;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return result(original, true);
-    if (maskTools) exemptResults = exemptToolResults(parsed as ToolObject);
+    if (maskTools) exemptResults = exemptToolResults(parsed as ToolObject, databaseQueries);
     if (options && context.mode !== 'request') {
       task = createHmac('sha256', context.key).update('projection-task-v1').digest('hex');
       incremental.enabled = true;

@@ -1,5 +1,6 @@
 import { attachmentRefSchema, type AttachmentRef } from '../../src/shared/attachment-contracts'
-import { attachmentSpreadsheetFormat, fileExtension, isConversationDocumentMediaType } from '../../src/shared/document-formats'
+import { attachmentSourceFormat, attachmentSpreadsheetFormat, fileExtension, isConversationDocumentMediaType } from '../../src/shared/document-formats'
+import { redactAttachmentSource } from './attachment-source-privacy'
 import { logger } from '../common/logger'
 import { clientPrivacySettings } from '../pi/sdk/client-privacy'
 import type { ConversationPrivacyStatus } from '../../src/shared/conversation-privacy'
@@ -57,7 +58,7 @@ export function createConversationAttachmentPrivacy(
   // change which original files may be read by an authorized local tool.
   const protects = (item: ResolvedAttachmentInput, enabled: boolean) => enabled && protectsText(item)
   const preparesCopy = (item: ResolvedAttachmentInput, enabled: boolean) => enabled &&
-    (protectsText(item) || isConversationDocumentMediaType(item.mediaType) || !!attachmentSpreadsheetFormat(item) || item.mediaType === 'application/json')
+    (protectsText(item) || isConversationDocumentMediaType(item.mediaType) || !!attachmentSpreadsheetFormat(item) || !!attachmentSourceFormat(item))
   function displayName(item: ResolvedAttachmentInput, enabled: boolean) {
     if (!enabled || !protectsText(item)) return item.displayName
     const ext = fileExtension(item.displayName)
@@ -65,7 +66,8 @@ export function createConversationAttachmentPrivacy(
   }
   async function draft(item: ResolvedAttachmentInput, requestSignal = signal, inline = false, page?: number) {
     requestSignal.throwIfAborted()
-    const document = isConversationDocumentMediaType(item.mediaType)
+    const format = attachmentSourceFormat(item)
+    const document = isConversationDocumentMediaType(item.mediaType) || !!format
     const original = { protected: false, text: item.extractedText ?? '' } as const
     const settings = await turnSettings().catch(error => {
       if (!document) throw error
@@ -85,7 +87,7 @@ export function createConversationAttachmentPrivacy(
       return original
     }
     const text = item.extractedText
-    if ((!document && item.extractionStatus !== 'ready') || !text?.trim() || unsafeTextData.test(text)) {
+    if ((!document && item.extractionStatus !== 'ready') || !text?.trim() || (!format && unsafeTextData.test(text))) {
       if (document) return original
       reportUnsent(item.attachmentId)
       return { protected: true, status: 'TEXT_ATTACHMENT_UNAVAILABLE' } as const
@@ -107,6 +109,20 @@ export function createConversationAttachmentPrivacy(
         try {
           const deadline = AbortSignal.any([requestSignal, AbortSignal.timeout(45_000)])
           let nerIncomplete = false
+          const officeFields = item.privacyFields?.some(field => field.column) ? item.privacyFields : undefined
+          if (format || officeFields) {
+            const masked = await redactAttachmentSource(text, format ?? 'presentation', { ...settings, threshold }, requestSignal, scan,
+              aliases.replace, () => { nerIncomplete = true }, officeFields, deadline, fileExtension(item.displayName)).catch(() => {
+              requestSignal.throwIfAborted()
+              log.debug('attachment structure unavailable; using text privacy', { mediaType: item.mediaType })
+              nerIncomplete = settings.nerEnabled
+              return undefined
+            })
+            if (masked !== undefined) {
+              requestSignal.throwIfAborted()
+              return stillCurrent(await loadSettings()) ? { text: masked, nerIncomplete } : undefined
+            }
+          }
           let spans: Awaited<ReturnType<typeof scanDocumentPrivacyText>> = []
           const supplemental: PrivacyCandidate[] = []
           try {
@@ -207,8 +223,8 @@ export function createConversationAttachmentPrivacy(
     const entries: string[] = []
     let inlineUnits = inlineTextLimit
     for (const item of items) {
-      const document = isConversationDocumentMediaType(item.mediaType)
-      // Keep the original inline delivery policy for PDF/Word; only replace its text.
+      const document = isConversationDocumentMediaType(item.mediaType) || !!attachmentSourceFormat(item)
+      // Keep the original inline delivery policy for documents and source attachments.
       const enabled = !document && (await turnSettings()).enabled
       const budgetedCopy = preparesCopy(item, enabled)
       if (!budgetedCopy && !item.extractedText) continue
@@ -360,12 +376,13 @@ export async function prepareConversationAttachments(input: {
     const result = await store.renderTaskPdfPage!(scope, taskId, { attachmentId: id, sha256: item.sha256 }, page, combinedSignal)
     assertActive(combinedSignal)
     if (!input.canRead(item)) throw new Error('Attachment is not available for PDF page viewing in this conversation.')
-    if (!input.privacy || !result.text) return result
-    const draft = await input.privacy.draft({ ...item, extractedText: result.text,
-      extractionStatus: result.textTruncated ? 'partial' : 'ready' }, combinedSignal, false, page)
+    const { privacyFields, ...pageResult } = result
+    if (!input.privacy || !pageResult.text) return pageResult
+    const draft = await input.privacy.draft({ ...item, extractedText: pageResult.text, privacyFields, privacyScanRanges: undefined,
+      extractionStatus: pageResult.textTruncated ? 'partial' : 'ready' }, combinedSignal, false, page)
     assertActive(combinedSignal)
     if (!input.canRead(item)) throw new Error('Attachment is not available for PDF page viewing in this conversation.')
-    return { ...result, text: draft.text ?? result.text }
+    return { ...pageResult, text: draft.text ?? pageResult.text }
   }
   return { history, reader }
 }

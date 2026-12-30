@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { attachmentPrivacyFieldsSchema } from './attachment-extraction'
 
 export const PDF_MEDIA_TYPE = 'application/pdf'
 export const PDF_PAGE_IMAGE_MAX_EDGE = 1800
@@ -12,6 +13,7 @@ export const pdfPageResultSchema = z.object({
   height: z.number().int().positive().max(PDF_PAGE_IMAGE_MAX_EDGE),
   text: z.string().max(4000),
   textTruncated: z.boolean(),
+  privacyFields: attachmentPrivacyFieldsSchema.optional(),
   bytes: z.instanceof(Uint8Array).refine(bytes => bytes.length >= 4 && bytes.length <= PDF_PAGE_IMAGE_MAX_BYTES &&
     bytes[0] === 0xff && bytes[1] === 0xd8 && bytes.at(-2) === 0xff && bytes.at(-1) === 0xd9),
 }).strict()
