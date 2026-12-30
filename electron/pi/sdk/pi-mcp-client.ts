@@ -249,8 +249,11 @@ function customToolDirectory(config: McpServerConfig, tools: Tool[]): Tool[] {
     return tool.name.length > 0 && tool.name.length <= 128 && !/[\p{Cc}\p{Bidi_Control}]/u.test(tool.name) &&
       descriptor.length <= 32_768 && !secrets.some(secret => descriptor.includes(secret))
   })
-  if (!usable.length || usable.length > 128 || new Set(usable.map(tool => tool.name)).size !== usable.length) {
-    throw new Error('MCP tool directory is unavailable.')
+  if (!tools.length) throw customDiscoveryError('MCP 服务没有返回工具。请确认服务已开放工具访问，并检查账号权限。')
+  if (!usable.length) throw customDiscoveryError('MCP 服务返回的工具定义无法使用。请联系服务商检查工具名称和参数定义。')
+  if (usable.length > 128) throw customDiscoveryError('MCP 服务返回的可用工具超过 128 个。请使用工具数量更少的端点。')
+  if (new Set(usable.map(tool => tool.name)).size !== usable.length) {
+    throw customDiscoveryError('MCP 服务返回了重复的工具名称。请联系服务商修复工具列表。')
   }
   return usable
 }
@@ -259,14 +262,15 @@ function customDiscoveryError(message: string) {
   return appError('INVALID_ARGUMENT', { message })
 }
 
-function customProbeHttpMessage(response: Response): string {
-  const status = response.status
-  if (status === 429) return 'MCP 服务限制了请求频率（429）。请稍后重试，并检查账号配额。'
-  if (status >= 500) return `MCP 服务或其网关暂时出错（HTTP ${status}）。请稍后重试，持续失败时联系服务商。`
+function customProbeHttpMessage(status: number): string {
   if (status >= 300 && status < 400) return 'MCP 地址返回了重定向。请直接填写服务商提供的最终 Streamable HTTP 地址。'
-  if (status === 404 || status === 405) return `MCP 端点不存在或不接受 POST（HTTP ${status}）。请核对完整的 Streamable HTTP 地址及路径。`
-  if (status === 415 || status === 406) return `端点不接受当前 MCP 请求格式（HTTP ${status}）。请确认配置的是 Streamable HTTP 端点。`
-  return `MCP 服务拒绝了连接请求（HTTP ${status}）。请核对服务地址和服务商要求的请求头。`
+  if (status === 404) return '找不到 MCP 端点。请核对服务商提供的完整地址和路径。'
+  if (status === 405) return '此地址不接受 MCP 连接请求。请确认填写的是 Streamable HTTP 端点。'
+  if (status === 406 || status === 415) return '端点不接受当前 MCP 请求格式。请确认配置的是 Streamable HTTP 端点。'
+  if (status === 408 || status === 504) return 'MCP 服务或网关等待超时。请稍后重试，持续失败时联系服务商。'
+  if (status === 429) return 'MCP 服务限制了请求频率。请稍后重试，并检查账号配额。'
+  if (status >= 500) return 'MCP 服务或其网关暂时出错。请稍后重试，持续失败时联系服务商。'
+  return 'MCP 服务拒绝了连接请求。请核对服务地址和服务商要求的请求头。'
 }
 
 export class CustomMcpOAuthChallenge extends AppError {
@@ -280,29 +284,41 @@ export class CustomMcpOAuthChallenge extends AppError {
   get challenge(): { metadataUrl?: URL; scope?: string } { return this.#challenge }
 }
 
-function customDiscoveryFetch(config: McpServerConfig, registry: { signal: AbortSignal; detectOAuth: boolean }): typeof fetch {
+function customDiscoveryFetch(config: McpServerConfig, deadline: AbortSignal,
+  registry?: { detectOAuth: boolean }): typeof fetch {
   const headers = config.transport.type === 'streamable-http' ? Object.keys(config.transport.headers ?? {}) : []
   return async (input, init) => {
-    const signal = init?.signal ? AbortSignal.any([registry.signal, init.signal]) : registry.signal
+    const signal = init?.signal ? AbortSignal.any([deadline, init.signal]) : deadline
     const response = await fetch(input, { ...init, signal, redirect: 'manual' })
     if (response.ok) return response
     void response.body?.cancel().catch(() => undefined)
     if (init?.method !== 'POST') return new Response(null, { status: response.status })
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 401) {
       const challenge = response.headers.get('www-authenticate') ?? ''
-      if (response.status === 401 && registry.detectOAuth &&
-        !headers.some(name => name.toLowerCase() === 'authorization') && /^Bearer(?:\s|$)/i.test(challenge)) {
+      if (registry?.detectOAuth && !headers.some(name => name.toLowerCase() === 'authorization') &&
+        /^Bearer(?:\s|$)/i.test(challenge)) {
         const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(response)
         throw new CustomMcpOAuthChallenge({ metadataUrl: resourceMetadataUrl, scope })
       }
-      if (response.status === 403) {
-        throw appError(registry.detectOAuth ? 'MCP_CREDENTIALS_REQUIRED' : 'MCP_OAUTH_FAILED', {
-          message: 'MCP 服务拒绝访问（403）。请检查账号权限和请求头，更新凭据后重试。',
-        })
-      }
-      throw appError(registry.detectOAuth ? 'MCP_CREDENTIALS_REQUIRED' : 'MCP_OAUTH_FAILED')
+      if (registry?.detectOAuth === false) throw appError('MCP_OAUTH_FAILED', {
+        message: 'MCP 服务未接受 OAuth 授权凭据。请重新发起浏览器授权，或联系服务商检查账号权限。',
+      })
+      const { resourceMetadataUrl } = extractWWWAuthenticateParams(response)
+      const message = headers.length
+        ? 'MCP 服务未接受当前请求头中的认证信息。请核对所需请求头、令牌格式和有效期。'
+        : resourceMetadataUrl
+          ? '此 MCP 服务要求 OAuth 授权。请在「MCP 服务管理」导入服务商提供的 Registry 记录并进行浏览器授权，或按其文档配置 Access Token。'
+          : '此 MCP 服务要求认证。请按服务商文档在 headers 中填写所需的令牌或 API Key。'
+      throw appError('MCP_CREDENTIALS_REQUIRED', { message })
     }
-    throw customDiscoveryError(customProbeHttpMessage(response))
+    if (response.status === 403) {
+      const { error } = extractWWWAuthenticateParams(response)
+      const message = error === 'insufficient_scope'
+        ? 'MCP 服务报告凭据权限范围不足。请授予访问此服务所需的权限，再更新凭据或重新授权。'
+        : 'MCP 服务拒绝访问。请确认账号有权访问此服务，或向服务商确认是否限制访问来源。'
+      throw appError('MCP_CREDENTIALS_REQUIRED', { message })
+    }
+    throw customDiscoveryError(customProbeHttpMessage(response.status))
   }
 }
 
@@ -324,9 +340,9 @@ function customProbeNetworkMessage(error: unknown): string | undefined {
 export async function discoverMcpServerTools(config: McpServerConfig, workspaceDir: string, expected: string | { name: string; fetch: typeof fetch } | undefined, signal: AbortSignal,
   registry?: { detectOAuth: boolean }): Promise<Tool[]> {
   signal.throwIfAborted()
-  const customProbe = registry && expected === undefined && config.transport.type === 'streamable-http'
-    ? customDiscoveryFetch(config, { ...registry, signal }) : undefined
-  const connection = makeConnection(config, workspaceDir, customProbe ?? (typeof expected === 'string' ? undefined : expected?.fetch), !!customProbe)
+  const customProbe = expected === undefined && config.transport.type === 'streamable-http'
+  const request = customProbe ? customDiscoveryFetch(config, signal, registry) : typeof expected === 'string' ? undefined : expected?.fetch
+  const connection = makeConnection(config, workspaceDir, request, customProbe)
   const timeout = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
   let initialized = false
   let closing: Promise<void> | undefined
