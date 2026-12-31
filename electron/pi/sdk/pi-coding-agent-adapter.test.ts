@@ -1037,7 +1037,8 @@ for (const [surface, mode] of [['arrangement', { arrangementNodeId: 'arranged-st
     ])
     const tool = result.bodies[0]?.tools?.find(item => item.function.name === name)
     assert.ok(tool)
-    assert.ok(Object.hasOwn(tool.function.parameters.properties as object, 'progress_summary'))
+    const properties = tool.function.parameters.properties as Record<string, unknown>
+    assert.deepEqual(properties.progress_summary, { type: 'string', description: '本次动作与对象', maxLength: 40 })
     assert.deepEqual(tool.function.parameters.required, ['progress_summary'])
     const timeTool = result.bodies[0]?.tools?.find(item => item.function.name === 'get_current_time')
     assert.ok(timeTool)
