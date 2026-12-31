@@ -631,6 +631,9 @@ test('automatically masks by default, deduplicates notices, and preserves saved 
     const instructions = (masked.payload as typeof payload).instructions
     assert.ok(instructions.startsWith(payload.instructions + '\n\n'))
     assert.match(instructions, /本机隐私保护.*占位符.*映射只在客户端/u)
+    const typeLegend = instructions.split('\n').find(line => line.startsWith('类型对照：'))
+    assert.equal(typeLegend, '类型对照：BANK=金融账号；IDENTITY=身份证号；PHONE=手机号；ADDRESS=详细住址；EMAIL=邮箱；ACCOUNT=个人账号；IP_ADDRESS=个人 IP；URL=私人链接；CREDENTIAL=凭证；PRIVATE_DATE=个人日期时间；PERSON=姓名。')
+    assert.match(instructions, /后面的标识不代表原值，不要按其字符或数字外观推断类型/u)
     assert.match(instructions, /遵守原工具的参数结构和用户授权/u)
     assert.match(instructions, /凭证也可在用户已授权的本机工具调用前恢复/u)
     assert.ok(!instructions.includes(alias) && !instructions.includes(fixturePhone))
