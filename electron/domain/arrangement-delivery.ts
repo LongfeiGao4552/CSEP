@@ -59,6 +59,7 @@ const submissionSchema = z.object({
     artifactId: arrangementMediaArtifactIdSchema,
   }).strict()).max(32).optional(),
   externalWorkBlocked: z.literal(true).optional(),
+  unverifiedItems: z.array(z.string().trim().min(1).max(256)).max(16).optional(),
 }).strict()
 export type DeliverySubmission = z.infer<typeof submissionSchema>
 export type DeliverySubmissionResult = { ok: true; submission: DeliverySubmission } | { ok: false; issues: DeliveryIssue[]; externalWorkBlocked?: true }

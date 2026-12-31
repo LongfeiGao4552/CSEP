@@ -13,13 +13,14 @@ import { runSkillDisplay } from '../common/run-skill-display'
 import { randomUUID } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { cleanupRun } from './run-cleanup'
+import { retryFinalization } from './finalization-retry'
 import { WriteChain } from '../data/write-chain'
 import { recoverArrangementSession } from '../data/arrangement-session-recovery'
 import { readWorkspaceFile, resolveDeliveryFiles } from '../data/arrangement-delivery-files'
 import { deliveryPathKey, DeliveryExecutionError, deliveryPlanIssues, externalOutcomeUncertainCode, matchesDeliveryPath, parseRecordedDeliverySubmission, SCHEDULED_TEXT_DELIVERY_TOOL, type DeliveryIssue, type FinalDeliveryFile, type NodeDeliveryProgress } from '../domain/arrangement-delivery'
 import { isManagedTextPath } from '../common/managed-text-files'
 import { hasScheduledImageContract, scheduledCreateOnlyRule, scheduledFileConflict, scheduledFullFileAccessRule, scheduledSkillUnavailable, ScheduledPathDeniedError } from '../domain/scheduled-task'
-import { scheduledExternalWorkTool } from '../domain/scheduled-failure-evidence'
+import { sanitizeScheduledUnverifiedItems, scheduledExternalWorkTool } from '../domain/scheduled-failure-evidence'
 import { retiredScheduledExecutionMessage } from '../../src/shared/scheduled-tasks'
 import { attachmentSpreadsheetFormat } from '../../src/shared/document-formats'
 import { assertScheduledPathSafe } from '../data/scheduled-output-directory'
@@ -237,7 +238,7 @@ ${mediaDeliverables.length ? '媒体提交成功后，由主进程跟踪原任�
 确认节点工作结束后，只返回以下严格 JSON，不附加其他文字、Markdown 或推理过程：
 ${JSON.stringify(ending, null, 2)}
 ${node.deliverables?.length === 0 ? '无文件交付时，finalDeliverables 返回 []，summary 写实际结果，不创建占位文件。' : ''}
-必要的查询或外部操作未完成或无法核实时，在结束 JSON 增加 "externalWorkBlocked": true，在 summary 写明原因，并保留已保存的成果。仅受理不代表完成，不得重复提交结果未知的请求。
+必要的查询或外部操作未完成或无法核实时，在结束 JSON 增加 "externalWorkBlocked": true，并在 "unverifiedItems" 中逐项列出具体待核实对象（例如 ["钉钉发送给财务群"]），同时在 summary 写明原因并保留已保存的成果。仅整理本地资料或返回结果、没有要求外部动作时，不要填写 externalWorkBlocked。仅受理不代表完成，不得重复提交结果未知的请求。
 提交只是申请结束，后端校验通过才算完成。收到校验失败原因后，修复问题，保留有效成果，不重复已完成的操作。
 修复并重新确认节点全部工作结束后，再提交完整最终 JSON。`
   }
@@ -1080,11 +1081,12 @@ export class ArrangementExecutor {
           }
           if (result.status === 'accepted') {
             output = result.submission.summary
-            if (plan.scheduledOrigin && result.submission.externalWorkBlocked) {
+            const unverifiedTarget = sanitizeScheduledUnverifiedItems(result.submission.unverifiedItems)
+            if (plan.scheduledOrigin && (result.submission.externalWorkBlocked || unverifiedTarget)) {
               const toolName = navigationStatus ? 'mcp__playwright__browser_navigate' : scheduledExternalWorkTool
-              await this.options.scheduledTools?.recordBlocked?.(toolName, 'not-attempted', navigationStatus)
+              await this.options.scheduledTools?.recordBlocked?.(toolName, 'not-attempted', navigationStatus, unverifiedTarget)
               await this.options.onEvent({ taskId, runId: nodeRunId, subscriptionId: node.subscriptionId,
-                type: 'scheduled_operation_failed', data: { toolName }, occurredAt: Date.now(), sequence: 0 })
+                type: 'scheduled_operation_failed', data: { toolName, ...(unverifiedTarget ? { target: unverifiedTarget } : {}) }, occurredAt: Date.now(), sequence: 0 })
             }
             accepted = true
             return
@@ -1217,7 +1219,9 @@ export class ArrangementExecutor {
       diagnosticPhase = 'decision'
       if (!accepted) throw new DeliveryExecutionError('节点未经过最终交付校验，不能确认完成。')
       diagnosticPhase = 'run-persistence'
-      if (this.options.scope && this.options.taskRunStore) await this.options.taskRunStore.finish(this.options.scope, taskId, nodeRunId, 'completed')
+      if (this.options.scope && this.options.taskRunStore) {
+        await retryFinalization(() => this.options.taskRunStore!.finish(this.options.scope!, taskId, nodeRunId, 'completed'))
+      }
       const completion: ArrangementNodeEvent = {
         type: 'arrangement_node_completed', arrangementRunId, nodeId: node.id, nodeRunId, subscriptionId: node.subscriptionId,
         attempt: checkpoint.attempt, data: { ...metadata(), ...completionOutput(), ...(structured ? { finalDeliverables: delivery.finalFiles } : {}), status: 'COMPLETED', completedAt: new Date().toISOString() },

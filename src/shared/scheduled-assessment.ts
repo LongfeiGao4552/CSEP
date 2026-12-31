@@ -36,6 +36,21 @@ export function scheduledCompletionIssue(run: ScheduledOccurrence, execution?: E
   const usedReceipts = new Set<ScheduledAttachmentEvidence>()
   let submitted = false
   for (const item of requirements) {
+    if (item.kind === 'text') {
+      if (execution && !execution.nodes.some(node => node.status === 'completed')) {
+        return scheduledOutcomeMissing('未核实必做文字结果的节点完成记录。')
+      }
+      continue
+    }
+    if (item.kind === 'file') {
+      if (execution) {
+        const nodeId = item.nodeId ?? 'employee-work'
+        const delivered = execution.nodes.find(node => node.nodeId === nodeId && node.status === 'completed')
+          ?.finalFiles.some(entry => entry.id === item.deliverableId)
+        if (!delivered) return scheduledOutcomeMissing('未核实计划要求交付的文件，请检查产出记录。')
+      }
+      continue
+    }
     if (item.kind === 'query') {
       if (!run.queryEvidence?.some(entry => entry.id === item.id)) return scheduledOutcomeMissing('未核实必要查询成功，请检查查询记录。')
       continue
@@ -88,6 +103,7 @@ export function scheduledCompletionIssue(run: ScheduledOccurrence, execution?: E
     if (receipt) usedReceipts.add(receipt)
     submitted ||= !receipt && match.delivery?.confirmation === 'submitted'
   }
+  const hasExternalRequirements = requirements.some(item => item.kind === 'query' || item.kind === 'action')
   if (noFiles && !requirements.length && !run.wechatIntent) {
     const actions = run.plan.assessmentItems?.filter(item => item.kind === 'external') ?? []
     const textOnly = run.plan.kind === 'arrangement' && !!run.plan.source && run.plan.nodes.length > 0 &&
@@ -108,7 +124,7 @@ export function scheduledCompletionIssue(run: ScheduledOccurrence, execution?: E
       used.add(match.key)
     }
   }
-  if (!requirements.length) submitted = successes.some(operation => operation.delivery?.confirmation === 'submitted')
+  if (!hasExternalRequirements) submitted = successes.some(operation => operation.delivery?.confirmation === 'submitted')
   if (submitted) return { code: scheduledOperationSubmittedCode, action: 'warn', message: '平台已受理请求，尚未确认最终结果，请核实后再决定是否重试。' }
 }
 
