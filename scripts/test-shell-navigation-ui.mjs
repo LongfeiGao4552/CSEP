@@ -3,10 +3,11 @@
 import assert from 'node:assert/strict'
 import { log } from 'node:console'
 import { mkdir } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 
-const server = await createServer({ configFile: 'vite.preview.config.ts', logLevel: 'error', server: { host: '127.0.0.1', port: 0, strictPort: false } })
+const server = await createServer({ configFile: fileURLToPath(new URL('../vite.preview.config.ts', import.meta.url)), logLevel: 'error', server: { host: '127.0.0.1', port: 0, strictPort: false } })
 let browser
 try {
   await server.listen()
@@ -74,6 +75,7 @@ try {
       assert.equal(metrics.header.y, platform === 'darwin' ? 0 : 44)
       if (platform === 'darwin') {
         assert.equal(metrics.chrome.width, 80)
+        assert.equal(await page.locator('.electron-window-chrome').evaluate(el => getComputedStyle(el).pointerEvents), 'auto')
         assert.ok(metrics.brand.y >= 44)
       }
       assert.ok(metrics.firstNav.y - metrics.brand.bottom >= 32, 'navigation must leave a clear gap below the company icon')
@@ -102,6 +104,7 @@ try {
     await nav.getByRole('button', { name: '工作', exact: true }).click()
     await assertLayout(true)
     await page.getByRole('button', { name: /客户端更新，打开更新面板/ }).click()
+    assert.equal(await page.locator('.electron-window-chrome').count(), 1)
     const updatePanel = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: '客户端更新', exact: true }) })
     await updatePanel.waitFor()
     assert.ok((await updatePanel.boundingBox()).y >= (await page.locator('.ent-top').boundingBox()).height)

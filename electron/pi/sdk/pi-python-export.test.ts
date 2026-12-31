@@ -276,6 +276,10 @@ test('each script call selects its own results and rejects conflicting modes bef
     const call = { purpose: 'Check SVG', code: 'check' }
     const oldCall = (args: unknown) => validateToolArguments(tool, { type: 'toolCall', id: 'old', name: tool.name, arguments: tool.prepareArguments!(args) })
     assert.match(tool.description, /even when an earlier call exported files/)
+    if (tool.name === 'run_python') {
+      assert.match(tool.description, /prefer the dedicated attachment spreadsheet operations or xlsx_file/)
+      assert.match(tool.description, /compact JSON object with columns .* and rows /)
+    } else assert.doesNotMatch(tool.description, /compact JSON object with columns/)
     assert.ok(tool.parameters.required?.includes('resultMode'))
     assert.equal(oldCall(call).resultMode, 'stdout')
     assert.equal(oldCall({ ...call, output }).resultMode, 'export')

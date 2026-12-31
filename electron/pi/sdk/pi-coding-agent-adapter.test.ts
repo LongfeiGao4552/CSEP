@@ -1321,6 +1321,8 @@ print('Report written')`
     assert.ok(bodies[0].tools?.some(tool => tool.function.name === RUN_PYTHON_TOOL))
     const python = bodies[0].tools!.find(tool => tool.function.name === RUN_PYTHON_TOOL)!
     assert.match(python.function.description, /WASI Python.*ZIP_STORED/)
+    assert.match(python.function.description, /prefer the dedicated attachment spreadsheet operations or xlsx_file/)
+    assert.match(python.function.description, /compact JSON object with columns .* and rows /)
     const approvedOutput = join(root, directory, 'report.html')
     assert.deepEqual(requests, Array.from({ length: 2 }, () => ({ toolName: RUN_PYTHON_TOOL, input: { purpose, timeoutSeconds: 60,
       inputScope: [`${directory}/input.csv`], outputScope: approvedOutput } })))
