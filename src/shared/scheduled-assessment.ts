@@ -102,6 +102,17 @@ export function scheduledCompletionIssue(run: ScheduledOccurrence, execution?: E
       (!attachment || !execution || (file?.sha256 && operation.delivery?.attachmentSha256 === file.sha256)))
     const match = direct ?? (timelineSatisfied ? candidates.find(operation => !operation.delivery) : undefined)
     if (!match) {
+      const staleAttachmentSent = Boolean(attachment && file?.sha256 && evidence.some(entry =>
+        entry.tool === item.tool && entry.action === item.action && entry.target === item.target
+        && Boolean(entry.sha256) && entry.sha256 !== file.sha256))
+      if (staleAttachmentSent) {
+        return {
+          code: 'SCHEDULED_OUTCOME_UNVERIFIED',
+          action: 'fail',
+          outcomeUncertain: true,
+          message: '已向目标发送过旧版附件，但文件在发送后被修改或重新生成，已发送内容与最终交付文件不一致，请先核实再决定是否补发新版。',
+        }
+      }
       const hasUnmatchedSuccess = successes.some(operation => !used.has(operation.key) && operation.tool === item.tool &&
         (operation.delivery?.action ?? operation.dingTalkAction) === item.action && !operation.delivery)
       if (hasUnmatchedSuccess) {

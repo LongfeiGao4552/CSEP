@@ -205,10 +205,22 @@ function scheduledDingTalkReplayIdentity(input: string[], bindingRevision: strin
   return [bindingRevision, 'chat +messages-send', group ? 'group' : 'person', target, fields.get('--text')!]
 }
 
+function dingTalkLocalAttachmentPath(args: string[]): string | undefined {
+  const direct = scheduledDingTalkAttachmentPath(args)
+  if (direct) return direct
+  if (args[0] !== 'chat') return undefined
+  const flags = args[1] === 'message' && args[2] === 'send' ? args.slice(3)
+    : args[1] === '+messages-send' ? args.slice(2) : undefined
+  if (!flags) return undefined
+  const values = flags.flatMap((arg, index) => arg === '--file' ? [flags[index + 1]] : arg.startsWith('--file=') ? [arg.slice('--file='.length)] : [])
+  const value = values.length === 1 ? values[0]?.trim() : undefined
+  return value && !value.startsWith('--') ? value : undefined
+}
+
 export function describeScheduledDingTalkOperation(args: string[], bindingRevision?: string): ScheduledExternalOperation {
   const dingTalkAction = (Object.keys(scheduledDingTalkActionLabels) as (keyof typeof scheduledDingTalkActionLabels)[])
     .find(path => path.split(' ').every((part, index) => args[index] === part))
-  const localAttachmentPath = scheduledDingTalkAttachmentPath(args)
+  const localAttachmentPath = dingTalkLocalAttachmentPath(args)
   const description = { ...(dingTalkAction ? { dingTalkAction } : {}), ...(localAttachmentPath ? { localAttachmentPath } : {}) }
   if (dingTalkAction === 'aitable psql') {
     const withoutVerbose = args.filter((arg, index) => index < 2 || !/^--verbose(?:=|$)/i.test(arg))

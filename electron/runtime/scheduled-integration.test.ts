@@ -3,6 +3,7 @@ import { browserWorkspaceFixture } from '../pi/sdk/browser-workspace-fixture'
 import { test } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { strToU8, zipSync } from 'fflate'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir, tmpdir } from 'node:os'
@@ -1505,4 +1506,102 @@ test('scheduled external ops without structured receipt resolve to needs-verific
   })
   assert.equal(outcome?.state, 'needs-verification')
   assert.match(outcome?.detail ?? '', /report\.txt 已生成，钉钉私聊胡锐待核实/)
+})
+
+test('scheduled DingTalk attachment send validates DOCX limits before sending and allows resending a repaired file', async t => {
+  const buildDocx = (bodyText: string) => zipSync({
+    '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
+    '_rels/.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
+    'word/document.xml': strToU8(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>${bodyText}</w:t></w:r></w:p></w:body></w:document>`),
+  })
+  const root = await mkdtemp(join(tmpdir(), 'sep-scheduled-presend-'))
+  const runs = new TaskRunStore(root), tasks = new TaskManager(root, null, undefined, runs)
+  const workPlans = new WorkPlanStore(root), metadata = new TaskMetadataStore(root)
+  const checkpoints = new ArrangementCheckpointStore(root), storage = new ScheduledTaskStore(root)
+  const scopePort = { currentScope: () => tasks.getCurrentUserScope() }
+  const employee = { subscriptionId: 'sub', modelId: 'model', gatewayUrl: 'http://gateway.invalid' }
+  let now = Date.UTC(2026, 3, 1, 2, 0)
+  const scheduledAt = Date.UTC(2026, 3, 1, 3, 0)
+  const revision = 'connected-1'
+  let sendCount = 0
+  let correctionPrompt = ''
+  const docxPlan: EmployeeWorkPlan = {
+    kind: 'employee', status: 'ready', objective: '生成数据库表总结并钉钉发送', instruction: '生成 DOCX 并发送',
+    expectedOutput: '一份 DOCX 总结',
+    deliverables: [{ id: 'summary', name: '数据库表总结', format: 'docx', path: '数据库表总结.docx', contentOutline: ['总览'], acceptanceCriteria: ['有效 DOCX'] }],
+  }
+  const runtime = new TaskRuntime({
+    taskManager: tasks, taskRunStore: runs, workPlanStore: workPlans, arrangementCheckpointStore: checkpoints,
+    getRefreshToken: () => 'test', resolveEmployee: () => employee, authorizeEmployee: async () => employee,
+    onAuthenticationRequired() {}, onEvent() {}, onApprovalRequest() { assert.fail('Unexpected approval') },
+    scheduledOperations: new ScheduledOperations(storage, scopePort.currentScope),
+    createWorker: options => ({ async run() {
+      const absDocx = join(options.context.workspaceDir, '数据库表总结.docx')
+      const op = () => describeScheduledDingTalkOperation(['chat', 'message', 'send', '--user', 'u1', '--msg-type', 'file', '--file', absDocx, '--content', '请查收'])
+      const invoke = async () => { sendCount++; return { text: JSON.stringify({ ok: true, data: { success: true, result: { openTaskId: `t-${sendCount}` } } }), isError: false } }
+
+      // 1. Oversized DOCX (>8 MiB single XML) must be blocked BEFORE calling DingTalk.
+      await writeFile(absDocx, buildDocx('A'.repeat(8 * 1024 * 1024 + 64)))
+      const blocked = await options.context.scheduledTools!.submit('dingtalk_execute', op(), undefined, invoke)
+      assert.equal(sendCount, 0)
+      assert.equal(blocked.isError, true)
+      assert.equal(blocked.notExecuted, true)
+      assert.match(blocked.text, /FILE_TOO_LARGE/)
+      assert.match(blocked.text, /单个 XML 超过 8 MiB/)
+
+      // 2. Valid compact DOCX passes pre-send check and sends once; repeating unchanged bytes is deduplicated.
+      await writeFile(absDocx, buildDocx('Compact v1'))
+      const firstSend = await options.context.scheduledTools!.submit('dingtalk_execute', op(), undefined, invoke)
+      assert.equal(firstSend.isError, false)
+      assert.equal(sendCount, 1)
+      const duplicateSend = await options.context.scheduledTools!.submit('dingtalk_execute', op(), undefined, invoke)
+      assert.equal(duplicateSend.isError, false)
+      assert.equal(sendCount, 1)
+      assert.match(duplicateSend.text, /不再重复提交/)
+
+      // 3. If the sent file later becomes invalid before settlement, correction prompt asks to resend,
+      //    and resending after rewriting with new bytes is allowed rather than falsely deduplicated.
+      await writeFile(absDocx, Buffer.from('not a docx'))
+      const reply = JSON.stringify({ nodeId: 'employee-work', summary: '已生成并发送', finalDeliverables: [{ id: 'summary', path: '数据库表总结.docx' }] })
+      const correction = await options.onResponseSettled?.({ text: reply, stopReason: 'stop' })
+      assert.ok(correction && 'continueWith' in correction)
+      correctionPrompt = correction.continueWith
+      assert.match(correctionPrompt, /【需同步重发的外部附件】/)
+      assert.match(correctionPrompt, /数据库表总结\.docx/)
+
+      await writeFile(absDocx, buildDocx('Compact v2 repaired'))
+      const resend = await options.context.scheduledTools!.submit('dingtalk_execute', op(), undefined, invoke)
+      assert.equal(resend.isError, false)
+      assert.equal(sendCount, 2)
+      assert.equal(await options.onResponseSettled?.({ text: reply, stopReason: 'stop' }), undefined)
+    }, async abort() {}, async dispose() {} }),
+  })
+  const runner = new ScheduledTaskRunner({ scope: scopePort, tasks, workPlans, metadata, checkpoints, runs, storage,
+    authorize: async () => employee, now: () => now, execution: async () => runtime })
+  const service = new ScheduledTaskService({ scope: scopePort, repository: storage, employee: async () => employee,
+    resultFiles: new DocumentPreviewStore(root, workPlans, checkpoints),
+    planner: async () => docxPlan,
+    connectorSnapshot: async () => ({ revision, catalog: testConnectorCatalog('dingtalk', revision) }),
+    runner, now: () => now })
+  t.after(async () => { service.stop(); await runtime.stopAll(); await rm(root, { recursive: true, force: true }) })
+  await tasks.initialize(); await tasks.setCurrentUser(scope.memberId, scope.enterpriseId)
+  const created = await service.create('presend-docx-validation', {
+    name: 'DingTalk DOCX PreSend', goal: '生成数据库表总结并钉钉发送给高龙飞',
+    subscriptionId: 'sub', modelId: 'model', workDir: root, scheduledAt, timezone: 'Asia/Shanghai',
+    permissions: { preset: 'workspace-edit', approvalMode: 'confirm-each' },
+  })
+  const planned = await service.plan(created.id, created.revision)
+  await service.confirm(created.id, planned.revision)
+  now = scheduledAt
+  await service.scan()
+  const limit = Date.now() + 5000
+  let occurrence = (await service.list()).occurrences[0]!
+  while (Date.now() < limit && ['launching', 'running'].includes(occurrence.status)) {
+    await new Promise(resolve => setTimeout(resolve, 15))
+    await service.scan()
+    occurrence = (await service.list()).occurrences[0]!
+  }
+  assert.equal(occurrence.status, 'completed', occurrence.error?.message)
+  assert.equal(sendCount, 2)
+  assert.match(correctionPrompt, /重新发送新版文件/)
 })

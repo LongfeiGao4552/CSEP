@@ -483,6 +483,10 @@ test('only scheduled local file sends attach workspace evidence; a missing file 
   assert.equal(directOp.target, '321468571739399741')
   assert.equal(directOp.dingTalkAction, 'chat message send')
   assert.equal(directOp.localAttachmentPath, absLocal)
+  const groupFileOp = describeScheduledDingTalkOperation(['chat', 'message', 'send', '--conversation-id', 'cidGroup==', '--msg-type', 'file', '--file', absLocal])
+  assert.equal(groupFileOp.localAttachmentPath, absLocal)
+  const implicitFileOp = describeScheduledDingTalkOperation(['chat', '+messages-send', '--group', 'cidGroup==', '--file', local])
+  assert.equal(implicitFileOp.localAttachmentPath, local)
   const before = f.calls.length
   assert.equal((await command.execute([...args, 'missing.md'], f.root, undefined, true)).scheduledAttachmentSha256, undefined)
   assert.equal((await command.execute([...args, '../outside.md'], f.root, undefined, true)).scheduledAttachmentSha256, undefined)
