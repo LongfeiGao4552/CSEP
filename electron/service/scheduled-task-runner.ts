@@ -324,7 +324,10 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
       const execution = needsExecutionSnapshot ? { nodes: checkpoint?.planHash === `${run.id}:${run.revision}`
         ? checkpoint.state.nodes.map(node => ({ nodeId: node.nodeId, status: node.status, finalFiles: node.delivery?.finalFiles ?? [] })) : [] } : undefined
       const timelineEvidence = []
-      if (attachments.some(item => item.tool === 'dingtalk_execute' && item.action === 'chat +messages-send')) {
+      const needsDingTalkTimeline = requirements?.some(item => item.kind === 'action'
+        && item.tool === 'dingtalk_execute'
+        && (item.action === 'chat +messages-send' || item.action === 'chat message send')) ?? false
+      if (needsDingTalkTimeline) {
         for (const nodeRun of await this.options.runs.list(scope, task.id)) {
           this.guard(scope)
           const events = await this.options.runs.events.getTimeline(scope, task.id, nodeRun.id)
@@ -342,7 +345,9 @@ export class ScheduledTaskRunner implements ScheduledRunnerPort {
         execution, timelineEvidence) : undefined
       if (completion?.action === 'fail') {
         const operation = scheduledOperationIssue(fresh)
-        return operation?.outcomeUncertain ? { state: 'interrupted', error: operation } : { state: 'failed', error: completion }
+        if (operation?.outcomeUncertain) return { state: 'interrupted', error: operation }
+        if (completion.outcomeUncertain) return { state: 'interrupted', error: completion }
+        return { state: 'failed', error: completion }
       }
       const hasExplicitExternalRequirements = Boolean(requirements?.some(item => item.kind === 'query' || item.kind === 'action'))
       let externalWarning: ScheduledIssue | undefined

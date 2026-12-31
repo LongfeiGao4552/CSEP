@@ -119,6 +119,23 @@ describe('unified 5-state work outcome resolution', () => {
     })
     assert.equal(hardFailed?.state, 'failed')
     assert.equal(hardFailed?.detail, '模型超时')
+
+    // 7. Workspace unverified scratch files (e.g., meta/*.b64) must not inflate accepted final deliverable count
+    const withScratchFiles = resolveScheduledOutcome({
+      run: {
+        status: 'failed',
+        error: { code: SCHEDULED_OUTCOME_UNVERIFIED_CODE, action: 'fail', outcomeUncertain: true, message: '未核实附件' },
+        operations: [{ key: '9'.repeat(64), tool: 'dingtalk_execute', dingTalkAction: 'chat message send', status: 'succeeded' }],
+      },
+      execution: fileExecution,
+      deliverables: [
+        { name: '销售日报.md', category: 'final' },
+        ...Array.from({ length: 30 }, (_, index) => ({ name: `cols_${index}.b64`, category: 'unverified' as const })),
+      ],
+    })
+    assert.equal(withScratchFiles?.state, 'needs-verification')
+    assert.match(withScratchFiles?.detail ?? '', /^销售日报\.md 已生成，钉钉发送待核实/)
+    assert.doesNotMatch(withScratchFiles?.detail ?? '', /31 个文件/)
   })
 
   it('distinguishes all 5 states for ordinary conversations and arrangements', () => {

@@ -94,11 +94,18 @@ export function resolveScheduledOutcome({ run, execution, deliverables = [] }: S
   if (!['completed', 'failed', 'review', 'timed_out', 'blocked'].includes(run.status)) return null
 
   const acceptedFiles = execution?.nodes.flatMap(node => node.finalFiles) ?? []
+  const finalDeliverables = deliverables.filter(file => file.category === 'final')
+  const nonScratchDeliverables = deliverables.filter(file => file.category !== 'intermediate' && file.category !== 'unverified')
+  const visibleDeliverables = acceptedFiles.length > 0
+    ? finalDeliverables
+    : nonScratchDeliverables.length > 0
+      ? nonScratchDeliverables
+      : deliverables.filter(file => file.category !== 'intermediate')
   const fileNames = uniqueItems([
     ...acceptedFiles.map(file => file.path.split(/[\\/]/).pop() || file.path),
-    ...deliverables.filter(file => file.category !== 'intermediate').map(file => file.name),
+    ...visibleDeliverables.map(file => file.name),
   ])
-  const fileCount = Math.max(acceptedFiles.length, deliverables.filter(file => file.category !== 'intermediate').length)
+  const fileCount = acceptedFiles.length > 0 ? acceptedFiles.length : visibleDeliverables.length
   const hasArtifacts = fileCount > 0
   const completedSteps = execution?.nodes.filter(node => node.status === 'completed').length ?? 0
   const totalSteps = execution?.nodes.length ?? 0

@@ -165,9 +165,15 @@ export function matchDingTalkReadCommand(args: string[]): { path: string; fields
 export function matchDingTalkMessageSend(args: string[]): { group?: string; person?: string; action: '发送消息' | '发送文件' } | undefined {
   if (args[0] !== 'chat') return
   if (args[1] === 'message' && args[2] === 'send') {
-    const fields = readFlags(args.slice(3), ['--open-dingtalk-id', '--content'], ['--idempotency-key'])
-    if (fields) return { person: fields.get('--open-dingtalk-id'), action: '发送消息' }
-    return
+    const fields = readFlags(args.slice(3), [],
+      ['--open-dingtalk-id', '--user', '--group', '--conversation-id', '--content', '--text', '--msg-type', '--file', '--idempotency-key'],
+      ['--wait-delivery'])
+    if (!fields) return
+    const person = fields.get('--open-dingtalk-id') ?? fields.get('--user')
+    const group = fields.get('--group') ?? fields.get('--conversation-id')
+    if (!!person === !!group) return
+    const type = fields.get('--msg-type')
+    return { person, group, action: type === 'file' && fields.has('--file') ? '发送文件' : '发送消息' }
   }
   if (args[1] !== '+messages-send') return
   const fields = readFlags(args.slice(2), [], ['--text', '--file', '--identity', '--msg-type', '--group', '--open-dingtalk-id'],
