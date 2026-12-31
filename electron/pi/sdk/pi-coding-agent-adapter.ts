@@ -92,6 +92,7 @@ import { BROWSER_EXTRACT, BROWSER_SAVE_ASSETS, BROWSER_SCROLL, browserSaveAssets
 import { BROWSER_READ_PUBLIC_PAGES } from './pi-public-browser-tool'
 import { browserApprovalSummary, classifyBrowserNavigation, isRoutineBrowserCall, loadHostMcpServers, PLAYWRIGHT_GUIDELINES, PLAYWRIGHT_HANDOFF_GUIDELINES, PLAYWRIGHT_TOOL_SNIPPETS } from './pi-playwright-mcp'
 import { buildEmployeeSystemPrompt } from './employee-system-prompt'
+import { translatePiNativeSystemPrompt } from './pi-native-system-prompt'
 import { buildMediaExecutionPrompt } from './media-execution-prompts'
 import { GatewayRetryWait } from './gateway-retry-wait'
 import { buildModelRequestAwareness, ModelRequestTracker, type ModelRequestSnapshot } from './model-request-tracker'
@@ -2055,6 +2056,7 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
       return loader
     }
     const isolated = config.isolatedTextOnly === true
+    let usesSdkDefaultSystemPrompt = false
     if (isolated) {
       if (config.resumeSessionFile || !config.systemPrompt?.trim()) throw new Error('Invalid isolated text session configuration.')
       // Allowlist host configuration; later additions to the normal session must not opt this mode into a capability.
@@ -2217,8 +2219,10 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
             const inner = withHistoryRecovery(async attempt => {
               const { recovery } = attempt
               const snapshot = await prepareSnapshot(!!recovery)
-              const systemPrompt = isolated ? config.systemPrompt : config.transformSystemPrompt && context.systemPrompt
+              const configuredPrompt = isolated ? config.systemPrompt : config.transformSystemPrompt && context.systemPrompt
                 ? config.transformSystemPrompt(context.systemPrompt) : context.systemPrompt
+              const systemPrompt = usesSdkDefaultSystemPrompt && configuredPrompt
+                ? translatePiNativeSystemPrompt(configuredPrompt) : configuredPrompt
               const switchedCalls = new Map<string, string>()
               let history = omitDuplicateAttachmentImages(
                 config.virtualDesktop
@@ -2803,6 +2807,8 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
           : undefined,
       })
       await resourceLoader.reload()
+      // A literal or discovered override must not be treated as the SDK default.
+      usesSdkDefaultSystemPrompt = !resourceLoader.getSystemPrompt()
       if (commonPaths.length) {
         await writeFile(join(config.agentDir, 'common-skill-snapshot.json'), JSON.stringify(
           common.skills.map(({ id, version, sha256 }) => ({ id, version, sha256 }))), 'utf8')

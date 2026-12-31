@@ -1026,10 +1026,10 @@ for (const scenario of ['thinking-stop', 'thinking-length', 'long-final', 'netwo
       assert.equal(requests.length, scenario === 'long-final' ? 1 : 2)
       for (const request of requests) {
         const system = request.messages.find(message => message.role === 'system')?.content ?? ''
-        assert.ok(system.startsWith('你运行在 Pi 中。'))
+        assert.ok(system.startsWith('当前任务在元机AI中执行。'))
         assert.equal(system.split(ARRANGEMENT_PLANNER_RULES).length - 1, 1, `Unexpected system prompt: ${JSON.stringify(system)}`)
         assert.match(system, /可用工具：\n无/)
-        assert.match(system, /主要文档：.*README\.md/)
+        assert.doesNotMatch(system, /Pi documentation|Pi 文档|Main documentation:|主要文档：/u)
         assert.ok(system.includes(`当前工作目录：${root.replace(/\\/g, '/')}`))
         assert.doesNotMatch(system, /expert coding assistant|Current working directory:/)
         assert.equal(request.messages.filter(message => message.role === 'user' && message.content.startsWith('目前是自动编排的第一阶段')).length, 1)
