@@ -42,8 +42,6 @@ export const SCHEDULED_EXTERNAL_UNVERIFIED_CODE = 'SCHEDULED_EXTERNAL_UNVERIFIED
 const UNVERIFIED_SCHEDULED_CODES = new Set([
   SCHEDULED_OUTCOME_UNVERIFIED_CODE,
   SCHEDULED_EXTERNAL_UNVERIFIED_CODE,
-  'SCHEDULED_OPERATION_SUBMITTED',
-  'SCHEDULED_WECHAT_SUBMITTED',
   'SCHEDULED_OPERATION_UNKNOWN',
   'EXECUTION_UNCERTAIN',
 ])
@@ -108,7 +106,7 @@ export function resolveScheduledOutcome({ run, execution, deliverables = [] }: S
   const rows = scheduledOperationRows(run).filter(row => !row.superseded && row.operation.impact !== 'auxiliary')
   const unverifiedOps = rows.filter(row =>
     row.operation.tool !== 'scheduled_external_work'
-    && (row.outcome === 'unknown' || row.outcome === 'submitted'
+    && (row.outcome === 'unknown'
       || row.operation.status === 'unknown' || row.operation.status === 'submitting'),
   )
   const failedOps = rows.filter(row =>

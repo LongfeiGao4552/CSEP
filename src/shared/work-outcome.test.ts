@@ -30,7 +30,7 @@ describe('unified 5-state work outcome resolution', () => {
     assert.equal(unverifiedDingtalk?.label, WORK_OUTCOME_LABELS['needs-verification'])
     assert.match(unverifiedDingtalk?.detail ?? '', /销售日报\.md 已生成，钉钉发送待核实/)
 
-    // 2. Completed run with submitted-only receipt => needs-verification
+    // 2a. Completed run with platform-submitted receipt stays completed (consistent with main)
     const submittedOnly = resolveScheduledOutcome({
       run: {
         status: 'completed',
@@ -41,8 +41,33 @@ describe('unified 5-state work outcome resolution', () => {
       },
       execution: fileExecution,
     })
-    assert.equal(submittedOnly?.state, 'needs-verification')
-    assert.match(submittedOnly?.detail ?? '', /销售日报\.md 已生成，钉钉发送待核实/)
+    assert.equal(submittedOnly?.state, 'completed')
+
+    const wechatSubmitted = resolveScheduledOutcome({
+      run: {
+        status: 'completed',
+        error: { code: 'SCHEDULED_WECHAT_SUBMITTED', action: 'warn', message: '平台已受理' },
+        operations: [
+          { key: '7'.repeat(64), tool: 'wechat_send', target: 'bound-wechat', status: 'succeeded' },
+        ],
+      },
+      execution: fileExecution,
+    })
+    assert.equal(wechatSubmitted?.state, 'completed')
+
+    // 2b. Unconfirmed async send (status === 'unknown') => needs-verification
+    const unknownAsyncSend = resolveScheduledOutcome({
+      run: {
+        status: 'failed',
+        error: { code: 'SCHEDULED_OPERATION_UNKNOWN', action: 'fail', outcomeUncertain: true, message: '发送结果尚未核实' },
+        operations: [
+          { key: '8'.repeat(64), tool: 'dingtalk_execute', dingTalkAction: 'chat message send', status: 'unknown', reason: 'receipt-unverified' },
+        ],
+      },
+      execution: fileExecution,
+    })
+    assert.equal(unknownAsyncSend?.state, 'needs-verification')
+    assert.match(unknownAsyncSend?.detail ?? '', /销售日报\.md 已生成，钉钉发送待核实/)
 
     // 3. Report generated + external send failed => partial
     const partialScheduled = resolveScheduledOutcome({
