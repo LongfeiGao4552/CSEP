@@ -2259,9 +2259,11 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                 })
               }
               if (baseRequestKind !== 'compaction') {
-                const compacted = compactToolResultHistory(history)
+                const toolBytes = requestTools?.length ? JSON.stringify(requestTools).length : 0
+                const overheadTokens = Math.ceil(((systemPrompt?.length ?? 0) + toolBytes) / 4)
+                const compacted = compactToolResultHistory(history, { overheadTokens })
                 history = compacted.messages
-                if (compacted.compactedToolResults > 0 || compacted.omittedImages > 0 || compacted.truncatedAssistants > 0) {
+                if (compacted.compactedToolResults > 0 || compacted.omittedImages > 0 || compacted.truncatedAssistants > 0 || compacted.truncatedUsers > 0) {
                   log.info('compacted tool result history for outbound request', {
                     runId: config.runId,
                     model: config.modelId,
@@ -2271,6 +2273,8 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                     compactedToolResults: compacted.compactedToolResults,
                     omittedImages: compacted.omittedImages,
                     truncatedAssistants: compacted.truncatedAssistants,
+                    truncatedToolArgs: compacted.truncatedToolArgs,
+                    truncatedUsers: compacted.truncatedUsers,
                   })
                 }
               }
@@ -2309,7 +2313,8 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                       message.model !== effectiveModel.id && message.content.some(part => part.type === 'toolCall')) {
                     return { ...message, model: effectiveModel.id, content: message.content.filter(part => part.type !== 'thinking').map(part => {
                       if (part.type === 'text') return { type: 'text' as const, text: part.text }
-                      const [id] = part.id.split('|')
+                      const [prefix] = part.id.split('|')
+                      const id = prefix?.trim() || part.id
                       switchedCalls.set(part.id, id)
                       return { ...part, id }
                     }) }
@@ -2662,7 +2667,7 @@ export class PiCodingAgentAdapter implements PiAgentRuntime {
                 if (emittedStart) continue
                 emittedStart = true
               } else if (event.type === 'done') {
-                rejectedRequestGuard.clear()
+                if (baseRequestKind !== 'compaction') rejectedRequestGuard.clear()
                 sessionProtocolLocked = true
                 activeRouteIndex = currentIndex
                 if (plan.cacheable) recordVerifiedGatewayProtocol(plan.cacheKey, protocol)

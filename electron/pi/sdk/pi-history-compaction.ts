@@ -9,9 +9,11 @@ export const DEFAULT_KEEP_RECENT_TOOL_TURNS = 4
 export const DEFAULT_FOLDED_TOOL_RESULT_MAX_CHARS = 1_600
 export const DEFAULT_EMERGENCY_LATEST_TOOL_RESULT_MAX_CHARS = 24_000
 export const DEFAULT_EMERGENCY_RECENT_TOOL_RESULT_MAX_CHARS = 3_000
+export const DEFAULT_EMERGENCY_USER_MESSAGE_MAX_CHARS = 16_000
 export const MAX_COMPACTION_HISTORY_CHARS = 180_000
 export const MAX_COMPACTION_PREFIX_CHARS = 80_000
 export const MAX_PREVIOUS_SUMMARY_CHARS = 32_000
+const MAX_REJECTED_REQUEST_FINGERPRINTS = 16
 
 const ESTIMATED_IMAGE_TOKENS = 1_600
 const MAX_COMPACTION_USER_CHARS = 8_000
@@ -46,6 +48,8 @@ export interface ToolHistoryCompactionOptions {
   foldedToolResultMaxChars?: number
   emergencyLatestToolResultMaxChars?: number
   emergencyRecentToolResultMaxChars?: number
+  emergencyUserMessageMaxChars?: number
+  overheadTokens?: number
 }
 
 export interface ToolHistoryCompactionResult {
@@ -55,6 +59,8 @@ export interface ToolHistoryCompactionResult {
   compactedToolResults: number
   omittedImages: number
   truncatedAssistants: number
+  truncatedToolArgs: number
+  truncatedUsers: number
 }
 
 export interface CompactionSafeguardSummary {
@@ -65,9 +71,16 @@ export interface CompactionSafeguardSummary {
 }
 
 function isUsableRawToolCallId(value: unknown): value is string {
-  return typeof value === 'string'
-    && value.trim().length > 0
-    && !/^(?:undefined|null)$/i.test(value.trim())
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || /^(?:undefined|null)$/i.test(trimmed)) return false
+  const pipeIndex = trimmed.indexOf('|')
+  if (pipeIndex === 0) return false
+  if (pipeIndex > 0) {
+    const prefix = trimmed.slice(0, pipeIndex).trim()
+    if (prefix.length === 0 || /^(?:undefined|null)$/i.test(prefix)) return false
+  }
+  return true
 }
 
 /**
@@ -316,8 +329,10 @@ export function compactToolResultHistory(
   const foldedMaxChars = options.foldedToolResultMaxChars ?? DEFAULT_FOLDED_TOOL_RESULT_MAX_CHARS
   const emergencyLatestMaxChars = options.emergencyLatestToolResultMaxChars ?? DEFAULT_EMERGENCY_LATEST_TOOL_RESULT_MAX_CHARS
   const emergencyRecentMaxChars = options.emergencyRecentToolResultMaxChars ?? DEFAULT_EMERGENCY_RECENT_TOOL_RESULT_MAX_CHARS
+  const emergencyUserMaxChars = options.emergencyUserMessageMaxChars ?? DEFAULT_EMERGENCY_USER_MESSAGE_MAX_CHARS
+  const overheadTokens = Math.max(0, options.overheadTokens ?? 0)
 
-  const estimatedTokensBefore = estimateHistoryTokens(messages)
+  const estimatedTokensBefore = estimateHistoryTokens(messages) + overheadTokens
   if (estimatedTokensBefore <= softBudgetTokens) {
     return {
       messages: [...messages],
@@ -326,6 +341,8 @@ export function compactToolResultHistory(
       compactedToolResults: 0,
       omittedImages: 0,
       truncatedAssistants: 0,
+      truncatedToolArgs: 0,
+      truncatedUsers: 0,
     }
   }
 
@@ -348,10 +365,16 @@ export function compactToolResultHistory(
   }
   const totalToolTurns = currentTurn + 1
   const protectedFromTurn = Math.max(0, totalToolTurns - keepRecentToolTurns)
+  let lastUserIndex = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user') { lastUserIndex = i; break }
+  }
 
   let compactedToolResults = 0
   let omittedImages = 0
   let truncatedAssistants = 0
+  let truncatedToolArgs = 0
+  let truncatedUsers = 0
   let working = messages.map((message, index) => {
     if (message.role !== 'toolResult') return message
     if (turnIndices[index]! >= protectedFromTurn) return message
@@ -361,10 +384,10 @@ export function compactToolResultHistory(
     return folded.message
   })
 
-  let estimatedTokensAfter = estimateHistoryTokens(working)
+  let estimatedTokensAfter = estimateHistoryTokens(working) + overheadTokens
   if (estimatedTokensAfter > hardBudgetTokens) {
-    // Emergency brake: cap recent tool results and oversized earlier assistant text/thinking
-    // while strictly preserving every toolCall / toolResult pair and toolCallId.
+    // Emergency brake: cap recent tool results, oversized earlier assistant text/thinking/toolArgs,
+    // and oversized earlier user inputs while strictly preserving every toolCall / toolResult pair and toolCallId.
     const latestTurn = totalToolTurns - 1
     working = working.map((message, index) => {
       if (message.role === 'toolResult') {
@@ -375,8 +398,36 @@ export function compactToolResultHistory(
         omittedImages += folded.omittedImages
         return folded.message
       }
+      if (message.role === 'user' && index !== lastUserIndex) {
+        if (typeof message.content === 'string' && message.content.length > emergencyUserMaxChars) {
+          truncatedUsers++
+          return {
+            ...message,
+            content: truncateHeadTail(message.content, emergencyUserMaxChars, len => `\n\n[较早用户输入已折叠：原长 ${len} 字符]\n\n`),
+          }
+        }
+        if (Array.isArray(message.content)) {
+          let changed = false
+          const nextContent = message.content.map(part => {
+            if (part.type === 'text' && part.text.length > emergencyUserMaxChars) {
+              changed = true
+              return {
+                ...part,
+                text: truncateHeadTail(part.text, emergencyUserMaxChars, len => `\n\n[较早用户输入已折叠：原长 ${len} 字符]\n\n`),
+              }
+            }
+            return part
+          })
+          if (changed) {
+            truncatedUsers++
+            return { ...message, content: nextContent }
+          }
+        }
+        return message
+      }
       if (message.role === 'assistant' && index < working.length - 2) {
         let changed = false
+        let argsChanged = false
         const nextContent = message.content.map(part => {
           if (part.type === 'text' && part.text.length > 4_000) {
             changed = true
@@ -392,16 +443,25 @@ export function compactToolResultHistory(
               thinking: truncateHeadTail(part.thinking, 2_000, len => `\n\n[较早思考已折叠：原长 ${len} 字符]\n\n`),
             }
           }
+          if (part.type === 'toolCall' && part.arguments && typeof part.arguments === 'object' && !Array.isArray(part.arguments)) {
+            const trimmed = truncateToolArgsForCompaction(part.arguments as Record<string, unknown>)
+            if (trimmed.changed) {
+              changed = true
+              argsChanged = true
+              return { ...part, arguments: trimmed.args }
+            }
+          }
           return part
         })
         if (changed) {
           truncatedAssistants++
+          if (argsChanged) truncatedToolArgs++
           return { ...message, content: nextContent }
         }
       }
       return message
     })
-    estimatedTokensAfter = estimateHistoryTokens(working)
+    estimatedTokensAfter = estimateHistoryTokens(working) + overheadTokens
   }
 
   return {
@@ -411,6 +471,8 @@ export function compactToolResultHistory(
     compactedToolResults,
     omittedImages,
     truncatedAssistants,
+    truncatedToolArgs,
+    truncatedUsers,
   }
 }
 
@@ -734,6 +796,37 @@ export function safeguardCompactionPreparation<TMessage>(
           preparation.firstKeptEntryId = target.id
           adjustedCutPoint = true
         }
+      } else if (startsWithOrphanTool && nextIndex >= branchEntries.length) {
+        // Every remaining entry after firstKeptIndex is a toolResult; walk back to its owning valid
+        // assistant turn so the kept suffix retains a complete toolCall/toolResult batch.
+        let ownerIndex = firstKeptIndex - 1
+        while (ownerIndex >= 0) {
+          const prev = branchEntries[ownerIndex]
+          if (!prev || prev.type === 'compaction') { ownerIndex = -1; break }
+          const prevMeta = getCompactionMessageMeta(prev)
+          if (prevMeta?.role === 'toolResult') { ownerIndex--; continue }
+          if (prevMeta?.role === 'assistant' && prevMeta.stopReason !== 'error' && prevMeta.stopReason !== 'aborted' && prev.id) {
+            break
+          }
+          ownerIndex = -1
+          break
+        }
+        if (ownerIndex >= 0 && branchEntries[ownerIndex]?.id) {
+          let restoredCount = 0
+          for (let i = ownerIndex; i < firstKeptIndex; i++) {
+            if (branchEntries[i]?.type === 'message' && branchEntries[i]?.message !== undefined) restoredCount++
+          }
+          const sourceList = preparation.isSplitTurn ? preparation.turnPrefixMessages : preparation.messagesToSummarize
+          if (restoredCount > 0 && restoredCount < sourceList.length) {
+            if (preparation.isSplitTurn) {
+              preparation.turnPrefixMessages = preparation.turnPrefixMessages.slice(0, -restoredCount)
+            } else {
+              preparation.messagesToSummarize = preparation.messagesToSummarize.slice(0, -restoredCount)
+            }
+            preparation.firstKeptEntryId = branchEntries[ownerIndex]!.id!
+            adjustedCutPoint = true
+          }
+        }
       }
     }
   }
@@ -785,22 +878,30 @@ export function isCircuitBreakableFailure(reasonCode: RuntimeFailureCode | undef
  * client/contract failure or an unshrunk context-overflow rejection.
  */
 export class RejectedRequestGuard {
-  private lastRejected: { protocol: GatewayProtocol; fingerprint: string; reasonCode: RuntimeFailureCode } | undefined
+  private readonly rejected = new Map<string, RuntimeFailureCode>()
+
+  private key(protocol: GatewayProtocol, fingerprint: string): string {
+    return `${protocol}\0${fingerprint}`
+  }
 
   blockedReason(protocol: GatewayProtocol, fingerprint: string | undefined): RuntimeFailureCode | undefined {
-    if (!fingerprint || !this.lastRejected) return undefined
-    if (this.lastRejected.protocol === protocol && this.lastRejected.fingerprint === fingerprint) {
-      return this.lastRejected.reasonCode
-    }
-    return undefined
+    if (!fingerprint) return undefined
+    return this.rejected.get(this.key(protocol, fingerprint))
   }
 
   recordFailure(protocol: GatewayProtocol, fingerprint: string | undefined, reasonCode: RuntimeFailureCode | undefined): void {
     if (!fingerprint || !isCircuitBreakableFailure(reasonCode)) return
-    this.lastRejected = { protocol, fingerprint, reasonCode }
+    const key = this.key(protocol, fingerprint)
+    this.rejected.delete(key)
+    this.rejected.set(key, reasonCode)
+    while (this.rejected.size > MAX_REJECTED_REQUEST_FINGERPRINTS) {
+      const oldest = this.rejected.keys().next().value
+      if (oldest === undefined) break
+      this.rejected.delete(oldest)
+    }
   }
 
   clear(): void {
-    this.lastRejected = undefined
+    this.rejected.clear()
   }
 }

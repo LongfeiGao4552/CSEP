@@ -375,16 +375,67 @@ describe('pi-history-compaction safeguards and rejected request guard', () => {
     const guard = new RejectedRequestGuard()
     const fp1 = computeWireFingerprint('chat/completions', { model: 'm', messages: [{ role: 'user', content: 'bad' }] })
     const fp2 = computeWireFingerprint('chat/completions', { model: 'm', messages: [{ role: 'user', content: 'fixed' }] })
+    const fpCompaction = computeWireFingerprint('chat/completions', { model: 'm', messages: [{ role: 'user', content: 'compact-fail' }] })
     guard.recordFailure('chat/completions', fp1, 'SERVICE_UNAVAILABLE')
     assert.equal(guard.blockedReason('chat/completions', fp1), undefined)
 
     guard.recordFailure('chat/completions', fp1, 'MODEL_INVALID_REQUEST')
+    guard.recordFailure('chat/completions', fpCompaction, 'MODEL_CONTEXT_EXCEEDED')
+    // An interleaved compaction failure must not evict the rejected execution fingerprint.
     assert.equal(guard.blockedReason('chat/completions', fp1), 'MODEL_INVALID_REQUEST')
+    assert.equal(guard.blockedReason('chat/completions', fpCompaction), 'MODEL_CONTEXT_EXCEEDED')
     assert.equal(guard.blockedReason('chat/completions', fp2), undefined)
     assert.equal(guard.blockedReason('messages', fp1), undefined)
 
     guard.clear()
     assert.equal(guard.blockedReason('chat/completions', fp1), undefined)
+  })
+
+  it('repairs pipe-prefixed malformed toolCallIds, walks back trailing orphan cut-points, and truncates huge toolArgs/user turns under hard budget', () => {
+    const { messages: repairedPipe, repaired } = sanitizeSessionMessages([
+      { role: 'user', content: 'hi', timestamp: 1 },
+      assistantToolMessage(['|fc_only']),
+      toolResultMessage('|fc_only', 'ok'),
+    ])
+    assert.equal(repaired.repairedToolCallIds, 1)
+    const callId = (repairedPipe[1] as Extract<PiMessage, { role: 'assistant' }>).content.find(p => p.type === 'toolCall')?.id ?? ''
+    assert.ok(callId && !callId.startsWith('|'))
+    assert.equal((repairedPipe[2] as Extract<PiMessage, { role: 'toolResult' }>).toolCallId, callId)
+
+    const tailEntries: Extract<SessionEntry, { type: 'message' }>[] = [
+      { type: 'message', id: 'e1', parentId: null, timestamp: '2026-12-30T05:00:00Z', message: { role: 'user', content: 'go', timestamp: 1 } },
+      { type: 'message', id: 'e2', parentId: 'e1', timestamp: '2026-12-30T05:00:01Z', message: assistantToolMessage(['c1']) },
+      { type: 'message', id: 'e3', parentId: 'e2', timestamp: '2026-12-30T05:00:02Z', message: toolResultMessage('c1', 'big') },
+    ]
+    const tailPrep = {
+      firstKeptEntryId: 'e3',
+      messagesToSummarize: [tailEntries[0]!.message, tailEntries[1]!.message],
+      turnPrefixMessages: [],
+      isSplitTurn: false,
+    }
+    const tailSummary = safeguardCompactionPreparation({ preparation: tailPrep, branchEntries: tailEntries })
+    assert.equal(tailSummary.adjustedCutPoint, true)
+    assert.equal(tailPrep.firstKeptEntryId, 'e2')
+    assert.equal(tailPrep.messagesToSummarize.length, 1)
+
+    const hugeHistory: PiMessage[] = [
+      { role: 'user', content: 'old huge paste ' + '中'.repeat(30_000), timestamp: 1 },
+      assistantToolMessage(['c_huge'], {
+        content: [{ type: 'toolCall', id: 'c_huge', name: 'write', arguments: { content: 'a'.repeat(120_000) } }],
+      }),
+      toolResultMessage('c_huge', 'written'),
+      { role: 'user', content: 'latest user ask', timestamp: 2 },
+    ]
+    const compacted = compactToolResultHistory(hugeHistory, {
+      softBudgetTokens: 1_000,
+      hardBudgetTokens: 5_000,
+      overheadTokens: 2_000,
+      emergencyUserMessageMaxChars: 4_000,
+    })
+    assert.equal(compacted.truncatedUsers, 1)
+    assert.equal(compacted.truncatedToolArgs, 1)
+    assert.equal((compacted.messages[3] as Extract<PiMessage, { role: 'user' }>).content, 'latest user ask')
+    assert.equal((compacted.messages[2] as Extract<PiMessage, { role: 'toolResult' }>).toolCallId, 'c_huge')
   })
 })
 
