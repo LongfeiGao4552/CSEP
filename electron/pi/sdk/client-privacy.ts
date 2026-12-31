@@ -415,7 +415,13 @@ export function createClientPrivacySession(id: string, scan = scanClientPrivacy)
             supplemental.push(candidate)
           }
         }
-        return [...privacyCandidates(direct, 'ner'), ...supplemental]
+        const projected = privacyCandidates(direct, 'ner').map(candidate => {
+          if (candidate.kind !== 'person') return candidate
+          const target = targets.find(target => target.field && target.offset <= candidate.start &&
+            candidate.end <= target.offset + target.value.length)
+          return target?.field ? { ...candidate, field: target.field } : candidate
+        })
+        return [...projected, ...supplemental]
       } : undefined
       plan = prepareGatewayPrivacyBody(original, scope, options, smart, aliasFor, attachmentAlias, fieldLookup)
       if (plan.fallback && smart) {
